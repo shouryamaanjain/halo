@@ -266,7 +266,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 def _glimmer_layouts(model: nn.Module) -> set[tuple]:
     """``(device, dtype, hidden, intermediate, q heads, kv heads, head_dim, GLU combine)`` of each decoder layer of
-    ``model``, and ``(device, dtype, in_features)`` of each LoRA linear in one."""
+    ``model``, and ``(device, dtype, in_features, rank)`` of each adapter of a LoRA linear in one."""
     layouts = set()
     for layer in model.modules():
         if not isinstance(layer, glimmer.MuseGlimmerTextDecoderLayer):
@@ -287,7 +287,8 @@ def _glimmer_layouts(model: nn.Module) -> set[tuple]:
         )
         for module in layer.modules():
             if type(module) is lora_layer.Linear:
-                layouts.add((module.base_layer.weight.device, module.base_layer.weight.dtype, module.in_features))
+                weight = module.base_layer.weight
+                layouts.update((weight.device, weight.dtype, module.in_features, rank) for rank in module.r.values())
     return layouts
 
 
@@ -299,7 +300,7 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     for device, dtype, *layout in sorted(_glimmer_layouts(model), key=str):
         if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
             continue
-        if len(layout) == 1:
+        if len(layout) == 2:
             warm_lora_linear_kernels(device, dtype, *layout)
             continue
         hidden, intermediate, q_heads, kv_heads, head_dim, combine = layout

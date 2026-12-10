@@ -13,6 +13,34 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.triton_launch import launch
 
 
+@triton.jit
+def _g_chunk(g_ptr, rows, start, m, rank, RANK_CHUNK: tl.constexpr):
+    """Columns ``[start, start + RANK_CHUNK)`` of ``rows`` of the ``[m, rank]`` g, zero past its edges."""
+    chunk = start + tl.arange(0, RANK_CHUNK)
+    in_tile = (rows < m)[:, None] & (chunk < rank)[None, :]
+    return tl.load(g_ptr + rows[:, None].to(tl.int64) * rank + chunk[None, :], mask=in_tile, other=0.0)
+
+
+@triton.jit
+def _a_chunk(a_ptr, cols, start, k, rank, RANK_CHUNK: tl.constexpr):
+    """Rows ``[start, start + RANK_CHUNK)`` of ``cols`` of the ``[rank, k]`` a, zero past its edges."""
+    chunk = start + tl.arange(0, RANK_CHUNK)
+    in_tile = (chunk < rank)[:, None] & (cols < k)[None, :]
+    return tl.load(a_ptr + chunk[:, None] * k + cols[None, :], mask=in_tile, other=0.0)
+
+
+@triton.jit
+def _masked_store(out_ptr, mask_ptr, product, rows, cols, m, k, low_rank_scale, dropout_scale):
+    """Store ``dropout'(low_rank_scale * product)`` over the tile ``rows`` x ``cols`` of the ``[m, k]`` output."""
+    dtype = out_ptr.dtype.element_ty
+    # The eager form rounds the low-rank product before the dropout's backward scales it.
+    product = (product * low_rank_scale).to(dtype).to(tl.float32)
+    in_tile = (rows < m)[:, None] & (cols < k)[None, :]
+    offsets = rows[:, None].to(tl.int64) * k + cols[None, :]
+    keep = tl.load(mask_ptr + offsets, mask=in_tile, other=0) != 0
+    tl.store(out_ptr + offsets, tl.where(keep, product * dropout_scale, 0.0).to(dtype), mask=in_tile)
+
+
 @triton.jit(do_not_specialize=["m", "rank", "low_rank_scale", "dropout_scale"])
 def _masked_low_rank_kernel(
     g_ptr,
@@ -25,39 +53,43 @@ def _masked_low_rank_kernel(
     low_rank_scale,
     dropout_scale,
     RANK_CHUNK: tl.constexpr,
+    ONE_CHUNK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    COL_TILES: tl.constexpr,
 ):
     """``out = dropout'(low_rank_scale * g @ a)`` for ``g [m, rank]`` and ``a [rank, k]``: the gradient that reaches a
     dropout's input, zero where the forward's ``mask`` dropped and scaled by ``dropout_scale`` where it kept. The
-    rank is a runtime argument, so one compile serves every adapter."""
+    rank is a runtime argument. With ``ONE_CHUNK`` (rank at most ``RANK_CHUNK``) a program reads its rows of g once
+    and pipelines ``COL_TILES`` column tiles; otherwise it sums the rank in chunks over one tile. fp32 adapters keep
+    fp32 products; bf16 ignores ``input_precision``."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    in_row, in_col = rows < m, cols < k
-    product = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for start in range(0, rank, RANK_CHUNK):
-        chunk = start + tl.arange(0, RANK_CHUNK)
-        in_rank = chunk < rank
-        g_offsets = rows[:, None].to(tl.int64) * rank + chunk[None, :]
-        g = tl.load(g_ptr + g_offsets, mask=in_row[:, None] & in_rank[None, :], other=0.0)
-        a = tl.load(a_ptr + chunk[:, None] * k + cols[None, :], mask=in_rank[:, None] & in_col[None, :], other=0.0)
-        product += tl.dot(g, a, input_precision="ieee")  # fp32 adapters keep fp32 products; bf16 ignores it
-    dtype = out_ptr.dtype.element_ty
-    # The eager form rounds the low-rank product before the dropout's backward scales it.
-    product = (product * low_rank_scale).to(dtype).to(tl.float32)
-    in_tile = in_row[:, None] & in_col[None, :]
-    offsets = rows[:, None].to(tl.int64) * k + cols[None, :]
-    keep = tl.load(mask_ptr + offsets, mask=in_tile, other=0) != 0
-    tl.store(out_ptr + offsets, tl.where(keep, product * dropout_scale, 0.0).to(dtype), mask=in_tile)
+    if ONE_CHUNK:
+        g = _g_chunk(g_ptr, rows, 0, m, rank, RANK_CHUNK)
+        first = tl.program_id(1) * COL_TILES
+        for tile in tl.range(first, tl.minimum(first + COL_TILES, tl.cdiv(k, BLOCK_N)), num_stages=3):
+            cols = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+            product = tl.dot(g, _a_chunk(a_ptr, cols, 0, k, rank, RANK_CHUNK), input_precision="ieee")
+            _masked_store(out_ptr, mask_ptr, product, rows, cols, m, k, low_rank_scale, dropout_scale)
+    else:
+        cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        product = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for start in range(0, rank, RANK_CHUNK):
+            g_chunk = _g_chunk(g_ptr, rows, start, m, rank, RANK_CHUNK)
+            product += tl.dot(g_chunk, _a_chunk(a_ptr, cols, start, k, rank, RANK_CHUNK), input_precision="ieee")
+        _masked_store(out_ptr, mask_ptr, product, rows, cols, m, k, low_rank_scale, dropout_scale)
 
 
 def _masked_low_rank(g: torch.Tensor, a: torch.Tensor, mask: torch.Tensor, p: float, scale: float) -> torch.Tensor:
     m, rank = g.shape
     k = a.shape[1]
     out = torch.empty(m, k, device=g.device, dtype=g.dtype)
+    # Held across tiles, a wider chunk or an fp32 one spills registers.
+    one_chunk = rank <= 64 and g.element_size() == 2
+    col_tiles = 4 if one_chunk else 1
     launch(
         _masked_low_rank_kernel,
-        (triton.cdiv(m, 64), triton.cdiv(k, 128)),
+        (triton.cdiv(m, 64), triton.cdiv(triton.cdiv(k, 128), col_tiles)),
         g,
         a,
         mask.view(torch.uint8),
@@ -68,9 +100,11 @@ def _masked_low_rank(g: torch.Tensor, a: torch.Tensor, mask: torch.Tensor, p: fl
         scale,
         1.0 / (1.0 - p),
         RANK_CHUNK=64,
+        ONE_CHUNK=one_chunk,
         BLOCK_M=64,
         BLOCK_N=128,
-        num_warps=4,
+        COL_TILES=col_tiles,
+        num_warps=8 if one_chunk else 4,
     )
     return out
 
@@ -133,9 +167,9 @@ def lora_linear(
     return _LoraLinear.apply(x, weight, lora_a, lora_b, scaling, dropout_p)
 
 
-def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int) -> None:
-    """Compile the dropout's backward for inputs ``in_features`` wide, at any adapter rank. Rank-local, and draws
-    nothing from a generator."""
+def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:
+    """Compile the dropout's backward for inputs ``in_features`` wide under an adapter of ``rank``. Rank-local, and
+    draws nothing from a generator."""
     options = {"device": device, "dtype": dtype}
     mask = torch.zeros(16, in_features, device=device, dtype=torch.bool)
-    _masked_low_rank(torch.zeros(16, 16, **options), torch.zeros(16, in_features, **options), mask, 0.5, 2.0)
+    _masked_low_rank(torch.zeros(16, rank, **options), torch.zeros(rank, in_features, **options), mask, 0.5, 2.0)
