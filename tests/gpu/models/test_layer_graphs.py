@@ -374,14 +374,17 @@ def _stand_in_capture(keeps: bool, count: int) -> types.SimpleNamespace:
 def test_a_capture_stashes_what_fits_beside_each_later_ones_first(model) -> None:
     """The capture stashes all three outputs where they fit with each later capture's first beside them and the scratch
     a later recompute of the other two takes, fewer where only fewer do, and none where not even its first fits. Once a
-    recompute graph took back its first output alone, the scratch is in the pool already."""
+    recompute graph took back its first output alone, the scratch is in the pool already. Until a capture stashed
+    nothing, the first output's bytes stay free besides: that capture's recompute makes the first output in scratch."""
     sizes, later = (10, 40, 40), 5
-    for captured, scratch in (([], 80), ([_stand_in_capture(False, 1)], 0)):
+    stashing, unstashed = _stand_in_capture(False, 1), _stand_in_capture(False, 0)
+    for captured, scratch, margin in (([], 80, 10), ([stashing], 0, 10), ([stashing, unstashed], 0, 0)):
         session = layer_graphs._Session()
         session.previous = {("call", index) for index in range(len(captured) + later + 1)}
         session.captured = captured
-        reserve = later * 10 + scratch
-        for budget, count in ((90 + reserve, 3), (90 + reserve - 1, 2), (50 + reserve - 1, 1), (9, 0)):
+        reserve = later * 10 + scratch + margin
+        cases = ((90 + reserve, 3), (90 + reserve - 1, 2), (50 + reserve - 1, 1), (10 + margin - 1, 0))
+        for budget, count in cases:
             with (
                 mock.patch.object(layer_graphs, "stash_sizes", lambda: sizes),
                 mock.patch.object(layer_graphs._Session, "fits", lambda _, extra=0, budget=budget: extra <= budget),

@@ -224,13 +224,16 @@ class _Session:
     def stash_count(self) -> int:
         """How many of its layer's outputs the next capture, which keeps no activations, stashes for a recompute graph:
         the most that fit, before the first capture that recomputes beside a layer's activations of scratch, leaving
-        each later capture room for its first output and the scratch its recompute of the others takes."""
+        each later capture room for its first output and the scratch its recompute of the others takes, and, until a
+        capture stashed nothing, the scratch the first output takes in that capture's recompute."""
         sizes = stash_sizes()
         if not uses_recompute_stash() or not sizes:
             return 0
         graphs = [layer.__dict__[_GRAPHS_ATTR] for layer in self.captured]
         recomputing = any(not g.keeps for g in graphs)
         scratch = 0 if recomputing or self.kept_bytes is None else self.kept_bytes
+        if not scratch and all(g.keeps or g.stashes for g in graphs):
+            scratch = sizes[0]
         later = self.later_captures()
         # The fewest outputs a recompute graph took back so far sized the scratch: one taking back fewer grows it.
         fewest = min((g.stashed_count for g in graphs if g.stashes), default=len(sizes))
