@@ -1,8 +1,10 @@
 """Checkpoint-resume detection, the output_dir overwrite guard, the pre-load run setup
 (halo/entrypoints/run_setup.py) and the attention switch the parse sets, single-process."""
 
+import gc
 import json
 import logging
+import weakref
 from dataclasses import fields
 from types import SimpleNamespace
 
@@ -311,6 +313,50 @@ def test_the_start_banner_names_the_attention_backend_the_policy_was_built_with(
             method_name="SFT",
         )
     assert [record.getMessage().strip() for record in caplog.records if "Attention:" in record.getMessage()] == lines
+
+
+class _Cycle:
+    """Garbage only a collection frees: it holds itself."""
+
+    def __init__(self):
+        self.itself = self
+
+
+@pytest.fixture
+def no_automatic_collection():
+    """Only an explicit ``gc.collect`` frees a cycle while the test runs."""
+    enabled = gc.isenabled()
+    gc.disable()
+    yield
+    if enabled:
+        gc.enable()
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
+def test_training_runs_over_a_frozen_heap_that_thaws_after_it(no_automatic_collection, raises):
+    """Every collection during training skips the objects alive when it starts, the model among them, and a cycle the
+    load left is freed before them; the heap thaws when training returns or raises."""
+    model, cycle = torch.nn.Module(), _Cycle()
+    left_by_load = weakref.ref(cycle)
+    del cycle
+    seen = []
+
+    def train(resume_from_checkpoint=None):
+        seen.append((left_by_load() is None, all(tracked is not model for tracked in gc.get_objects())))
+        if raises:
+            raise RuntimeError("a failed step")
+
+    trainer = _banner_trainer(model)
+    trainer.train = train
+    context = _banner_context(make_parallelism_config(world_size=1, gpus_per_node=1))
+    if raises:
+        with pytest.raises(RuntimeError, match="a failed step"):
+            run_trainer(trainer, context, method_name="SFT")
+    else:
+        run_trainer(trainer, context, method_name="SFT")
+    assert seen == [(True, True)]
+    assert gc.get_freeze_count() == 0
+    assert any(tracked is model for tracked in gc.get_objects())
 
 
 def _required_values(dataclass_types) -> dict:

@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import gc
 import inspect
 import logging
 from collections.abc import Callable, Sequence
@@ -295,7 +296,14 @@ def run_trainer(
         for line in extra_start_log or ():
             logger.info(f"  {line}")
 
-    trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    # Frozen, the objects that exist before training (the model, the trainer, imported code) stay out of every
+    # collection until it returns: a full pass over them takes about half a second with a 30B model loaded.
+    gc.collect()
+    gc.freeze()
+    try:
+        trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    finally:
+        gc.unfreeze()
 
     trainer.cleanup_ep()
 
