@@ -1,23 +1,33 @@
-"""Muse Glimmer's decoder layer on Triton kernels, behind ``HALO_MUSE_GLIMMER_KERNELS``: the four sandwich norms with
-the residual adds between them (``halo/kernels/sandwich_norm.py``), the attention's q/k norm, scale, rotary and output
-gate (``halo/kernels/gated_attention.py``), the MLP's fused GLU, and each vanilla LoRA projection as one GEMM chain
-around torch's dropout (``halo/kernels/lora_linear.py``). A module or call the kernels cannot take runs upstream's
-forward, saved here as the reference."""
+"""Muse Glimmer on Halo's kernels, behind ``HALO_MUSE_GLIMMER_KERNELS``: the decoder layer's sandwich norms, gated
+attention, fused GLU and LoRA projections on Triton kernels, the key saying when the layer may replay CUDA graphs
+(``halo/models/layer_graphs.py``), and the composite's head and causal-LM loss on a cross-entropy that holds no fp32
+copy of the logits. A text-only training run parks the vision modules in host memory. A module or call the kernels
+cannot take runs upstream's forward, saved here as the reference."""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 import torch
 from peft.tuners.lora import layer as lora_layer
 from torch import nn
+from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
+from transformers.utils.deprecation import deprecate_kwarg
+from transformers.utils.generic import can_return_tuple
 
 from halo.env import env_flag
+from halo.kernels.cross_entropy import (
+    fused_cross_entropy_sum,
+    softcapped_head_cross_entropy_sum,
+    warm_fused_cross_entropy_kernels,
+)
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_attention_kernels
-from halo.kernels.lora_linear import lora_linear, warm_lora_linear_kernels
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lora_linear import frozen_linear, lora_linear, warm_lora_linear_kernels
 from halo.kernels.sandwich_norm import (
     MAX_SANDWICH_HIDDEN,
     sandwich_norm,
@@ -25,10 +35,15 @@ from halo.kernels.sandwich_norm import (
     warm_sandwich_norm_kernels,
 )
 from halo.log import warn_once
+from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.head_transform import MuseHeadTransform
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.layer_graphs import build_graphed_forward
+from halo.models.parked_weights import park_weights, restore_weights, uses_weight_parking
+from halo.models.recompute_stash import plan_stash, stash_output, take_stashed_output
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -36,13 +51,27 @@ logger = logging.getLogger(__name__)
 UPSTREAM_DECODER_LAYER_FORWARD = glimmer.MuseGlimmerTextDecoderLayer.forward
 UPSTREAM_ATTENTION_FORWARD = glimmer.MuseGlimmerTextAttention.forward
 UPSTREAM_MLP_FORWARD = glimmer.MuseGlimmerTextMLP.forward
+UPSTREAM_COMPOSITE_FORWARD = glimmer.MuseGlimmerForConditionalGeneration.forward
+UPSTREAM_GET_IMAGE_FEATURES = glimmer.MuseGlimmerModel.get_image_features
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _FORWARD_ATTR = "_halo_muse_glimmer_kernels"
 _GLU_ATTR = "_halo_glu_combine"
+# On a MuseGlimmerModel: whether its vision modules are parked; ``False`` once they came back, never to park again.
+_PARKED_ATTR = "_halo_vision_parked"
 # The reason of a call off CUDA or empty: expected, so never logged.
 _EXPECTED_FALLBACK = "input off CUDA or empty"
+# Where transformers' flash attention reads a row's document bounds; without them it infers them on the host.
+_VARLEN_KWARGS = ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
 _warned_fallbacks: set[str] = set()
+
+
+@dataclass
+class MuseGlimmerFusedHeadOutput(glimmer.MuseGlimmerCausalLMOutputWithPast):
+    """The composite's output when the fused head took the loss: no logits, and the share of the targets their argmax
+    hits, which the SFT trainer's metrics read in their place, as they read Liger's."""
+
+    token_accuracy: torch.Tensor | None = None
 
 
 def uses_muse_glimmer_kernels() -> bool:
@@ -50,8 +79,24 @@ def uses_muse_glimmer_kernels() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_KERNELS", True)
 
 
+def uses_fused_head() -> bool:
+    """Read per call: ``HALO_MUSE_GLIMMER_FUSED_HEAD=0`` keeps the logits of a training call with labels."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_HEAD", True)
+
+
 def _has_hooks(*modules: nn.Module) -> bool:
     return any(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks for m in modules)
+
+
+def _has_global_hooks() -> bool:
+    """Hooks ``register_module_forward_hook`` and its siblings put on every module's call."""
+    hooks = nn.modules.module
+    return bool(
+        hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+    )
 
 
 def _holds_plain_parameters(*modules: nn.Module) -> bool:
@@ -160,15 +205,42 @@ def _is_fusable(reason: str | None) -> bool:
     return False
 
 
-def _project(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    """``module(x)``, on ``lora_linear`` for a PEFT LoRA linear it takes."""
-    if type(module) is not lora_layer.Linear or not _is_fusable(_lora_reason(module, x)):
-        return module(x)
-    (name,) = module.active_adapters
-    dropout = module.lora_dropout[name]
-    p = dropout.p if type(dropout) is nn.Dropout and dropout.training else 0.0
-    weights = (module.base_layer.weight, module.lora_A[name].weight, module.lora_B[name].weight)
-    return lora_linear(x, *weights, module.scaling[name], p)
+def _takes_known_output(module: nn.Module, x: torch.Tensor) -> bool:
+    """Whether ``module``, given the output of an earlier call on ``x``, computes only what its backward reads: a PEFT
+    LoRA linear on ``lora_linear``, or a hook-free bias-free ``nn.Linear`` with a frozen plain weight in ``x``'s dtype
+    on ``frozen_linear``."""
+    if type(module) is nn.Linear:
+        weight = module.weight
+        return (
+            _input_reason(x, {}) is None
+            and module.bias is None
+            and type(weight) is nn.Parameter
+            and not weight.requires_grad
+            and weight.dtype == x.dtype
+            and not _has_hooks(module)
+        )
+    return type(module) is lora_layer.Linear and _lora_reason(module, x) is None
+
+
+def _project(module: nn.Module, x: torch.Tensor, known: torch.Tensor | None = None) -> torch.Tensor:
+    """``module(x)``, on ``lora_linear`` or ``frozen_linear`` for a linear one takes. Given ``known``, the output of an
+    earlier call on ``x`` at the same generator state, either returns it, computing only what its backward reads; a
+    module neither takes raises, as its forward stashed an output the recompute cannot use."""
+    if type(module) is nn.Linear and _takes_known_output(module, x):
+        return frozen_linear(x, module.weight, known)
+    if type(module) is lora_layer.Linear and _is_fusable(_lora_reason(module, x)):
+        (name,) = module.active_adapters
+        dropout = module.lora_dropout[name]
+        p = dropout.p if type(dropout) is nn.Dropout and dropout.training else 0.0
+        weights = (module.base_layer.weight, module.lora_A[name].weight, module.lora_B[name].weight)
+        return lora_linear(x, *weights, module.scaling[name], p, known)
+    if known is not None:
+        raise RuntimeError(
+            f"A recompute was given the output its forward stashed for a {type(module).__name__} that now runs its own "
+            "forward, which cannot take it: something changed the module between the forward and its backward. "
+            "HALO_RECOMPUTE_STASH=0 stashes nothing."
+        )
+    return module(x)
 
 
 def _glu_combine(mlp: nn.Module) -> GluCombine | None:
@@ -176,6 +248,59 @@ def _glu_combine(mlp: nn.Module) -> GluCombine | None:
     if _GLU_ATTR not in mlp.__dict__:
         mlp.__dict__[_GLU_ATTR] = resolve_fused_glu_mul(mlp.act_fn)
     return mlp.__dict__[_GLU_ATTR]
+
+
+class _Projections:
+    """One call's projections by their place in a block's stash order: each given the output ``known`` holds there, an
+    earlier call's on the same input at the same generator state, and the first ``keep`` of them kept as ``kept``."""
+
+    def __init__(self, known: tuple[torch.Tensor, ...] = (), keep: int = 0):
+        self.known = known
+        self.kept: list[torch.Tensor | None] = [None] * keep
+
+    def __call__(self, module: nn.Module, x: torch.Tensor, index: int) -> torch.Tensor:
+        out = _project(module, x, self.known[index] if index < len(self.known) else None)
+        if index < len(self.kept):
+            self.kept[index] = out
+        return out
+
+
+def _stash_sizes(layer: nn.Module, x: torch.Tensor, position_embeddings, kwargs: dict) -> tuple[int, ...]:
+    """Bytes of the outputs ``layer``'s call on ``x`` may stash for its recompute, in the order of the recompute each
+    saves per byte: the MLP's down, gate and up projections, then the attention's q, k, v, gate and o, each block's
+    projections in its :class:`_Projections` order. A block whose module has hooks, or a projection that takes no known
+    output, ends the list; a hook on every module's call empties it, since a stashing call runs each block's parts."""
+    mlp, attn = layer.mlp, layer.self_attn
+    if (
+        _has_global_hooks()
+        or type(mlp) is not glimmer.MuseGlimmerTextMLP
+        or _has_hooks(mlp)
+        or not _takes_known_output(mlp.down_proj, x)
+    ):
+        return ()
+    modules = [mlp.down_proj]
+    if _takes_known_output(mlp.gate_proj, x) and _takes_known_output(mlp.up_proj, x):
+        modules += [mlp.gate_proj, mlp.up_proj]
+        projections = (attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj, attn.o_proj)
+        if (
+            type(attn) is glimmer.MuseGlimmerTextAttention
+            and not _has_hooks(attn)
+            and _attention_reason(attn, x, position_embeddings, kwargs) is None
+            and all(_takes_known_output(module, x) for module in projections)
+        ):
+            modules += projections
+    rows = x.numel() // x.shape[-1]
+    return tuple(rows * module.out_features * x.element_size() for module in modules)
+
+
+def _mlp_parts(mlp: nn.Module, x: torch.Tensor, project: _Projections) -> torch.Tensor:
+    """``mlp``'s output on ``x``, its down, gate and up projections run through ``project`` in that order."""
+    gate, up = project(mlp.gate_proj, x, 1), project(mlp.up_proj, x, 2)
+    combine = _glu_combine(mlp)
+    hidden = combine(gate, up) if combine is not None else mlp.act_fn(gate) * up
+    # An output the plan does not stash goes back to the allocator before the down projection allocates.
+    del gate, up
+    return project(mlp.down_proj, hidden, 0)
 
 
 def _decoder_layer_forward(
@@ -191,20 +316,35 @@ def _decoder_layer_forward(
         return UPSTREAM_DECODER_LAYER_FORWARD(
             self, hidden_states, position_embeddings, attention_mask, position_ids, cache, **kwargs
         )
+    layer_input = hidden_states
+    # A recompute given the outputs its forward stashed computes only what the layer's backward reads around them.
+    known = take_stashed_output(self, layer_input) or ()
     norm, post_attention, pre_feedforward, post_feedforward = (
         self.input_layernorm,
         self.post_attention_layernorm,
         self.pre_feedforward_layernorm,
         self.post_feedforward_layernorm,
     )
-    attn_output, _ = self.self_attn(
-        hidden_states=sandwich_norm(hidden_states, norm.weight, norm.eps),
-        position_embeddings=position_embeddings,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        cache=cache,
-        **kwargs,
-    )
+    normed = sandwich_norm(hidden_states, norm.weight, norm.eps)
+    attention_kwargs = {"position_ids": position_ids, **kwargs}
+    count = 0
+    if not known and cache is None:
+        count = plan_stash(self, layer_input, _stash_sizes(self, normed, position_embeddings, attention_kwargs))
+    # The stash's order puts the MLP's three projections before the attention's five.
+    mlp_projections = _Projections(known[:3], min(count, 3))
+    attention_projections = _Projections(known[3:], max(count - 3, 0))
+    if len(known) > 3 or count > 3:
+        attn_output, _ = _attention_parts(
+            self.self_attn, normed, position_embeddings, attention_mask, cache, attention_projections, attention_kwargs
+        )
+    else:
+        attn_output, _ = self.self_attn(
+            hidden_states=normed,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            cache=cache,
+            **attention_kwargs,
+        )
     hidden_states, normed = sandwich_residual(
         attn_output,
         hidden_states,
@@ -213,33 +353,36 @@ def _decoder_layer_forward(
         pre_feedforward.weight,
         pre_feedforward.eps,
     )
-    return sandwich_residual(self.mlp(normed), hidden_states, post_feedforward.weight, post_feedforward.eps)
+    mlp_output = _mlp_parts(self.mlp, normed, mlp_projections) if known or count else self.mlp(normed)
+    if count:
+        stash_output(self, layer_input, (*mlp_projections.kept, *attention_projections.kept))
+    return sandwich_residual(mlp_output, hidden_states, post_feedforward.weight, post_feedforward.eps)
 
 
-def _attention_forward(
+def _attention_parts(
     self,
     hidden_states: torch.Tensor,
-    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-    attention_mask: torch.Tensor | None = None,
-    cache=None,
-    **kwargs,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    attention_mask: torch.Tensor | None,
+    cache,
+    project: _Projections,
+    kwargs: dict,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    reason = _attention_reason(self, hidden_states, position_embeddings, kwargs)
-    if not (uses_muse_glimmer_kernels() and _is_fusable(reason)):
-        return UPSTREAM_ATTENTION_FORWARD(self, hidden_states, position_embeddings, attention_mask, cache, **kwargs)
+    """The kernel attention's output and weights, its q, k, v, gate and o projections run through ``project`` in that
+    order."""
     input_shape = hidden_states.shape[:-1]
     head_shape = (*input_shape, -1, self.head_dim)
     cos, sin = position_embeddings if position_embeddings is not None else (None, None)
     # [batch, seq, heads, head_dim], which the attention interface reads as the [batch, heads, seq, head_dim] views.
     query, key = qk_norm_rope(
-        _project(self.q_proj, hidden_states).view(head_shape),
-        _project(self.k_proj, hidden_states).view(head_shape),
+        project(self.q_proj, hidden_states, 0).view(head_shape),
+        project(self.k_proj, hidden_states, 1).view(head_shape),
         cos,
         sin,
         self.qk_norm.eps,
         self.qk_scale_factor,
     )
-    key, value = key.transpose(1, 2), _project(self.v_proj, hidden_states).view(head_shape).transpose(1, 2)
+    key, value = key.transpose(1, 2), project(self.v_proj, hidden_states, 2).view(head_shape).transpose(1, 2)
     if cache is not None:
         key, value = cache.update(key, value, self.layer_idx, kwargs=kwargs)
     attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -256,16 +399,28 @@ def _attention_forward(
         sliding_window=self.sliding_window,
         **kwargs,
     )
-    gated = sigmoid_gate(attn_output.reshape(*input_shape, -1), _project(self.gate_proj, hidden_states))
-    return _project(self.o_proj, gated), attn_weights
+    gated = sigmoid_gate(attn_output.reshape(*input_shape, -1), project(self.gate_proj, hidden_states, 3))
+    return project(self.o_proj, gated, 4), attn_weights
+
+
+def _attention_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    cache=None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    reason = _attention_reason(self, hidden_states, position_embeddings, kwargs)
+    if not (uses_muse_glimmer_kernels() and _is_fusable(reason)):
+        return UPSTREAM_ATTENTION_FORWARD(self, hidden_states, position_embeddings, attention_mask, cache, **kwargs)
+    return _attention_parts(self, hidden_states, position_embeddings, attention_mask, cache, _Projections(), kwargs)
 
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     if not uses_muse_glimmer_kernels():
         return UPSTREAM_MLP_FORWARD(self, x)
-    gate, up = _project(self.gate_proj, x), _project(self.up_proj, x)
-    combine = _glu_combine(self)
-    return _project(self.down_proj, combine(gate, up) if combine is not None else self.act_fn(gate) * up)
+    return _mlp_parts(self, x, _Projections())
 
 
 def _glimmer_layouts(model: nn.Module) -> set[tuple]:
@@ -301,6 +456,12 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     Rank-local, no collective; a no-op with the knob off."""
     if not uses_muse_glimmer_kernels() or not torch.cuda.is_available():
         return
+    for module in model.modules():
+        if isinstance(module, glimmer.MuseGlimmerForConditionalGeneration):
+            weight = module.lm_head.weight
+            if weight.is_cuda and weight.dtype in _SUPPORTED_DTYPES:
+                vocab = module.config.text_config.vocab_size
+                warm_fused_cross_entropy_kernels(weight.device, weight.dtype, vocab, LABEL_IGNORE_INDEX)
     for device, dtype, *layout in sorted(_glimmer_layouts(model), key=str):
         if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
             continue
@@ -316,9 +477,236 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             combine(gate, torch.zeros_like(gate, requires_grad=True)).sum().backward()
 
 
+def _shifted_targets(
+    labels: torch.Tensor, shift_labels: torch.Tensor | None, ignore_index: int, device: torch.device
+) -> torch.Tensor:
+    """The flat int64 next-token targets ``ForCausalLMLoss`` scores: ``shift_labels``, else ``labels`` shifted left."""
+    if shift_labels is None:
+        shift_labels = nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+    return shift_labels.reshape(-1).to(device=device, dtype=torch.long)
+
+
+def _reduced(
+    total: torch.Tensor, targets: torch.Tensor, ignore_index: int, num_items_in_batch: torch.Tensor | int | None
+) -> torch.Tensor:
+    """``ForCausalLMLoss``'s reduction of a summed cross-entropy: over ``num_items_in_batch``, else the targets scored."""
+    if num_items_in_batch is None:
+        return total / (targets != ignore_index).sum()
+    if torch.is_tensor(num_items_in_batch):
+        num_items_in_batch = num_items_in_batch.to(total.device)
+    return total / num_items_in_batch
+
+
+def _causal_lm_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    vocab_size: int,
+    num_items_in_batch: torch.Tensor | int | None = None,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    shift_labels: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    """transformers' ``ForCausalLMLoss`` with its cross-entropy on ``fused_cross_entropy_sum``, which holds no fp32
+    copy of the logits: the upcast and the saved log-softmax are each four bytes a logit. Off CUDA, on an empty or
+    sharded plane, or with the kernels off, ``ForCausalLMLoss`` itself."""
+    if not (
+        uses_muse_glimmer_kernels()
+        and type(logits) is torch.Tensor
+        and logits.is_cuda
+        and logits.dtype in _SUPPORTED_DTYPES
+        and logits.numel() > 0
+    ):
+        return ForCausalLMLoss(
+            logits,
+            labels,
+            vocab_size,
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            shift_labels=shift_labels,
+            **kwargs,
+        )
+    targets = _shifted_targets(labels, shift_labels, ignore_index, logits.device)
+    total = fused_cross_entropy_sum(logits.reshape(-1, vocab_size), targets, ignore_index)
+    return _reduced(total, targets, ignore_index, num_items_in_batch)
+
+
+def _vision_parameters(model: nn.Module) -> list[nn.Parameter]:
+    """The parameters of a ``MuseGlimmerModel``'s vision tower, adapter and projection."""
+    modules = (model.vision_tower, model.vision_adapter, model.vision_projection)
+    return [p for module in modules for p in module.parameters()]
+
+
+def _park_vision_weights(composite: nn.Module) -> None:
+    """Park the frozen weights of the composite's vision modules once, which a text-only training run never reads, in a
+    single-rank run: another rank's collectives would read them through the host."""
+    model = composite.model
+    if _PARKED_ATTR in model.__dict__ or not uses_weight_parking() or is_multi_rank_run():
+        return
+    model.__dict__[_PARKED_ATTR] = park_weights(composite, _vision_parameters(model)) > 0
+
+
+def _get_image_features(self, pixel_values: torch.Tensor, image_grid_thw: torch.LongTensor, **kwargs):
+    """Upstream's, its vision weights brought back to the device first where they were parked."""
+    if self.__dict__.get(_PARKED_ATTR):
+        restore_weights(_vision_parameters(self), "a call asked for image features")
+        self.__dict__[_PARKED_ATTR] = False
+    return UPSTREAM_GET_IMAGE_FEATURES(self, pixel_values, image_grid_thw, **kwargs)
+
+
+def _takes_fused_head(model: nn.Module, labels: torch.Tensor | None, logits_to_keep) -> bool:
+    """Whether a composite call takes its loss on ``softcapped_head_cross_entropy_sum``: a training call with labels
+    that keeps every logit and the composite's own loss, over a frozen, hook-free, bias-free ``nn.Linear`` head on CUDA
+    as wide as the vocabulary, under no autocast but the head's dtype."""
+    head, text = model.lm_head, model.config.text_config
+    weight = head.weight
+    return (
+        labels is not None
+        and model.training
+        and torch.is_grad_enabled()
+        and isinstance(logits_to_keep, int)
+        and logits_to_keep == 0
+        and uses_muse_glimmer_kernels()
+        and uses_fused_head()
+        and model.loss_function is _causal_lm_loss
+        and type(head) is nn.Linear
+        and head.bias is None
+        and head.out_features == text.vocab_size
+        and type(weight) is nn.Parameter
+        and not weight.requires_grad
+        and weight.is_cuda
+        and weight.dtype in _SUPPORTED_DTYPES
+        and not _has_hooks(head)
+        and not _has_global_hooks()
+        and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == weight.dtype)
+        and text.output_multiplier is not None
+        and bool(text.final_logit_softcapping)
+    )
+
+
+@can_return_tuple
+@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+def _composite_forward(
+    self,
+    input_ids: torch.LongTensor | None = None,
+    pixel_values: torch.Tensor | None = None,
+    image_grid_thw: torch.LongTensor | None = None,
+    pixel_values_videos: torch.Tensor | None = None,
+    video_grid_thw: torch.LongTensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    inputs_embeds: torch.Tensor | None = None,
+    labels: torch.LongTensor | None = None,
+    use_cache: bool | None = None,
+    logits_to_keep: int | torch.Tensor = 0,
+    mm_encoder_outputs: dict | None = None,
+    **kwargs,
+):
+    """Upstream's forward, where a training call without images parks the vision modules first and one that
+    :func:`_takes_fused_head` takes its loss on the fused head, returning no logits but their token accuracy."""
+    if pixel_values is None and pixel_values_videos is None and self.training and torch.is_grad_enabled():
+        _park_vision_weights(self)
+    inputs = {
+        "input_ids": input_ids,
+        "pixel_values": pixel_values,
+        "image_grid_thw": image_grid_thw,
+        "pixel_values_videos": pixel_values_videos,
+        "video_grid_thw": video_grid_thw,
+        "attention_mask": attention_mask,
+        "position_ids": position_ids,
+        "cache": cache,
+        "inputs_embeds": inputs_embeds,
+        "use_cache": use_cache,
+        "mm_encoder_outputs": mm_encoder_outputs,
+    }
+    if not _takes_fused_head(self, labels, logits_to_keep):
+        return UPSTREAM_COMPOSITE_FORWARD(self, **inputs, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+    outputs = self.model(**inputs, **kwargs)
+    hidden = outputs.last_hidden_state
+    fields = {
+        "cache": outputs.cache,
+        "hidden_states": outputs.hidden_states,
+        "attentions": outputs.attentions,
+        "image_outputs": outputs.image_outputs,
+        "video_outputs": outputs.video_outputs,
+    }
+    weight, text = self.lm_head.weight, self.config.text_config
+    if type(hidden) is not torch.Tensor or hidden.dtype != weight.dtype or hidden.device != weight.device:
+        # Upstream's head, over hidden states the fused head does not take.
+        logits = MuseHeadTransform.transform(self.config).scale_logits(self.lm_head(hidden))
+        loss = self.loss_function(logits, labels, text.vocab_size, **kwargs)
+        return glimmer.MuseGlimmerCausalLMOutputWithPast(loss=loss, logits=logits, **fields)
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    targets = _shifted_targets(labels, kwargs.get("shift_labels"), ignore_index, hidden.device)
+    total, hits = softcapped_head_cross_entropy_sum(
+        hidden, weight, targets, ignore_index, text.output_multiplier, text.final_logit_softcapping
+    )
+    loss = _reduced(total, targets, ignore_index, kwargs.get("num_items_in_batch"))
+    accuracy = hits.sum() / (targets != ignore_index).sum().clamp(min=1)
+    return MuseGlimmerFusedHeadOutput(loss=loss, logits=None, token_accuracy=accuracy, **fields)
+
+
+def _projection_key(module: nn.Module, x: torch.Tensor) -> tuple | None:
+    """A LoRA linear on ``lora_linear`` as its adapter, scale and dropout rate, a hook-free ``nn.Linear`` as ``()``,
+    anything else ``None``."""
+    if type(module) is lora_layer.Linear and _lora_reason(module, x) is None:
+        (name,) = module.active_adapters
+        dropout = module.lora_dropout[name]
+        return name, module.scaling[name], dropout.p if type(dropout) is nn.Dropout and dropout.training else 0.0
+    if type(module) is nn.Linear and not _has_hooks(module):
+        return ()
+    return None
+
+
+def _graph_key(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    **kwargs,
+) -> tuple | None:
+    """What a CUDA graph of the call holds fixed, or ``None`` where any part of the layer would leave the kernels, a
+    hook would go unrun or attention would leave FA3's varlen call, the one graph-tested, or infer document bounds on
+    the host: FA3's deterministic flag, the GLU combine, and each projection's adapter, scale and dropout rate."""
+    if attention_mask is not None or cache is not None or not uses_muse_glimmer_kernels():
+        return None
+    attn, mlp = layer.self_attn, layer.mlp
+    if type(attn) is not glimmer.MuseGlimmerTextAttention or type(mlp) is not glimmer.MuseGlimmerTextMLP:
+        return None
+    backend = attn.config._attn_implementation
+    if backend != "flash_attention_3" or any(kwargs.get(name) is None for name in _VARLEN_KWARGS):
+        return None
+    if _has_hooks(attn, mlp, mlp.act_fn) or _has_global_hooks():
+        return None
+    if _layer_reason(layer, hidden_states, kwargs) or _attention_reason(
+        attn, hidden_states, position_embeddings, kwargs
+    ):
+        return None
+    modules = (
+        attn.q_proj,
+        attn.k_proj,
+        attn.v_proj,
+        attn.gate_proj,
+        attn.o_proj,
+        mlp.gate_proj,
+        mlp.up_proj,
+        mlp.down_proj,
+    )
+    projections = tuple(_projection_key(module, hidden_states) for module in modules)
+    if None in projections:
+        return None
+    return flash_attention_deterministic(), _glu_combine(mlp), projections
+
+
+_graphed_decoder_layer_forward = build_graphed_forward(_decoder_layer_forward, _graph_key)
+
+
 def apply_muse_glimmer_patches() -> None:
     """Idempotent. Replace the decoder layer's, attention's and MLP's forwards with the kernel forwards that fall back
-    to upstream's, and register their warm-up; a moved upstream signature raises."""
+    to upstream's, give the composite the kernel loss (a loss set on a model instance still wins), the fused head and
+    the vision modules' parking, and register their warm-up; a moved upstream signature raises."""
     layer_cls, attention_cls, mlp_cls = (
         glimmer.MuseGlimmerTextDecoderLayer,
         glimmer.MuseGlimmerTextAttention,
@@ -334,9 +722,43 @@ def apply_muse_glimmer_patches() -> None:
     verify_upstream_parameters(mlp_cls.forward, ("self", "x"), patch)
     verify_upstream_parameters(glimmer.MuseGlimmerTextCenteredRMSNorm.forward, ("self", "x"), patch)
     verify_upstream_parameters(glimmer.MuseGlimmerRMSNorm.forward, ("self", "hidden_states"), patch)
-    for forward in (_decoder_layer_forward, _attention_forward, _mlp_forward):
+    loss_parameters = (
+        "logits",
+        "labels",
+        "vocab_size",
+        "num_items_in_batch",
+        "ignore_index",
+        "shift_labels",
+        "kwargs",
+    )
+    verify_upstream_parameters(ForCausalLMLoss, loss_parameters, patch)
+    composite_parameters = (
+        "self",
+        "input_ids",
+        "pixel_values",
+        "image_grid_thw",
+        "pixel_values_videos",
+        "video_grid_thw",
+        "attention_mask",
+        "position_ids",
+        "cache",
+        "inputs_embeds",
+        "labels",
+        "use_cache",
+        "logits_to_keep",
+        "mm_encoder_outputs",
+        "kwargs",
+    )
+    verify_upstream_parameters(glimmer.MuseGlimmerForConditionalGeneration.forward, composite_parameters, patch)
+    image_parameters = ("self", "pixel_values", "image_grid_thw", "kwargs")
+    verify_upstream_parameters(glimmer.MuseGlimmerModel.get_image_features, image_parameters, patch)
+    for forward in (_graphed_decoder_layer_forward, _attention_forward, _mlp_forward):
         setattr(forward, _FORWARD_ATTR, True)
     patch_layer_forward(attention_cls, _attention_forward)
     patch_layer_forward(mlp_cls, _mlp_forward)
-    patch_layer_forward(layer_cls, _decoder_layer_forward)
+    patch_layer_forward(layer_cls, _graphed_decoder_layer_forward)
+    # transformers' loss_function property returns a model's _loss_function where it has one.
+    glimmer.MuseGlimmerForConditionalGeneration._loss_function = staticmethod(_causal_lm_loss)
+    patch_layer_forward(glimmer.MuseGlimmerForConditionalGeneration, _composite_forward)
+    glimmer.MuseGlimmerModel.get_image_features = _get_image_features
     register_kernel_warmup(warm_muse_glimmer_kernels)

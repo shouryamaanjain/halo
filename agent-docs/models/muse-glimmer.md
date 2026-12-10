@@ -15,7 +15,7 @@ The checkpoint's keys are the module paths, so no conversion mapping is involved
 
 ## Loading
 
-The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on the generic dense path under FSDP2. transformers maps no causal-LM class for `muse_glimmer` or `muse_glimmer_text`, so `text_only_model: true` is refused, and every recipe loads the tower too. Text rows never reach it, so its parameters get no gradient ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)). After a 6-step full fine-tune on the release, the 809 tensors outside the language model (tower and projector) saved bit for bit as they shipped ([Status](#status)).
+The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on the generic dense path under FSDP2. transformers maps no causal-LM class for `muse_glimmer` or `muse_glimmer_text`, so `text_only_model: true` is refused, and every recipe loads the tower too. Text rows never reach it, so its parameters get no gradient ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)), and a one-GPU run parks its frozen weights in host memory ([Parked vision weights](#parked-vision-weights)). After a 6-step full fine-tune on the release, the 809 tensors outside the language model (tower and projector) saved bit for bit as they shipped ([Status](#status)).
 
 Reward modelling and classification build `MuseGlimmerForSequenceClassification` (`halo/models/upstream/seq_cls_heads.py`), a score head pooled at the last real token of the composite's backbone.
 
@@ -34,12 +34,55 @@ A module or call the kernels cannot take runs upstream's forward, and rank 0 log
 
 `kernels/test_muse_glimmer_kernels.py` holds each LoRA projection to PEFT's at ranks 8, 64 and 128 in fp32, bf16 and fp16. From one generator state the kernels leave the generator where PEFT does, and their output and gradients sit as close to an fp64 computation on PEFT's mask as PEFT's own. On the tiny model, the kernels match upstream's forwards within 1e-4 in fp32 with LoRA dropout and under both checkpointing modes, and no kernel compiles in a step after the warm-up.
 
-On one H100 80GB, the LoRA reference row `muse-glimmer-30b-sft-lora-1gpu` (rank 64, gradient checkpointing, one row a step) trained at these rates under the kit's `compare.py measure`, one run per point. The later column also carries the [direct FA3 entry](../optimization/flash-attention.md#usage).
+## Decoder-layer CUDA graphs
 
-| Tokens a step | Halo 1.3.0 | With the kernels | Peak allocated |
+A checkpointed decoder layer on these kernels replays its forward and its backward from CUDA graphs (`halo/models/layer_graphs.py`). At 1,024 tokens a step the eager layers take longer to launch their kernels on the host than the GPU takes to run them. A replayed layer launches each pass as one graph and a few copies.
+
+Once three optimizer steps in a row made the same layer calls, each layer captures its forward and its backward at its next call. All layers share one memory pool for the graphs' scratch, and their inputs and results sit in buffers outside it. A replayed layer runs through one autograd function that saves no tensor, so the checkpoint around it recomputes nothing. Its backward graph reads activations that come from one of three places, chosen at the capture in this order while memory allows:
+
+- The layer keeps the activations its forward graph wrote in the pool, and its backward replays the backward graph alone.
+- The forward graph stashes some of its projections' outputs in the pool, and a recompute graph rebuilds the activations around them ([Recompute stash](#recompute-stash)).
+- The backward replays the forward graph first.
+
+A recompute or a forward replay starts from the generator state the forward drew from, as the checkpoint's recompute does, so dropout draws the eager run's masks. A layer whose kept activations or stashed outputs a later replay may have overwritten, as under two forwards before one backward, replays its forward first.
+
+The captures are budgeted against the largest reserved peak of the steady steps before the first, and leave 4% of the device free. A layer keeps its activations while two layers' worth fit beside the pool and the outputs each later capture may stash, which save more recompute per byte. A layer that keeps none stashes as many outputs as fit and leaves each later capture room for its first. A first capture that does not fit closes the captures, and the layers run eagerly.
+
+A call replays only where nothing in the layer reads a value back to the host or runs code the graph would skip. Its attention runs FA3 on the varlen arguments the padding-free collator passes, with no attention mask or cache. Every projection runs on the LoRA kernel or as a plain linear, and no module inside the layer holds a hook, nor does any global module hook exist. A multi-rank run, a compiled layer, an uncheckpointed one, one under a reentrant, offloading or selective checkpoint and one on another attention backend run eagerly. A call whose shapes, dropout rates, adapter scales or deterministic setting differ from its capture's closes every capture for the rest of the run, and so do a parameter that moved and [parked weights](#parked-vision-weights) coming back. Rank 0 logs the reason, and the layers run eagerly from there.
+
+On the reference row at 1,024 tokens all 52 layers keep their activations, in a 17.79 GiB pool. At 4,096 tokens 51 of them recompute around stashed outputs and one replays its forward, in a 15.85 GiB pool (one run each). At 6,144 tokens no capture fits beside the peak, and the layers run eagerly on the eager stash.
+
+`HALO_LAYER_GRAPHS=0` keeps the layers eager, and `HALO_LAYER_GRAPHS_KEEP=0` keeps no activations. `models/test_layer_graphs.py` trains the tiny model on FA3 with and without graphs and holds the losses and adapter weights equal bit for bit, through kept activations, recompute graphs, gradient accumulation, two forwards before one backward, a shape change after the capture and each refusal.
+
+## Recompute stash
+
+Under non-reentrant gradient checkpointing a layer's backward first recomputes the layer's forward. The recompute stash (`halo/models/recompute_stash.py`) keeps some of the forward's projection outputs for that recompute. Given its output, a LoRA projection computes only its dropout mask and its down projection, which its backward reads, and a frozen plain linear computes nothing, so both skip the base weight's GEMM. A layer offers its outputs in the order of the recompute each saves per byte: the MLP's down, gate and up projections, then the attention's q, k, v, gate and o projections.
+
+Stashing starts after three optimizer steps and fills the memory the largest of their reserved peaks leaves free, beyond 4% of the device. Each layer stashes as many leading outputs as fit while leaving every later layer of the forward room for its first, and a call larger than any measured stashes nothing. A second forward of a layer on the same input before its backward drops the stash for that input, since neither recompute could tell its own. Once decoder layers capture CUDA graphs, the eager stash stops and the graphs stash into their pool. On the reference row at 6,144 tokens the stash may hold 13.63 GiB beside a 61.64 GiB reserved peak (one run). `HALO_RECOMPUTE_STASH=0` turns it off.
+
+## Fused softcapped head
+
+A training call of the composite with labels takes its loss on `softcapped_head_cross_entropy_sum` (`halo/kernels/cross_entropy.py`) where the head is a frozen, hook-free, bias-free `nn.Linear` on CUDA, as under LoRA. The head's GEMM writes the one logits plane the call holds. A Triton kernel writes the softcap's tanh over it and computes each row's loss and argmax. In the backward another writes the gradient of the head's output over the same plane before the GEMM of the hidden states' gradient. The eager head holds three planes at its peak (the tanh's output, the capped logits and their gradient), and at 6,144 tokens a bf16 plane is 2.31 GiB. Each elementwise op and its gradient round where torch's eager op rounds. The loss and the hidden states' gradient therefore equal, bit for bit, those of the eager head feeding the same cross-entropy kernel, in bf16, fp16 and fp32 (`kernels/test_cross_entropy.py`).
+
+Such a call returns no logits. In their place it returns `token_accuracy`, the share of scored targets their row's argmax hits, which the SFT trainer logs as `mean_token_accuracy`, as it does under Liger; `entropy` is not logged. A graph backpropagated twice raises at its second backward, since the first wrote over the plane. `HALO_MUSE_GLIMMER_FUSED_HEAD=0` keeps the eager head and its logits.
+
+## Parked vision weights
+
+A text-only run never reads the vision tower, adapter or projection. On one GPU, the first training forward without image or video inputs parks their frozen weights in pinned host memory (`halo/models/parked_weights.py`). Each stays a CUDA parameter whose storage the GPU reads in place through unified addressing, so any read of it still returns its values, at host-link speed. On the release that gives the stash and the layer graphs 3.58 GiB (809 tensors). A call that asks for image or video features brings them back to the device for the rest of the run, and the stash and the layer graphs measure again. A multi-rank run, a trained weight and `HALO_PARK_WEIGHTS=0` keep them on the device. `models/test_parked_weights.py` holds a parked composite's losses and gradients bit for bit to an unparked one's, on a text row, on an image row after it and on a text row after that.
+
+## Step time on the reference row
+
+On one H100 80GB, the LoRA reference row `muse-glimmer-30b-sft-lora-1gpu` (rank 64, dropout 0.05, gradient checkpointing) runs at these step times. Each is the mean of steps 6 to 25 of one run, timed between CUDA-synchronized step ends as the kit's recording times them. Halo 1.3.0's times at 1,024 and 4,096 tokens are the kit's `compare.py measure` of it, the others the same timing of its tree.
+
+| Length × rows | Halo 1.3.0 | With every lever above | Speedup |
 |---|---:|---:|---:|
-| 1,024 | 1,172 tok/s | 1,979 tok/s | 61.05 GiB, unchanged |
-| 4,096 | 2,172 tok/s | 3,204 tok/s | 71.20 GiB, unchanged |
+| 1,024 × 1 | 0.873 s | 0.234 s | 3.73× |
+| 2,048 × 1 | 1.074 s | 0.466 s | 2.31× |
+| 4,096 × 1 | 1.886 s | 1.024 s | 1.84× |
+| 1,024 × 6 | 2.793 s | 1.538 s | 1.82× |
+| 2,048 × 3 | 2.800 s | 1.556 s | 1.80× |
+
+None of the levers changes the training. With `FLASH_ATTENTION_DETERMINISTIC=1`, a run with all of them and a run with none give the same loss at each of 25 steps, the same float64 sum of squares of the gradients before each optimizer step and the same trained adapter weights, bit for bit, at 1,024 × 1, 1,024 × 6 and 4,096 × 1 (one pair of runs each). At 8,192 × 1, which the kit runs on the head only, a step takes 2.249 s, its peak 71.0 GiB allocated.
 
 ## Parallelism
 

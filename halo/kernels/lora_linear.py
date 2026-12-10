@@ -1,7 +1,8 @@
 """A LoRA linear, ``x @ W.T + s * (dropout(x) @ A.T) @ B.T``, as one autograd function over GEMMs. The dropout is
 torch's, which draws the mask PEFT's would from the same generator state; the backward applies that mask inside the
 low-rank product, and each low-rank term accumulates in the epilogue of the full-width GEMM instead of in passes of its
-own. The base weight takes no gradient."""
+own. The base weight takes no gradient. Given its known output, it and a frozen plain linear compute only what their
+backward reads."""
 
 from __future__ import annotations
 
@@ -111,7 +112,7 @@ def _masked_low_rank(g: torch.Tensor, a: torch.Tensor, mask: torch.Tensor, p: fl
 
 class _LoraLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, lora_a, lora_b, scaling: float, dropout_p: float):
+    def forward(ctx, x, weight, lora_a, lora_b, scaling: float, dropout_p: float, known: torch.Tensor | None):
         shape = x.shape
         contiguous = x.is_contiguous()
         rows = x.view(-1, shape[-1]) if contiguous else x.reshape(-1, shape[-1]).contiguous()
@@ -123,12 +124,20 @@ class _LoraLinear(torch.autograd.Function):
             if not contiguous:
                 dropped, mask = dropped.reshape(rows.shape).contiguous(), mask.reshape(rows.shape).contiguous()
         down = torch.nn.functional.linear(dropped, lora_a)
-        out = torch.nn.functional.linear(down, lora_b)
-        out.addmm_(rows, weight.t(), beta=scaling)
         ctx.save_for_backward(dropped, mask, down)
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks.
         ctx.weights = (weight, lora_a, lora_b)
         ctx.scaling, ctx.dropout_p = scaling, dropout_p
+        if known is not None:
+            if known.shape != (*shape[:-1], weight.shape[0]) or known.dtype != x.dtype or known.device != x.device:
+                raise ValueError(
+                    f"lora_linear was given a known output {tuple(known.shape)} {known.dtype} on {known.device} for an "
+                    f"input {tuple(shape)} {x.dtype} on {x.device} and {weight.shape[0]} output features: it must be "
+                    "this call's own output."
+                )
+            return known
+        out = torch.nn.functional.linear(down, lora_b)
+        out.addmm_(rows, weight.t(), beta=scaling)
         return out.view(*shape[:-1], weight.shape[0])
 
     @staticmethod
@@ -154,7 +163,7 @@ class _LoraLinear(torch.autograd.Function):
             da = torch.addmm(lora_a, through_b.t(), dropped, beta=0, alpha=scaling)
         if ctx.needs_input_grad[3]:
             db = torch.addmm(lora_b, grad.t(), down, beta=0, alpha=scaling)
-        return dx, None, da, db, None, None
+        return dx, None, da, db, None, None, None
 
 
 def lora_linear(
@@ -164,10 +173,48 @@ def lora_linear(
     lora_b: torch.Tensor,
     scaling: float,
     dropout_p: float,
+    known: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``x @ weight.T + scaling * (dropout(x) @ lora_a.T) @ lora_b.T`` for a frozen ``weight`` and an inverted dropout
-    of rate ``dropout_p`` (0 for none), in ``x``'s dtype, which all three weights share."""
-    return _LoraLinear.apply(x, weight, lora_a, lora_b, scaling, dropout_p)
+    of rate ``dropout_p`` (0 for none), in ``x``'s dtype, which all three weights share. ``known`` is that result from
+    an earlier call on the same input at the same generator state, as a checkpoint's recompute makes: the call then
+    computes only what its backward reads and returns ``known``."""
+    return _LoraLinear.apply(x, weight, lora_a, lora_b, scaling, dropout_p, known)
+
+
+class _FrozenLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, known: torch.Tensor | None):
+        shape = (*x.shape[:-1], weight.shape[0])
+        if known is None:
+            out = torch.mm(x.reshape(-1, x.shape[-1]), weight.t()).view(shape)
+        elif known.shape != shape or known.dtype != x.dtype or known.device != x.device:
+            raise ValueError(
+                f"frozen_linear was given a known output {tuple(known.shape)} {known.dtype} on {known.device} for an "
+                f"input {tuple(x.shape)} {x.dtype} on {x.device} and {weight.shape[0]} output features: it must be "
+                "this call's own output."
+            )
+        else:
+            out = known
+        # Held as it is, past the saved-tensor hooks: a call given its output saves what the call that made it saved.
+        ctx.weight = weight
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        weight = ctx.weight
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.mm(grad_out.reshape(-1, grad_out.shape[-1]), weight).view(*grad_out.shape[:-1], weight.shape[1])
+        return dx, None, None
+
+
+def frozen_linear(x: torch.Tensor, weight: torch.Tensor, known: torch.Tensor | None = None) -> torch.Tensor:
+    """``x @ weight.T`` for a frozen bias-free ``weight`` in ``x``'s dtype, the product ``F.linear`` runs. ``known`` is
+    that result from an earlier call on the same input, as a checkpoint's recompute makes: the call then returns it,
+    computing nothing, and saves for its backward what the call that made it saved."""
+    return _FrozenLinear.apply(x, weight, known)
 
 
 def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:

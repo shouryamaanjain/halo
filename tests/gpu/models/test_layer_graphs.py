@@ -1,0 +1,963 @@
+#!/usr/bin/env python
+"""Muse Glimmer's decoder layers replaying CUDA graphs, and recomputing around stashed MLP outputs, against the same
+optimizer steps run eagerly under FA3's deterministic backward, losses and adapter weights bit for bit: captures after
+three steps alike, kept activations, recompute graphs, the replay clock, gradient accumulation and two forwards before a
+backward; what closes or refuses captures; and the eager stash's budget, keys and stand-down."""
+
+import contextlib
+import copy
+import os
+import types
+import weakref
+from unittest import mock
+
+import torch
+from peft import LoraConfig, get_peft_model
+from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
+from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
+
+from halo.models import layer_graphs, recompute_stash
+from halo.models.attention.fa3_varlen import install_flash_attention_3_direct_varlen
+from halo.models.families import muse_glimmer as family
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
+
+# The benchmark row's targets: every attention and MLP projection but the attention's gate, a plain frozen linear.
+TARGETS = r".*\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+LAYERS = TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
+LENGTH = 96
+# The optimizer step whose forward captures: three steps alike come first.
+CAPTURE_STEP = layer_graphs.STABLE_STEPS
+# The optimizer step whose forward first stashes eagerly.
+STASH_STEP = recompute_stash.MEASURED_STEPS
+# FA3 has no kernel for the tiny config's head_dim of 32.
+HEAD_DIM = 64
+# A layer's stashed outputs at LENGTH tokens in the stash's order: the MLP's down, gate and up projections, then the
+# attention's q, k, v, gate and o.
+_WIDTHS = (
+    TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
+    TINY_MUSE_GLIMMER_TEXT_CONFIG["intermediate_size"],
+    TINY_MUSE_GLIMMER_TEXT_CONFIG["intermediate_size"],
+    TINY_MUSE_GLIMMER_TEXT_CONFIG["num_attention_heads"] * HEAD_DIM,
+    TINY_MUSE_GLIMMER_TEXT_CONFIG["num_key_value_heads"] * HEAD_DIM,
+    TINY_MUSE_GLIMMER_TEXT_CONFIG["num_key_value_heads"] * HEAD_DIM,
+    TINY_MUSE_GLIMMER_TEXT_CONFIG["num_attention_heads"] * HEAD_DIM,
+    TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
+)
+STASH_SIZES = tuple(LENGTH * width * torch.bfloat16.itemsize for width in _WIDTHS)
+FIRST_STASH_BYTES, FULL_STASH_BYTES = STASH_SIZES[0], sum(STASH_SIZES)
+
+
+def _model() -> torch.nn.Module:
+    torch.manual_seed(0)
+    config = MuseGlimmerTextConfig(**{**TINY_MUSE_GLIMMER_TEXT_CONFIG, "head_dim": HEAD_DIM})
+    config._attn_implementation = "flash_attention_3"
+    model = glimmer.MuseGlimmerTextModel(config)
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "layernorm" in name:
+                parameter.normal_(std=0.1)
+    model = get_peft_model(
+        model,
+        LoraConfig(target_modules=TARGETS, r=8, lora_alpha=16, lora_dropout=0.05),
+        autocast_adapter_dtype=False,
+    )
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_B" in name:
+                parameter.normal_(std=0.02)
+    model = model.to("cuda", torch.bfloat16)
+    model.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.enable_input_require_grads()
+    return model.train()
+
+
+def _batch(length: int, seed: int) -> tuple:
+    generator = torch.Generator().manual_seed(seed)
+    tokens = torch.randint(TINY_MUSE_GLIMMER_TEXT_CONFIG["vocab_size"], (1, length), generator=generator).cuda()
+    bounds = torch.tensor([0, length], dtype=torch.int32, device="cuda")
+    kwargs = {
+        "position_ids": torch.arange(length, device="cuda")[None],
+        "cu_seq_lens_q": bounds,
+        "cu_seq_lens_k": bounds,
+        "max_length_q": length,
+        "max_length_k": length,
+    }
+    target = torch.randn(1, length, TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"], generator=generator).cuda()
+    return tokens, kwargs, target
+
+
+def _batches(count: int, length: int = LENGTH) -> list[list[tuple]]:
+    """One batch an optimizer step."""
+    return [[_batch(length, seed)] for seed in range(count)]
+
+
+def _loss(model, batch) -> torch.Tensor:
+    tokens, kwargs, target = batch
+    out = model(input_ids=tokens, use_cache=False, **kwargs).last_hidden_state
+    return (out.float() * target).mean()
+
+
+def _first_adapter_weight(model) -> torch.nn.Parameter:
+    return next(p for name, p in model.named_parameters() if name.endswith("lora_A.default.weight"))
+
+
+def _layers(model) -> torch.nn.ModuleList:
+    return model.base_model.model.layers
+
+
+@contextlib.contextmanager
+def _session(graphs: bool):
+    """A fresh process-wide graph session and stash budget, the last ones' optimizer hooks removed, the knob and FA3's
+    deterministic backward."""
+    for hook in (layer_graphs._session._hook, recompute_stash._budget._hook):
+        if hook is not None:
+            hook.remove()
+    layer_graphs._session = layer_graphs._Session()
+    recompute_stash._budget = recompute_stash._Budget()
+    env = {"HALO_LAYER_GRAPHS": "1" if graphs else "0", "FLASH_ATTENTION_DETERMINISTIC": "1"}
+    with mock.patch.dict(os.environ, env):
+        yield layer_graphs._session
+
+
+def _train(
+    model,
+    steps: list[list[tuple]],
+    graphs: bool,
+    seed: int = 1234,
+    watch=None,
+    accumulate: bool = False,
+    before_backward=None,
+):
+    """One optimizer step per entry of ``steps``: its batches' losses summed before one backward, or with
+    ``accumulate`` a backward each. Returns the losses, the adapter weights after and the session; ``watch(step,
+    session)`` runs after each step, and ``before_backward(step)`` between a summed loss's forwards and its backward."""
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+    losses = []
+    with _session(graphs) as session:
+        torch.cuda.manual_seed(seed)
+        for index, batches in enumerate(steps):
+            optimizer.zero_grad(set_to_none=True)
+            if accumulate:
+                loss = torch.zeros((), device="cuda")
+                for batch in batches:
+                    batch_loss = _loss(model, batch)
+                    batch_loss.backward()
+                    loss = loss + batch_loss.detach()
+            else:
+                loss = sum(_loss(model, batch) for batch in batches)
+                if before_backward is not None:
+                    before_backward(index)
+                loss.backward()
+            optimizer.step()
+            losses.append(loss.detach())
+            if watch is not None:
+                watch(index, session)
+    weights = {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
+    return losses, weights, session
+
+
+def _captured_per_step(model, steps, **train) -> tuple[tuple, list[int]]:
+    counts = []
+    run = _train(model, steps, graphs=True, watch=lambda _, s: counts.append(len(s.captured)), **train)
+    return run, counts
+
+
+@contextlib.contextmanager
+def _counting_replays():
+    """Lists the forward and the recompute graphs' replays append to: a forward graph's at each call, and at each
+    backward that found its activations or stashed output gone; a recompute graph's at each backward of a stashing
+    layer."""
+    replays = {"forward": [], "recompute": []}
+    forward, recompute = layer_graphs._LayerGraphs.replay_forward, layer_graphs._LayerGraphs.replay_recompute
+
+    def counted_forward(graphs, *args):
+        replays["forward"].append(graphs.index)
+        return forward(graphs, *args)
+
+    def counted_recompute(graphs, *args):
+        replays["recompute"].append(graphs.index)
+        return recompute(graphs, *args)
+
+    with (
+        mock.patch.object(layer_graphs._LayerGraphs, "replay_forward", counted_forward),
+        mock.patch.object(layer_graphs._LayerGraphs, "replay_recompute", counted_recompute),
+    ):
+        yield replays
+
+
+def _replays_per_step(model, steps, **train) -> tuple[tuple, list[tuple[int, int]]]:
+    """The run, and each step's forward and recompute graph replays."""
+    with _counting_replays() as replays:
+        totals = [(0, 0)]
+
+        def watch(*_):
+            totals.append((len(replays["forward"]), len(replays["recompute"])))
+
+        run = _train(model, steps, graphs=True, watch=watch, **train)
+    return run, [(f - pf, r - pr) for (pf, pr), (f, r) in zip(totals, totals[1:], strict=False)]
+
+
+@contextlib.contextmanager
+def _tracking_graphs():
+    """Weak references to every layer's graphs captured inside, and the memory pools they were captured into."""
+    built, pools = [], []
+    capture = layer_graphs._LayerGraphs.capture
+
+    def tracked(graphs, *args, **kwargs):
+        built.append(weakref.ref(graphs))
+        try:
+            return capture(graphs, *args, **kwargs)
+        finally:
+            if (pool := layer_graphs._session.pool) is not None and pool not in pools:
+                pools.append(pool)
+
+    with mock.patch.object(layer_graphs._LayerGraphs, "capture", tracked):
+        yield built, pools
+
+
+def _graphs_of(session) -> list:
+    return [layer.__dict__[layer_graphs._GRAPHS_ATTR] for layer in session.captured]
+
+
+def _kept(session) -> int:
+    return sum(graphs.keeps for graphs in _graphs_of(session))
+
+
+def _stashing(session) -> int:
+    return sum(graphs.stashes for graphs in _graphs_of(session))
+
+
+def _same_run(eager, graphed) -> None:
+    (eager_losses, eager_weights, _), (losses, weights, _) = eager, graphed
+    assert len(losses) == len(eager_losses)
+    for step, (got, want) in enumerate(zip(losses, eager_losses, strict=True)):
+        assert torch.equal(got, want), f"step {step + 1}: loss {got.item()!r} where eager gave {want.item()!r}"
+    assert weights.keys() == eager_weights.keys() and weights
+    moved = [name for name in weights if not torch.equal(weights[name], eager_weights[name])]
+    assert not moved, f"{len(moved)} adapter weights differ from the eager run's, {moved[0]} among them"
+
+
+def _pool_segments(pool) -> list[dict]:
+    """The segments of the graphs' memory pool ``pool`` the allocator still holds; none for no pool."""
+    if pool is None:
+        return []
+    return [s for s in torch.cuda.memory._snapshot()["segments"] if tuple(s["segment_pool_id"]) == tuple(pool)]
+
+
+def _live_in_pool(pool) -> int:
+    """Bytes of the blocks in use in the graphs' memory pool ``pool``."""
+    return sum(b["size"] for s in _pool_segments(pool) for b in s["blocks"] if b["state"] == "active_allocated")
+
+
+def _freed(built: list, pools: list) -> None:
+    """Every graph built is gone, and the allocator holds no memory of the pools they were captured into."""
+    alive = sum(ref() is not None for ref in built)
+    assert built and not alive, f"{alive} of {len(built)} layers' graphs outlived the close"
+    left = [segment for pool in pools for segment in _pool_segments(pool)]
+    assert pools and not left, (
+        f"the close left {len(left)} segments of the graphs' pools, {sum(s['total_size'] for s in left)} bytes"
+    )
+
+
+def _eager(model, steps, **train) -> tuple:
+    """The steps eagerly, with nothing stashed."""
+    with mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}):
+        return _train(copy.deepcopy(model), steps, graphs=False, **train)
+
+
+def test_graphs_replay_the_eager_steps(model) -> None:
+    """Captures wait for three steps that made the same calls, then every layer replays, bit for bit."""
+    steps = _batches(CAPTURE_STEP + 3)
+    graphed, counts = _captured_per_step(copy.deepcopy(model), steps)
+    assert counts == [0] * CAPTURE_STEP + [LAYERS] * 3, counts
+    assert graphed[2].closed is None, graphed[2].closed
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_another_step_restarts_the_count(model) -> None:
+    """A step of another length between two alike breaks the run of steps a capture waits for."""
+    lengths = [LENGTH, LENGTH, LENGTH + 32] + [LENGTH] * (CAPTURE_STEP + 1)
+    steps = [[_batch(length, seed)] for seed, length in enumerate(lengths)]
+    graphed, counts = _captured_per_step(copy.deepcopy(model), steps)
+    assert counts == [0] * (len(lengths) - 1) + [LAYERS], counts
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_each_backward_rebuilds_its_activations_as_the_capture_chose(model) -> None:
+    """Kept activations rebuild nothing; with the knob off every layer recomputes around its stashed MLP output; with
+    the stash off too each one replays its forward."""
+    steps = _batches(CAPTURE_STEP + 3)
+    eager = _eager(model, steps)
+    kept, counts = _replays_per_step(copy.deepcopy(model), steps)
+    assert counts == [(0, 0)] * CAPTURE_STEP + [(LAYERS, 0)] * 3 and _kept(kept[2]) == LAYERS, counts
+    _same_run(eager, kept)
+    with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}):
+        stashed, counts = _replays_per_step(copy.deepcopy(model), steps)
+    assert counts == [(0, 0)] * CAPTURE_STEP + [(LAYERS, LAYERS)] * 3, counts
+    assert _kept(stashed[2]) == 0 and _stashing(stashed[2]) == LAYERS, _stashing(stashed[2])
+    _same_run(eager, stashed)
+    with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0", "HALO_RECOMPUTE_STASH": "0"}):
+        replayed, counts = _replays_per_step(copy.deepcopy(model), steps)
+    assert counts == [(0, 0)] * CAPTURE_STEP + [(2 * LAYERS, 0)] * 3 and _stashing(replayed[2]) == 0, counts
+    _same_run(eager, replayed)
+
+
+def test_a_stashing_capture_holds_its_stash_alone(model) -> None:
+    """Past their capture, layers that keep nothing hold nothing in the graphs' pool but each stashing layer's stashed
+    outputs, all three where memory allows: none of the activations a forward graph's capture made, and no cuBLAS
+    workspace."""
+    steps = _batches(CAPTURE_STEP + 1)
+
+    def held(stash: str) -> int:
+        live = []
+        with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0", "HALO_RECOMPUTE_STASH": stash}):
+            watch = lambda _, session: live.append(_live_in_pool(session.pool))  # noqa: E731
+            session = _train(copy.deepcopy(model), steps, graphs=True, watch=watch)[2]
+        assert len(session.captured) == LAYERS and _stashing(session) == (LAYERS if stash == "1" else 0)
+        return live[CAPTURE_STEP]
+
+    assert (unstashed := held("0")) == 0, f"captures that keep nothing hold {unstashed} bytes in their pool"
+    stashed = held("1")
+    assert stashed == LAYERS * FULL_STASH_BYTES, f"stashing captures hold {stashed} bytes, not {LAYERS} full stashes'"
+
+
+def test_each_capture_recomputes_around_the_outputs_it_stashed(model) -> None:
+    """Captures stashing each count of outputs from one to all eight hold those alone in the pool and replay the eager
+    steps bit for bit, the projections whose output is held skipping their product."""
+    steps = _batches(CAPTURE_STEP + 2)
+    live = []
+    with (
+        mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}),
+        mock.patch.object(
+            layer_graphs._Session, "stash_count", lambda session: 1 + len(session.captured) % len(STASH_SIZES)
+        ),
+    ):
+        watch = lambda _, session: live.append(_live_in_pool(session.pool))  # noqa: E731
+        graphed = _train(copy.deepcopy(model), steps, graphs=True, watch=watch)
+    counts = [len(graphs.stashed) for graphs in _graphs_of(graphed[2])]
+    assert counts == [1 + index % len(STASH_SIZES) for index in range(LAYERS)], counts
+    want = sum(sum(STASH_SIZES[:count]) for count in counts)
+    assert live[CAPTURE_STEP] == want, f"the captures hold {live[CAPTURE_STEP]} bytes in their pool, not {want}"
+    _same_run(_eager(model, steps), graphed)
+
+
+def _stand_in_capture(keeps: bool, stashed: tuple) -> types.SimpleNamespace:
+    """A captured layer as the session's policies read it."""
+    layer = types.SimpleNamespace()
+    graphs = types.SimpleNamespace(keeps=keeps, stashes=bool(stashed), stashed=stashed)
+    layer.__dict__[layer_graphs._GRAPHS_ATTR] = graphs
+    return layer
+
+
+def test_a_capture_stashes_what_fits_beside_each_later_ones_first(model) -> None:
+    """The capture stashes all three outputs where they fit with each later capture's first beside them and the scratch
+    a later recompute of the other two takes, fewer where only fewer do, and none where not even its first fits. Once a
+    recompute graph took back its first output alone, the scratch is in the pool already."""
+    sizes, later = (10, 40, 40), 5
+    for captured, scratch in (([], 80), ([_stand_in_capture(False, (0,))], 0)):
+        session = layer_graphs._Session()
+        session.previous = {("call", index) for index in range(len(captured) + later + 1)}
+        session.captured = captured
+        reserve = later * 10 + scratch
+        for budget, count in ((90 + reserve, 3), (90 + reserve - 1, 2), (50 + reserve - 1, 1), (9, 0)):
+            with (
+                mock.patch.object(layer_graphs, "stash_sizes", lambda: sizes),
+                mock.patch.object(layer_graphs._Session, "fits", lambda _, extra=0, budget=budget: extra <= budget),
+            ):
+                assert session.stash_count() == count, (scratch, budget, session.stash_count(), count)
+
+
+def test_kept_activations_leave_each_later_capture_its_whole_stash(model) -> None:
+    """A capture keeps its activations only where two layers' fit beside every output each later capture may stash:
+    the first capture's measured by an eager recompute before it, or tried where none was, and a later one's by the
+    first capture that kept."""
+    for kept, measured, asked_for in ((1000, 0, [2 * 1000 + 5 * 90]), (None, 700, [2 * 700 + 5 * 90]), (None, 0, [])):
+        session = layer_graphs._Session()
+        session.kept_bytes, session.activation_bytes = kept, measured
+        session.previous = {("call", index) for index in range(6)}
+        asked = []
+        with (
+            mock.patch.object(layer_graphs, "stash_sizes", lambda: (10, 40, 40)),
+            mock.patch.object(layer_graphs._Session, "fits", lambda _, extra=0: asked.append(extra) or True),
+        ):
+            assert session.may_keep()
+        assert asked == asked_for, (kept, measured, asked)
+
+
+def test_an_eager_recompute_measures_a_layers_activations(model) -> None:
+    """Before the first capture, each eager recompute's activations are measured: what the first capture keeps."""
+    steps = _batches(CAPTURE_STEP + 1)
+    measured = []
+    watch = lambda index, session: measured.append((session.activation_bytes, session.kept_bytes))  # noqa: E731
+    _train(copy.deepcopy(model), steps, graphs=True, watch=watch)
+    activations, kept = measured[CAPTURE_STEP]
+    assert measured[0][0] > 0 and activations == measured[CAPTURE_STEP - 1][0], measured
+    assert kept is not None and abs(activations - kept) <= kept // 2, (activations, kept)
+
+
+def test_a_budget_for_two_layers_keeps_two(model) -> None:
+    """The gate's answer decides each capture: the first two keep, the rest recompute around their stash."""
+    steps = _batches(CAPTURE_STEP + 3)
+    with mock.patch.object(layer_graphs._Session, "may_keep", lambda session: _kept(session) < 2):
+        graphed, counts = _replays_per_step(copy.deepcopy(model), steps)
+    assert _kept(graphed[2]) == 2 and _stashing(graphed[2]) == LAYERS - 2, _kept(graphed[2])
+    assert counts[CAPTURE_STEP:] == [(LAYERS, LAYERS - 2)] * 3, counts
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_a_forward_that_stashes_nothing_replays_itself(model) -> None:
+    """A capture the family's forward stashed no output in recomputes by replaying its forward graph."""
+    steps = _batches(CAPTURE_STEP + 2)
+    with (
+        mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}),
+        mock.patch.object(family, "_takes_known_output", lambda mlp, x: False),
+    ):
+        graphed, counts = _replays_per_step(copy.deepcopy(model), steps)
+    assert counts[CAPTURE_STEP:] == [(2 * LAYERS, 0)] * 2 and _stashing(graphed[2]) == 0, counts
+    _same_run(_eager(model, steps), graphed)
+
+
+def _first_capture_pool(model, keep: bool) -> int:
+    """The pool one capture alone takes, keeping its activations or not."""
+    may_capture = layer_graphs._Session.may_capture
+
+    def first_only(session, call):
+        return may_capture(session, call) and not session.captured
+
+    env = {"HALO_LAYER_GRAPHS_KEEP": "1" if keep else "0", "HALO_RECOMPUTE_STASH": "0"}
+    with mock.patch.dict(os.environ, env), mock.patch.object(layer_graphs._Session, "may_capture", first_only):
+        session = _train(copy.deepcopy(model), _batches(CAPTURE_STEP + 1), graphs=True)[2]
+    assert len(session.captured) == 1 and _kept(session) == keep, (len(session.captured), _kept(session))
+    return session.pool_bytes
+
+
+def test_a_first_capture_too_large_to_keep_is_taken_again(model) -> None:
+    """A gate on the pool that one kept capture overflows and one recomputing capture fits: the first capture, kept, is
+    freed with its pool, taken again recomputing, and every capture after it recomputes."""
+    kept_pool, recomputing_pool = _first_capture_pool(model, keep=True), _first_capture_pool(model, keep=False)
+    assert kept_pool > recomputing_pool, (kept_pool, recomputing_pool)
+
+    def fits(session, extra=0):
+        return session.pool_bytes + extra < kept_pool
+
+    steps = _batches(CAPTURE_STEP + 3)
+    with (
+        mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}),
+        mock.patch.object(layer_graphs._Session, "fits", fits),
+        _tracking_graphs() as (built, pools),
+    ):
+        graphed, counts = _replays_per_step(copy.deepcopy(model), steps)
+    session = graphed[2]
+    assert len(session.captured) == LAYERS and _kept(session) == 0 and not session.keeping, _kept(session)
+    assert session.kept_bytes > 0 and counts[CAPTURE_STEP:] == [(2 * LAYERS, 0)] * 3, (session.kept_bytes, counts)
+    assert len(built) == LAYERS + 1 and built[0]() is None, len(built)
+    assert len(pools) == 2 and not _pool_segments(pools[0]), (pools, len(_pool_segments(pools[0])))
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_gradient_accumulation(model) -> None:
+    """Two forwards and backwards a step, each backward on what its own forward kept or stashed."""
+    steps = [[_batch(LENGTH, 2 * seed), _batch(LENGTH, 2 * seed + 1)] for seed in range(CAPTURE_STEP + 3)]
+    eager = _eager(model, steps, accumulate=True)
+    graphed, counts = _replays_per_step(copy.deepcopy(model), steps, accumulate=True)
+    assert counts[CAPTURE_STEP:] == [(2 * LAYERS, 0)] * 3 and _kept(graphed[2]) == LAYERS, counts
+    _same_run(eager, graphed)
+    with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}):
+        stashed, counts = _replays_per_step(copy.deepcopy(model), steps, accumulate=True)
+    assert counts[CAPTURE_STEP:] == [(2 * LAYERS, 2 * LAYERS)] * 3, counts
+    _same_run(eager, stashed)
+
+
+def test_two_forwards_before_one_backward(model) -> None:
+    """Each forward's output is a copy, so the second forward's replay leaves the first one's backward its inputs; the
+    second forward overwrote what the first kept or stashed, so the first one's backward replays its forward first."""
+    steps = [[_batch(LENGTH, 2 * seed), _batch(LENGTH, 2 * seed + 1)] for seed in range(CAPTURE_STEP + 3)]
+    eager = _eager(model, steps)
+    graphed, counts = _replays_per_step(copy.deepcopy(model), steps)
+    assert len(graphed[2].captured) == LAYERS == _kept(graphed[2]), len(graphed[2].captured)
+    assert counts[CAPTURE_STEP:] == [(3 * LAYERS, 0)] * 3, counts
+    _same_run(eager, graphed)
+    with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}):
+        stashed, counts = _replays_per_step(copy.deepcopy(model), steps)
+    assert counts[CAPTURE_STEP:] == [(3 * LAYERS, 2 * LAYERS)] * 3, counts
+    _same_run(eager, stashed)
+
+
+def test_a_replay_of_an_earlier_capture_rebuilds_every_later_layer(model) -> None:
+    """The first layer's forward runs once more between a forward and its backward. Its scratch may lie on what every
+    later layer kept or stashed, so the clock sends each backward to its forward graph first, and the first layer's
+    own backward finds another call's activations."""
+    steps = _batches(CAPTURE_STEP + 2)
+    first = {}
+
+    def record(module, args, kwargs):
+        first["call"] = (args, kwargs)
+
+    def run(train_model, graphs: bool):
+        def again(step):
+            args, kwargs = first["call"]
+            _layers(train_model)[0](*args, **kwargs)
+
+        hook = _layers(train_model)[0].register_forward_pre_hook(record, with_kwargs=True)
+        try:
+            if graphs:
+                return _replays_per_step(train_model, steps, before_backward=again)
+            return _train(train_model, steps, graphs=False, before_backward=again)
+        finally:
+            hook.remove()
+
+    with mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}):
+        eager = run(copy.deepcopy(model), graphs=False)
+    kept, counts = run(copy.deepcopy(model), graphs=True)
+    assert _kept(kept[2]) == LAYERS and counts[CAPTURE_STEP:] == [(2 * LAYERS + 1, 0)] * 2, counts
+    _same_run(eager, kept)
+    with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}):
+        stashed, counts = run(copy.deepcopy(model), graphs=True)
+    assert _stashing(stashed[2]) == LAYERS and counts[CAPTURE_STEP:] == [(2 * LAYERS + 1, LAYERS)] * 2, counts
+    _same_run(eager, stashed)
+
+
+def test_a_shape_change_closes_captures(model) -> None:
+    """The close frees the graphs and the activations they kept, and hands the whole pool and the capture stream's
+    BLAS workspaces back to the device."""
+    lengths = [LENGTH] * (CAPTURE_STEP + 2) + [LENGTH + 32, LENGTH]
+    steps = [[_batch(length, seed)] for seed, length in enumerate(lengths)]
+    counts, pools, streams = [], [], set()
+
+    def watch(step, session):
+        counts.append(len(session.captured))
+        if session.pool is not None:
+            pools.append((session.pool, _live_in_pool(session.pool)))
+            streams.add(session.stream.cuda_stream)
+
+    with _tracking_graphs() as (built, captured_pools):
+        graphed = _train(copy.deepcopy(model), steps, graphs=True, watch=watch)
+    assert counts == [0] * CAPTURE_STEP + [LAYERS] * 2 + [0] * 2, counts
+    assert "changed its shapes" in (graphed[2].closed or ""), graphed[2].closed
+    (pool, kept), *_ = pools
+    assert kept > 0, "the captures kept nothing in their pool, so the close had nothing to free"
+    assert captured_pools == [pool], (captured_pools, pool)
+    _freed(built, captured_pools)
+    left = [s for s in torch.cuda.memory._snapshot()["segments"] if s["stream"] in streams]
+    assert streams and not left, (
+        f"the close left {len(left)} segments on the capture stream, its workspaces among them"
+    )
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_a_larger_eager_call_closes_captures(model) -> None:
+    """An evaluation at two rows after the capture runs eagerly beside the pool, so it closes captures and frees it."""
+    tokens = torch.randint(TINY_MUSE_GLIMMER_TEXT_CONFIG["vocab_size"], (2, LENGTH), device="cuda")
+
+    def evaluating(train_model):
+        def watch(step, session):
+            if step == CAPTURE_STEP:
+                train_model.eval()
+                with torch.no_grad():
+                    train_model(input_ids=tokens, use_cache=False)
+                train_model.train()
+
+        return watch
+
+    steps = _batches(CAPTURE_STEP + 2)
+    graphed_model, eager_model = copy.deepcopy(model), copy.deepcopy(model)
+    with _tracking_graphs() as (built, pools):
+        graphed = _train(graphed_model, steps, graphs=True, watch=evaluating(graphed_model))
+    assert "larger than its capture" in (graphed[2].closed or ""), graphed[2].closed
+    _freed(built, pools)
+    with mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}):
+        eager = _train(eager_model, steps, graphs=False, watch=evaluating(eager_model))
+    _same_run(eager, graphed)
+
+
+def test_a_moved_parameter_closes_captures(model) -> None:
+    """An adapter weight given new storage after the capture closes captures at its layer's next call."""
+    graphed_model = copy.deepcopy(model)
+
+    def watch(step, session):
+        if step == CAPTURE_STEP:
+            weight = _first_adapter_weight(graphed_model)
+            weight.data = weight.data.clone()
+
+    steps = _batches(CAPTURE_STEP + 2)
+    graphed = _train(graphed_model, steps, graphs=True, watch=watch)
+    assert not graphed[2].captured and "moved" in (graphed[2].closed or ""), graphed[2].closed
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_a_parameter_moved_before_its_backward_raises(model) -> None:
+    """The backward graph would read the storage the weight left, so the backward raises."""
+    graphed_model = copy.deepcopy(model)
+    raised = []
+
+    def watch(step, session):
+        if step != CAPTURE_STEP:
+            return
+        loss = _loss(graphed_model, _batch(LENGTH, 99))
+        weight = _first_adapter_weight(graphed_model)
+        weight.data = weight.data.clone()
+        try:
+            loss.backward()
+        except RuntimeError as e:
+            raised.append(str(e))
+
+    _train(graphed_model, _batches(CAPTURE_STEP + 1), graphs=True, watch=watch)
+    assert raised and "replaced, moved" in raised[0], raised
+
+
+def test_an_earlier_steps_peak_refuses_the_capture(model) -> None:
+    """A reserved peak the second step reached bounds the capture, though the allocator gave it back since."""
+    total = torch.cuda.mem_get_info()[1]
+    extra = {"bytes": 0}
+    peak = torch.cuda.max_memory_reserved
+
+    def watch(step, session):
+        extra["bytes"] = total if step == 0 else 0
+
+    steps = _batches(CAPTURE_STEP + 1)
+    with mock.patch.object(torch.cuda, "max_memory_reserved", lambda *a, **k: peak(*a, **k) + extra["bytes"]):
+        graphed = _train(copy.deepcopy(model), steps, graphs=True, watch=watch)
+    session = graphed[2]
+    assert session.peak >= total and not session.captured and session.pool_bytes == 0, session.peak
+    assert "reserved peak" in (session.closed or ""), session.closed
+
+
+def test_a_peak_near_the_device_refuses_the_capture(model) -> None:
+    steps = _batches(CAPTURE_STEP + 1)
+    with mock.patch.object(recompute_stash, "HEADROOM_FRACTION", 1.0):
+        graphed = _train(copy.deepcopy(model), steps, graphs=True)
+    session = graphed[2]
+    assert not session.captured and session.pool_bytes == 0 and "pool" in (session.closed or ""), session.closed
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_a_pool_too_large_releases_the_capture(model) -> None:
+    """The gate passes the peak alone and refuses it with the first capture's pool, kept and then recomputing, whose
+    graphs are freed."""
+    steps = _batches(CAPTURE_STEP + 1)
+    with (
+        _tracking_graphs() as (built, pools),
+        mock.patch.object(layer_graphs._Session, "fits", lambda session, extra=0: session.pool_bytes == 0),
+    ):
+        graphed = _train(copy.deepcopy(model), steps, graphs=True)
+    session = graphed[2]
+    assert not session.captured and session.pool is None, session.captured
+    assert session.pool_bytes > 0 and "pool beside" in (session.closed or ""), session.closed
+    assert len(built) == 2 and len(pools) == 2, (len(built), pools)
+    _freed(built, pools)
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_a_close_mid_forward_leaves_pending_backwards_their_graphs(model) -> None:
+    """The gate refuses the fourth layer: the three captured before it run their backward from the graphs the close
+    let go of, on their kept activations, and those graphs are freed with the step."""
+    steps = _batches(CAPTURE_STEP + 2)
+    with (
+        _tracking_graphs() as (built, pools),
+        mock.patch.object(layer_graphs._Session, "fits", lambda session, extra=0: len(session.captured) < 3),
+    ):
+        graphed, counts = _replays_per_step(copy.deepcopy(model), steps)
+    session = graphed[2]
+    assert counts == [(0, 0)] * CAPTURE_STEP + [(3, 0), (0, 0)] and not session.captured, counts
+    assert "pool beside" in (session.closed or ""), session.closed
+    assert len(built) == 3, len(built)
+    _freed(built, pools)
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_running_out_of_memory_mid_capture_runs_eagerly(model) -> None:
+    """An allocation failing inside a capture ends it, kept and then recomputing, and the run carries on eagerly."""
+    record = layer_graphs._record
+
+    def fail(graph, body):
+        def failing_body():
+            body()
+            raise torch.OutOfMemoryError("allocation failed in a capture")
+
+        return record(graph, failing_body)
+
+    steps = _batches(CAPTURE_STEP + 1)
+    with _tracking_graphs() as (built, pools), mock.patch.object(layer_graphs, "_record", fail):
+        graphed = _train(copy.deepcopy(model), steps, graphs=True)
+    assert not graphed[2].captured and "did not fit" in (graphed[2].closed or ""), graphed[2].closed
+    _freed(built, pools)
+    _same_run(_eager(model, steps), graphed)
+
+
+def test_offloaded_checkpoints_run_eagerly(model) -> None:
+    """transformers' ``offload`` saves each layer's input on the host, where a replayed layer would hold it on the
+    device: its calls never count toward a capture, and none stashes."""
+    offloaded = copy.deepcopy(model)
+    offloaded.base_model.model.activation_checkpointing_enable(
+        activation_checkpointing_kwargs={"use_reentrant": False}, offload=True
+    )
+    graphed = _train(offloaded, _batches(CAPTURE_STEP + 2), graphs=True)
+    session = graphed[2]
+    assert not session.captured and session.streak == 0 and session.closed is None, (session.streak, session.closed)
+    assert recompute_stash._budget.steps == 0 and recompute_stash._budget.held == 0, recompute_stash._budget.steps
+
+
+def test_another_dropout_draw_fails_the_comparison(model) -> None:
+    """Negative control: the bitwise comparison sees a step drawn from another generator state."""
+    steps = _batches(CAPTURE_STEP + 1)
+    eager = _eager(model, steps)
+    other = _train(copy.deepcopy(model), steps, graphs=True, seed=4321)
+    try:
+        _same_run(eager, other)
+    except AssertionError:
+        return
+    raise AssertionError("the comparison passed a run with other dropout masks")
+
+
+@contextlib.contextmanager
+def _counting_stashed_projections():
+    """A list each projection given a known output appends to: a LoRA one, or the attention's plain gate."""
+    taken = []
+    lora, plain = family.lora_linear, family.frozen_linear
+
+    def counted_lora(*args):
+        if len(args) > 6 and args[6] is not None:
+            taken.append(1)
+        return lora(*args)
+
+    def counted_plain(x, weight, known=None):
+        if known is not None:
+            taken.append(1)
+        return plain(x, weight, known)
+
+    with (
+        mock.patch.object(family, "lora_linear", counted_lora),
+        mock.patch.object(family, "frozen_linear", counted_plain),
+    ):
+        yield taken
+
+
+def _stashed_per_step(model, steps, **train) -> tuple[tuple, list[int]]:
+    """An eager run, and each step's projections that took a stashed output."""
+    with _counting_stashed_projections() as taken:
+        totals = [0]
+        run = _train(model, steps, graphs=False, watch=lambda *_: totals.append(len(taken)), **train)
+    return run, [after - before for before, after in zip(totals, totals[1:], strict=False)]
+
+
+def test_the_eager_stash_skips_the_stashed_projections(model) -> None:
+    """From the fourth step each layer's recompute takes the eight projection outputs its forward stashed, bit for bit,
+    and nothing stays stashed after a step; with the knob off none does."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps)
+    stashed, counts = _stashed_per_step(copy.deepcopy(model), steps)
+    assert counts == [0] * STASH_STEP + [len(STASH_SIZES) * LAYERS] * 2, counts
+    budget = recompute_stash._budget
+    assert budget.held == 0 and budget.stopped is None and budget.limit > 0, (budget.held, budget.limit)
+    _same_run(eager, stashed)
+    with mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}):
+        plain, counts = _stashed_per_step(copy.deepcopy(model), steps)
+    assert counts == [0] * len(steps), counts
+    _same_run(eager, plain)
+
+
+def test_the_eager_budget_leaves_each_later_layer_its_first_output(model) -> None:
+    """A budget of one layer's eight outputs beside every other layer's first stashes all eight in the first layer and
+    the first in each other, where stashing all eight in each layer while they fit would leave the last ones nothing; a
+    byte less stashes all but the last in the first layer. Two layers' first outputs stash in two layers. Bit for bit
+    each time."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps)
+    whole = FULL_STASH_BYTES + (LAYERS - 1) * FIRST_STASH_BYTES
+    for limit, known in (
+        (whole, len(STASH_SIZES) + LAYERS - 1),
+        (whole - 1, len(STASH_SIZES) - 1 + LAYERS - 1),
+        (2 * FIRST_STASH_BYTES, 2),
+    ):
+        with mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, limit=limit: limit):
+            stashed, counts = _stashed_per_step(copy.deepcopy(model), steps)
+        assert counts == [0] * STASH_STEP + [known] * 2, (limit, counts)
+        _same_run(eager, stashed)
+
+
+def test_the_eager_stash_through_accumulation_and_two_forwards(model) -> None:
+    """A backward after each forward, and two forwards before one backward: each recompute takes its own forward's
+    output, keyed by the input its checkpoint saved."""
+    steps = [[_batch(LENGTH, 2 * seed), _batch(LENGTH, 2 * seed + 1)] for seed in range(STASH_STEP + 2)]
+    for accumulate in (True, False):
+        stashed, counts = _stashed_per_step(copy.deepcopy(model), steps, accumulate=accumulate)
+        assert counts == [0] * STASH_STEP + [2 * len(STASH_SIZES) * LAYERS] * 2, (accumulate, counts)
+        _same_run(_eager(model, steps, accumulate=accumulate), stashed)
+
+
+def test_graph_captures_stand_the_eager_stash_down(model) -> None:
+    """Layers replaying graphs recompute around the outputs their forward graphs stash, and the eager stash, stopped at
+    the first capture, never sets its budget."""
+    steps = _batches(CAPTURE_STEP + 2)
+    with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}):
+        graphed = _train(copy.deepcopy(model), steps, graphs=True)
+    budget = recompute_stash._budget
+    assert _stashing(graphed[2]) == LAYERS and "replay CUDA graphs" in (budget.stopped or ""), budget.stopped
+    assert budget.limit is None and budget.held == 0, budget.limit
+
+
+def _stash_one(layer, key: torch.Tensor, value: torch.Tensor) -> None:
+    """A forward's plan and stash of one output, ``value``."""
+    if recompute_stash.plan_stash(layer, key, (value.nbytes,)):
+        recompute_stash.stash_output(layer, key, (value,))
+
+
+def test_a_second_forward_on_one_input_drops_the_stash(model) -> None:
+    """Two forwards of one layer on the same input before a backward: neither recompute can tell which output is its
+    own, so the stash holds none for that input."""
+    layer = _layers(copy.deepcopy(model))[0]
+    key = torch.randn(4, 8, device="cuda")
+    with _session(graphs=False):
+        budget = recompute_stash._budget
+        budget.steps, budget.largest = recompute_stash.MEASURED_STEPS, key.numel()
+        with mock.patch.object(recompute_stash, "in_backward_pass", lambda: False):
+            _stash_one(layer, key, torch.ones(4, 8, device="cuda"))
+            assert budget.held == key.nbytes, budget.held
+            _stash_one(layer, key, torch.zeros(4, 8, device="cuda"))
+            assert budget.held == 0, budget.held
+        with mock.patch.object(recompute_stash, "in_backward_pass", lambda: True):
+            assert recompute_stash.take_stashed_output(layer, key) is None
+        assert budget.held == 0, budget.held
+
+
+def test_a_refused_second_forward_on_one_input_drops_the_stash(model) -> None:
+    """The second forward drops the first one's stash though the budget refuses its own output, stashing stopped in
+    between, or it offers nothing, as when a hook came onto its MLP: either recompute would otherwise take the output
+    the other forward wrote."""
+    layer = _layers(copy.deepcopy(model))[0]
+    key = torch.randn(4, 8, device="cuda")
+
+    def budget_full(budget):
+        budget.limit = budget.held
+
+    def stashing_stopped(budget):
+        recompute_stash.stop_stashing("a test stopped it")
+
+    def nothing_offered(budget):
+        pass
+
+    for refuse in (budget_full, stashing_stopped, nothing_offered):
+        with _session(graphs=False):
+            budget = recompute_stash._budget
+            budget.steps, budget.largest = recompute_stash.MEASURED_STEPS, key.numel()
+            with mock.patch.object(recompute_stash, "in_backward_pass", lambda: False):
+                _stash_one(layer, key, torch.ones(4, 8, device="cuda"))
+                assert budget.held == key.nbytes, budget.held
+                refuse(budget)
+                if refuse is nothing_offered:
+                    assert recompute_stash.plan_stash(layer, key, ()) == 0
+                else:
+                    _stash_one(layer, key, torch.zeros(4, 8, device="cuda"))
+            with mock.patch.object(recompute_stash, "in_backward_pass", lambda: True):
+                taken = recompute_stash.take_stashed_output(layer, key)
+            assert taken is None and budget.held == 0, (refuse.__name__, taken, budget.held)
+
+
+def test_a_stash_off_its_plan_raises(model) -> None:
+    """A forward stashing outputs its plan did not count raises, and a plan whose forward never stashed gives its
+    recompute nothing and gives back its bytes."""
+    layer = _layers(copy.deepcopy(model))[0]
+    key, value = torch.randn(4, 8, device="cuda"), torch.ones(4, 8, device="cuda")
+    with _session(graphs=False):
+        budget = recompute_stash._budget
+        budget.steps, budget.largest = recompute_stash.MEASURED_STEPS, key.numel()
+        with mock.patch.object(recompute_stash, "in_backward_pass", lambda: False):
+            for stashed in ((value,), (value, value)):
+                try:
+                    recompute_stash.stash_output(layer, torch.randn(4, 8, device="cuda"), stashed)
+                except RuntimeError as e:
+                    assert "plan_stash" in str(e), e
+                else:
+                    raise AssertionError("a stash no plan counted went through")
+            assert recompute_stash.plan_stash(layer, key, (value.nbytes, value.nbytes)) == 2
+            try:
+                recompute_stash.stash_output(layer, key, (value,))
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("a stash of fewer outputs than its plan counted went through")
+            assert budget.held == 2 * value.nbytes, budget.held
+        with mock.patch.object(recompute_stash, "in_backward_pass", lambda: True):
+            assert recompute_stash.take_stashed_output(layer, key) is None
+        assert budget.held == 0, budget.held
+
+
+@gpu_test_main(exact_world_size=1, prefix="layer_graphs", partial_state=False)
+def run(ctx) -> dict:
+    family.apply_muse_glimmer_patches()
+    if not install_flash_attention_3_direct_varlen():
+        raise RuntimeError("layer graphs replay Muse Glimmer on FA3, which this GPU's image does not import")
+    model = _model()
+    checks: dict[str, bool] = {}
+    record_check(checks, "replays_the_eager_steps", lambda: test_graphs_replay_the_eager_steps(model))
+    record_check(checks, "another_step_restarts_the_count", lambda: test_another_step_restarts_the_count(model))
+    record_check(
+        checks, "rebuilds_as_captured", lambda: test_each_backward_rebuilds_its_activations_as_the_capture_chose(model)
+    )
+    record_check(checks, "stash_held_alone", lambda: test_a_stashing_capture_holds_its_stash_alone(model))
+    record_check(
+        checks,
+        "recomputes_around_its_stash",
+        lambda: test_each_capture_recomputes_around_the_outputs_it_stashed(model),
+    )
+    record_check(
+        checks, "capture_stash_count", lambda: test_a_capture_stashes_what_fits_beside_each_later_ones_first(model)
+    )
+    record_check(
+        checks,
+        "keep_leaves_later_stashes",
+        lambda: test_kept_activations_leave_each_later_capture_its_whole_stash(model),
+    )
+    record_check(
+        checks, "eager_recompute_measures", lambda: test_an_eager_recompute_measures_a_layers_activations(model)
+    )
+    record_check(checks, "budget_keeps_two", lambda: test_a_budget_for_two_layers_keeps_two(model))
+    record_check(checks, "nothing_stashed_replays", lambda: test_a_forward_that_stashes_nothing_replays_itself(model))
+    record_check(
+        checks, "too_large_to_keep_recaptures", lambda: test_a_first_capture_too_large_to_keep_is_taken_again(model)
+    )
+    record_check(checks, "gradient_accumulation", lambda: test_gradient_accumulation(model))
+    record_check(checks, "two_forwards_one_backward", lambda: test_two_forwards_before_one_backward(model))
+    record_check(checks, "clock", lambda: test_a_replay_of_an_earlier_capture_rebuilds_every_later_layer(model))
+    record_check(checks, "shape_change_closes", lambda: test_a_shape_change_closes_captures(model))
+    record_check(checks, "larger_eager_call_closes", lambda: test_a_larger_eager_call_closes_captures(model))
+    record_check(checks, "moved_parameter_closes", lambda: test_a_moved_parameter_closes_captures(model))
+    record_check(
+        checks, "moved_before_backward_raises", lambda: test_a_parameter_moved_before_its_backward_raises(model)
+    )
+    record_check(checks, "earlier_peak_refuses", lambda: test_an_earlier_steps_peak_refuses_the_capture(model))
+    record_check(checks, "peak_near_device_refuses", lambda: test_a_peak_near_the_device_refuses_the_capture(model))
+    record_check(checks, "pool_too_large_releases", lambda: test_a_pool_too_large_releases_the_capture(model))
+    record_check(
+        checks,
+        "close_with_backwards_pending",
+        lambda: test_a_close_mid_forward_leaves_pending_backwards_their_graphs(model),
+    )
+    record_check(
+        checks, "out_of_memory_mid_capture", lambda: test_running_out_of_memory_mid_capture_runs_eagerly(model)
+    )
+    record_check(checks, "offload_runs_eagerly", lambda: test_offloaded_checkpoints_run_eagerly(model))
+    record_check(checks, "negative_control", lambda: test_another_dropout_draw_fails_the_comparison(model))
+    record_check(checks, "eager_stash_skips", lambda: test_the_eager_stash_skips_the_stashed_projections(model))
+    record_check(
+        checks,
+        "eager_budget_reserves_firsts",
+        lambda: test_the_eager_budget_leaves_each_later_layer_its_first_output(model),
+    )
+    record_check(
+        checks, "eager_stash_two_forwards", lambda: test_the_eager_stash_through_accumulation_and_two_forwards(model)
+    )
+    record_check(checks, "captures_stop_eager_stash", lambda: test_graph_captures_stand_the_eager_stash_down(model))
+    record_check(checks, "same_input_drops_stash", lambda: test_a_second_forward_on_one_input_drops_the_stash(model))
+    record_check(
+        checks,
+        "refused_same_input_drops_stash",
+        lambda: test_a_refused_second_forward_on_one_input_drops_the_stash(model),
+    )
+    record_check(checks, "stash_off_its_plan_raises", lambda: test_a_stash_off_its_plan_raises(model))
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

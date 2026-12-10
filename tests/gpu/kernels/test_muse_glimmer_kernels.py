@@ -11,12 +11,13 @@ from unittest import mock
 import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
 from halo.kernels import gated_attention, sandwich_norm, triton_launch
 from halo.kernels import lora_linear as lora_kernels
-from halo.kernels.lora_linear import lora_linear
+from halo.kernels.lora_linear import frozen_linear, lora_linear
 from halo.models.families import muse_glimmer as family
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
@@ -32,7 +33,8 @@ LORA_SHAPES = ((300, 1000, 520), (1, 264, 136))
 # Under, at and over the rank one dropout tile holds whole.
 RANKS = (8, 64, 128)
 DROPOUT = 0.05
-TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+# The benchmark row's targets: every attention and MLP projection but the attention's gate, a plain frozen linear.
+TARGETS = r".*\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
 MODEL_FP32_TOL = 1e-4
 # What upstream's bf16 forward loses against its fp32 one, times this, bounds the kernels' bf16 forward.
 MODEL_BF16_ERROR_RATIO = 1.5
@@ -45,7 +47,7 @@ _KERNELS = (
     gated_attention._sigmoid_gate_bwd_kernel,
     lora_kernels._masked_low_rank_kernel,
 )
-_ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "lora_linear")
+_ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "lora_linear", "frozen_linear")
 
 
 @contextlib.contextmanager
@@ -145,6 +147,89 @@ def test_a_wrong_mask_fails_the_bound():
     """Negative control: the kernels' gradients on another draw of the mask miss the bound the comparison holds."""
     other, peft, reference, _ = _lora_case(300, 1000, 520, 64, DROPOUT, torch.bfloat16, kernel_seed=6)
     assert _lora_errors(other, peft, reference, torch.bfloat16)
+
+
+class _CountingProducts(TorchDispatchMode):
+    """Counts the matrix products dispatched inside."""
+
+    def __init__(self):
+        super().__init__()
+        self.count = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket in (torch.ops.aten.mm, torch.ops.aten.addmm, torch.ops.aten.addmm_):
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+def test_a_known_output_skips_the_projection_and_keeps_the_gradients():
+    """Given the output its first call made, a second call from the same generator state returns that output without
+    the base and up products, draws the same mask and backpropagates the same gradients bit for bit; an output of
+    another shape raises."""
+    lora = _peft_lora(1000, 520, 64, DROPOUT, torch.bfloat16)
+    weights = (lora.base_layer.weight, lora.lora_A["default"].weight, lora.lora_B["default"].weight)
+    scaling = lora.scaling["default"]
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    x = torch.randn(300, 1000, generator=generator, device="cuda").to(torch.bfloat16)
+    cotangent = torch.randn(300, 520, generator=generator, device="cuda").to(torch.bfloat16)
+    plain, plain_state = _lora_vjp(lambda t: lora_linear(t, *weights, scaling, DROPOUT), x, cotangent, weights)
+    known = plain[0].clone()
+    taken, taken_state = _lora_vjp(lambda t: lora_linear(t, *weights, scaling, DROPOUT, known), x, cotangent, weights)
+    assert taken[0].data_ptr() == known.data_ptr(), "the call computed an output it was given"
+    for name, got, want in zip(("out", "dx", "dA", "dB"), taken, plain, strict=True):
+        assert torch.equal(got, want), f"{name} differs from the call that computed the output"
+    assert torch.equal(taken_state, plain_state), "the call given its output left the generator elsewhere"
+    products = []
+    for given in (None, known):
+        with _CountingProducts() as counting:
+            lora_linear(x, *weights, scaling, DROPOUT, given)
+        products.append(counting.count)
+    assert products == [3, 1], f"matrix products without and with the output given: {products}"
+    try:
+        lora_linear(x, *weights, scaling, DROPOUT, known[:-1])
+    except ValueError:
+        return
+    raise AssertionError("an output of another shape went through")
+
+
+def test_frozen_linear_runs_the_product_f_linear_runs():
+    """Its output and input gradient are ``F.linear``'s bit for bit. Given its output, a call returns it without a
+    product and backpropagates the same gradient; either way it saves nothing for its backward, so a checkpoint's
+    recompute given the output saves what the forward saved. An output of another shape raises."""
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    x = torch.randn(3, 100, 264, generator=generator, device="cuda").to(torch.bfloat16)
+    weight = torch.randn(136, 264, generator=generator, device="cuda").to(torch.bfloat16)
+    cotangent = torch.randn(3, 100, 136, generator=generator, device="cuda").to(torch.bfloat16)
+    known = torch.nn.functional.linear(x, weight)
+    results, products, saved = [], [], []
+    calls = (
+        lambda t: torch.nn.functional.linear(t, weight),
+        lambda t: frozen_linear(t, weight),
+        lambda t: frozen_linear(t, weight, known),
+    )
+    for index, linear in enumerate(calls):
+        t = x.clone().requires_grad_()
+        with (
+            _CountingProducts() as counting,
+            torch.autograd.graph.saved_tensors_hooks(
+                lambda packed: saved.append(index) or packed, lambda packed: packed
+            ),
+        ):
+            out = linear(t)
+        products.append(counting.count)
+        out.backward(cotangent)
+        results.append((out, t.grad))
+    (want, want_dx), (got, got_dx), (taken, taken_dx) = results
+    assert torch.equal(got, want) and torch.equal(got_dx, want_dx), "frozen_linear differs from F.linear"
+    assert taken.data_ptr() == known.data_ptr() and torch.equal(taken_dx, want_dx), "the known call differs"
+    assert products == [1, 1, 0], f"matrix products of F.linear, frozen_linear and it given its output: {products}"
+    # F.linear saves its weight; frozen_linear holds it, and saves nothing either way.
+    assert saved == [0], f"the calls that saved a tensor for their backward, by index: {saved}"
+    try:
+        frozen_linear(x, weight, known[:, :-1])
+    except ValueError:
+        return
+    raise AssertionError("an output of another shape went through")
 
 
 def _tiny_model(dtype: torch.dtype, dropout: float = DROPOUT) -> nn.Module:
@@ -288,6 +373,8 @@ def run(ctx) -> dict:
                     lambda: test_lora_linear_matches_peft(dtype, rank, dropout),
                 )
     record_check(checks, "lora_negative_control", test_a_wrong_mask_fails_the_bound)
+    record_check(checks, "lora_known_output", test_a_known_output_skips_the_projection_and_keeps_the_gradients)
+    record_check(checks, "frozen_linear", test_frozen_linear_runs_the_product_f_linear_runs)
     model = _tiny_model(torch.float32)
     record_check(checks, "model_fp32", lambda: test_model_matches_upstream_in_fp32(copy.deepcopy(model)))
     for reentrant in (True, False):

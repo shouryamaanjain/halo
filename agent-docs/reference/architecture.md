@@ -57,6 +57,9 @@ Leaf modules keep those imports one-way, each holding a contract several layers 
 | `halo/models/external_tables.py` | the external-table contract the loaders and the gathered writers share: a frozen table held outside the module state as views of its checkpoint parts, its part keys and the files it was last read from or written to |
 | `halo/models/head_transform.py` | the head-path contract: each family's declared transform around `lm_head` (scale, softcap, vocabulary cut), verified against its own forward on a meta-device shell |
 | `halo/models/train_mode.py` | Halo's `PreTrainedModel.train`, which writes no flag on a tree already in the requested mode |
+| `halo/models/layer_graphs.py` | CUDA graphs of a checkpointed decoder layer's forward and backward, captured once three optimizer steps made the same calls and replayed through one autograd function, keeping activations or stashing outputs as memory allows; a family opts its layer forward in with a key |
+| `halo/models/recompute_stash.py` | the outputs a checkpointed layer's forward keeps for its recompute, within the memory the first steps' reserved peak leaves free; a family plans, stashes and takes them back |
+| `halo/models/parked_weights.py` | frozen weights parked in pinned host memory the GPU reads in place, and brought back to the device; a family names the weights and when |
 | `halo/checkpoint/atomic.py` | exclusive staging with ordinary umask permissions (safetensors files included), atomic Torch-file publication, directory fsync — no rank coordination |
 | `halo/checkpoint/format.py` | every on-disk checkpoint name two modules share, and the builders that spell them — no model |
 | `halo/checkpoint/reading.py` | raw checkpoint reads: the layout cascade, the JSON configs, the streaming reader, the partial-checkpoint refusals, the tools' shard walks and header sizing — no model |
