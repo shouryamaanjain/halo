@@ -657,6 +657,7 @@ MANIFEST: dict[str, TestSpec] = {
     # pytorch/pytorch#196678: forced cuDNN on an affected Hopper is the control, so the guard's check is not vacuous.
     "kernels/test_cudnn_sdpa_hopper_guard.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_fa3_direct_varlen.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "kernels/test_muse_glimmer_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=900),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),

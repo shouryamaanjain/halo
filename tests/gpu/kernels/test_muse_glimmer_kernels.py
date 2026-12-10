@@ -1,0 +1,307 @@
+#!/usr/bin/env python
+"""Muse Glimmer's decoder-layer kernels against what they replace: each LoRA projection against PEFT's eager linear
+and an fp64 one on the mask PEFT's dropout drew, the tiny text model with the kernels on and off under LoRA dropout and
+both checkpointing modes, a hooked module left to upstream's forward, and nothing compiling after the warm-up."""
+
+import contextlib
+import copy
+import os
+from unittest import mock
+
+import torch
+from peft import LoraConfig, get_peft_model
+from torch import nn
+from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
+from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
+
+from halo.kernels import gated_attention, sandwich_norm, triton_launch
+from halo.kernels import lora_linear as lora_kernels
+from halo.kernels.lora_linear import lora_linear
+from halo.models.families import muse_glimmer as family
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
+from tests.common.numerics import fro_rel_err
+
+KNOB = "HALO_MUSE_GLIMMER_KERNELS"
+# A LoRA output or gradient holds under this or ``PEFT_ERROR_RATIO`` times PEFT's own error against fp64, whichever is
+# larger.
+FLOORS = {torch.float32: 1e-6, torch.bfloat16: 4e-3, torch.float16: 5e-4}
+PEFT_ERROR_RATIO = 1.5
+# (tokens, in_features, out_features): a row count and widths off every tile, and one row.
+LORA_SHAPES = ((300, 1000, 520), (1, 264, 136))
+# Under, at and over the rank one dropout tile holds whole.
+RANKS = (8, 64, 128)
+DROPOUT = 0.05
+TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+MODEL_FP32_TOL = 1e-4
+# What upstream's bf16 forward loses against its fp32 one, times this, bounds the kernels' bf16 forward.
+MODEL_BF16_ERROR_RATIO = 1.5
+_KERNELS = (
+    sandwich_norm._sandwich_fwd_kernel,
+    sandwich_norm._sandwich_bwd_kernel,
+    gated_attention._qk_norm_rope_fwd_kernel,
+    gated_attention._qk_norm_rope_bwd_kernel,
+    gated_attention._sigmoid_gate_fwd_kernel,
+    gated_attention._sigmoid_gate_bwd_kernel,
+    lora_kernels._masked_low_rank_kernel,
+)
+_ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "lora_linear")
+
+
+@contextlib.contextmanager
+def knob(value: str):
+    with mock.patch.dict(os.environ, {KNOB: value}):
+        yield
+
+
+@contextlib.contextmanager
+def counting_kernel_calls():
+    """The calls of each kernel entry point the family's forwards reach, by name."""
+    with contextlib.ExitStack() as stack:
+        calls = {
+            name: stack.enter_context(mock.patch.object(family, name, wraps=getattr(family, name)))
+            for name in _ENTRY_POINTS
+        }
+        yield calls
+
+
+def _peft_lora(in_features: int, out_features: int, rank: int, dropout: float, dtype: torch.dtype) -> nn.Module:
+    torch.manual_seed(in_features + rank)
+    holder = nn.Module()
+    holder.proj = nn.Linear(in_features, out_features, bias=False)
+    config = LoraConfig(target_modules=["proj"], r=rank, lora_alpha=2 * rank, lora_dropout=dropout)
+    lora = get_peft_model(holder, config).base_model.model.proj
+    nn.init.normal_(lora.lora_B["default"].weight, std=0.02)
+    return lora.to("cuda", dtype).train()
+
+
+def _lora_vjp(fn, x, cotangent, weights, seed: int = 5):
+    """Output, input and adapter gradients of ``fn`` from one generator state, and the state it leaves."""
+    for weight in weights:
+        weight.grad = None
+    x = x.detach().clone().requires_grad_()
+    torch.cuda.manual_seed(seed)
+    out = fn(x)
+    out.backward(cotangent)
+    return (out.detach(), x.grad, weights[1].grad, weights[2].grad), torch.cuda.get_rng_state()
+
+
+def _fp64_lora_vjp(x, cotangent, weights, keep, scaling: float, dropout: float):
+    x = x.double().requires_grad_()
+    weight, lora_a, lora_b = (w.detach().double().requires_grad_() for w in weights)
+    dropped = x * keep / (1 - dropout)
+    out = x @ weight.t() + scaling * (dropped @ lora_a.t()) @ lora_b.t()
+    out.backward(cotangent.double())
+    return out.detach(), x.grad, lora_a.grad, lora_b.grad
+
+
+def _lora_case(
+    tokens: int,
+    in_features: int,
+    out_features: int,
+    rank: int,
+    dropout: float,
+    dtype: torch.dtype,
+    kernel_seed: int = 5,
+):
+    """The kernels', PEFT's and the fp64 results of one projection, and whether both left the generator alike; the
+    kernels draw their mask from ``kernel_seed``, PEFT's from 5."""
+    lora = _peft_lora(in_features, out_features, rank, dropout, dtype)
+    weights = (lora.base_layer.weight, lora.lora_A["default"].weight, lora.lora_B["default"].weight)
+    scaling = lora.scaling["default"]
+    generator = torch.Generator(device="cuda").manual_seed(tokens + rank)
+    x = torch.randn(tokens, in_features, generator=generator, device="cuda").to(dtype)
+    cotangent = torch.randn(tokens, out_features, generator=generator, device="cuda").to(dtype)
+    drawn = []
+    lora.lora_dropout["default"].register_forward_hook(lambda module, inputs, out: drawn.append(out != 0))
+    peft, peft_state = _lora_vjp(lora, x, cotangent, weights)
+    fused, fused_state = _lora_vjp(
+        lambda t: lora_linear(t, *weights, scaling, dropout), x, cotangent, weights, kernel_seed
+    )
+    keep = drawn[0] if dropout else torch.ones_like(x, dtype=torch.bool)
+    reference = _fp64_lora_vjp(x, cotangent, weights, keep, scaling, dropout)
+    return fused, peft, reference, torch.equal(fused_state, peft_state)
+
+
+def _lora_errors(candidate, peft, reference, dtype: torch.dtype) -> list[str]:
+    misses = []
+    for name, got, ours, exact in zip(("out", "dx", "dA", "dB"), candidate, peft, reference, strict=True):
+        error, bound = fro_rel_err(got, exact), max(FLOORS[dtype], PEFT_ERROR_RATIO * fro_rel_err(ours, exact))
+        if error > bound:
+            misses.append(f"{name} {error:.2e} > {bound:.2e}")
+    return misses
+
+
+def test_lora_linear_matches_peft(dtype: torch.dtype, rank: int, dropout: float):
+    """The dropout draws PEFT's mask from the same generator state, and every result is as close to fp64 as PEFT's."""
+    for shape in LORA_SHAPES:
+        fused, peft, reference, same_state = _lora_case(*shape, rank, dropout, dtype)
+        assert same_state, f"{shape}: the dropout left the generator elsewhere than PEFT's"
+        misses = _lora_errors(fused, peft, reference, dtype)
+        assert not misses, f"{shape}: {', '.join(misses)}"
+
+
+def test_a_wrong_mask_fails_the_bound():
+    """Negative control: the kernels' gradients on another draw of the mask miss the bound the comparison holds."""
+    other, peft, reference, _ = _lora_case(300, 1000, 520, 64, DROPOUT, torch.bfloat16, kernel_seed=6)
+    assert _lora_errors(other, peft, reference, torch.bfloat16)
+
+
+def _tiny_model(dtype: torch.dtype, dropout: float = DROPOUT) -> nn.Module:
+    torch.manual_seed(0)
+    config = MuseGlimmerTextConfig(**TINY_MUSE_GLIMMER_TEXT_CONFIG)
+    config._attn_implementation = "sdpa"
+    model = glimmer.MuseGlimmerTextModel(config)
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "layernorm" in name:
+                parameter.normal_(std=0.1)
+    model = get_peft_model(model, LoraConfig(target_modules=TARGETS, r=8, lora_alpha=16, lora_dropout=dropout))
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_B" in name:
+                parameter.normal_(std=0.02)
+    return model.to("cuda", dtype).train()
+
+
+def _model_run(model: nn.Module, mode: str, tokens: torch.Tensor, seed: int = 1):
+    """Loss, last hidden states and gradients of one step from a fixed generator state."""
+    target = torch.randn(*tokens.shape, model.config.hidden_size, generator=torch.Generator().manual_seed(2))
+    model.zero_grad(set_to_none=True)
+    torch.manual_seed(seed)
+    with knob(mode):
+        out = model(input_ids=tokens, use_cache=False).last_hidden_state
+        loss = (out.float() * target.cuda()).mean()
+        loss.backward()
+    grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+    return loss.detach(), out.detach(), grads
+
+
+def _worst(candidate, reference) -> float:
+    loss, out, grads = candidate
+    ref_loss, ref_out, ref_grads = reference
+    assert grads.keys() == ref_grads.keys() and grads
+    pairs = [(loss, ref_loss), (out, ref_out), *((grads[n], ref_grads[n]) for n in grads)]
+    return max(fro_rel_err(a, b) for a, b in pairs if b.norm() > 0)
+
+
+def _tokens(length: int) -> torch.Tensor:
+    vocab = TINY_MUSE_GLIMMER_TEXT_CONFIG["vocab_size"]
+    return torch.randint(vocab, (1, length), generator=torch.Generator().manual_seed(length)).cuda()
+
+
+def test_model_matches_upstream_in_fp32(model):
+    tokens = _tokens(70)
+    with counting_kernel_calls() as calls:
+        fused = _model_run(model, "1", tokens)
+    assert all(calls[name].called for name in _ENTRY_POINTS), {name: c.call_count for name, c in calls.items()}
+    upstream = _model_run(model, "0", tokens)
+    assert (worst := _worst(fused, upstream)) < MODEL_FP32_TOL, f"{worst:.2e}"
+    # Negative control: other dropout masks move the step far past the tolerance.
+    assert _worst(_model_run(model, "1", tokens, seed=2), upstream) > 10 * MODEL_FP32_TOL
+
+
+def test_checkpointing_matches_the_plain_backward(model, reentrant: bool):
+    tokens = _tokens(70)
+    plain = _model_run(model, "1", tokens)
+    model.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    try:
+        checkpointed = _model_run(model, "1", tokens)
+    finally:
+        model.base_model.model.gradient_checkpointing_disable()
+    assert (worst := _worst(checkpointed, plain)) < MODEL_FP32_TOL, f"reentrant={reentrant}: {worst:.2e}"
+
+
+def test_model_in_bf16_is_no_worse_than_upstream():
+    """Without dropout, so the bf16 and fp32 steps see one input."""
+    model = _tiny_model(torch.float32, dropout=0.0)
+    tokens = _tokens(70)
+    reference = _model_run(model, "0", tokens)
+    model = model.to(torch.bfloat16)
+    fused, upstream = _model_run(model, "1", tokens), _model_run(model, "0", tokens)
+    bound = MODEL_BF16_ERROR_RATIO * _worst(upstream, reference)
+    assert (worst := _worst(fused, reference)) <= bound, f"{worst:.2e} > {bound:.2e}"
+
+
+def test_a_hooked_module_runs_upstream(model):
+    """A hook on one layer's norm takes that layer, alone, off the sandwich kernels, and the step still matches."""
+    tokens = _tokens(70)
+    with counting_kernel_calls() as calls:
+        _model_run(model, "1", tokens)
+    unhooked = calls["sandwich_residual"].call_count
+    handle = model.base_model.model.layers[0].input_layernorm.register_forward_hook(lambda *args: None)
+    try:
+        with counting_kernel_calls() as calls:
+            hooked = _model_run(model, "1", tokens)
+    finally:
+        handle.remove()
+    # Two sandwich residuals a layer.
+    assert calls["sandwich_residual"].call_count == unhooked - 2
+    assert (worst := _worst(hooked, _model_run(model, "0", tokens))) < MODEL_FP32_TOL, f"{worst:.2e}"
+
+
+def _compiled_binaries() -> int:
+    device = torch.cuda.current_device()
+    return sum(len(kernel.device_caches[device][0]) for kernel in _KERNELS)
+
+
+def _clear_kernel_caches() -> None:
+    for kernel in _KERNELS:
+        kernel.device_caches.clear()
+    triton_launch._compiled.clear()
+
+
+def test_no_compile_after_the_warm_up():
+    model = _tiny_model(torch.bfloat16)
+    model.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    _clear_kernel_caches()
+    with knob("1"):
+        family.warm_muse_glimmer_kernels(model)
+    device = torch.cuda.current_device()
+    cold = [kernel.fn.__name__ for kernel in _KERNELS if not kernel.device_caches[device][0]]
+    assert not cold, f"the warm-up compiled nothing of {cold}"
+    warm = _compiled_binaries()
+    for length in (1, 37, 512, 1000):
+        _model_run(model, "1", _tokens(length))
+    assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
+
+
+def test_a_removed_warm_up_is_caught_by_the_count():
+    """Negative control: with no warm-up the first step compiles, so the count above would fail."""
+    model = _tiny_model(torch.bfloat16)
+    _clear_kernel_caches()
+    _model_run(model, "1", _tokens(37))
+    assert _compiled_binaries() > 0
+
+
+@gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
+def run(ctx) -> dict:
+    torch.set_float32_matmul_precision("highest")
+    family.apply_muse_glimmer_patches()
+    checks: dict[str, bool] = {}
+    for dtype in FLOORS:
+        for rank in RANKS:
+            for dropout in (0.0, DROPOUT):
+                record_check(
+                    checks,
+                    f"lora[{dtype}, rank={rank}, p={dropout}]",
+                    lambda: test_lora_linear_matches_peft(dtype, rank, dropout),
+                )
+    record_check(checks, "lora_negative_control", test_a_wrong_mask_fails_the_bound)
+    model = _tiny_model(torch.float32)
+    record_check(checks, "model_fp32", lambda: test_model_matches_upstream_in_fp32(copy.deepcopy(model)))
+    for reentrant in (True, False):
+        record_check(
+            checks,
+            f"checkpointing[reentrant={reentrant}]",
+            lambda: test_checkpointing_matches_the_plain_backward(copy.deepcopy(model), reentrant),
+        )
+    record_check(checks, "model_bf16", test_model_in_bf16_is_no_worse_than_upstream)
+    record_check(checks, "hooked_module", lambda: test_a_hooked_module_runs_upstream(copy.deepcopy(model)))
+    record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up)
+    record_check(checks, "no_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

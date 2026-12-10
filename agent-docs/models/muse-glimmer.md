@@ -19,6 +19,28 @@ The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on t
 
 Reward modelling and classification build `MuseGlimmerForSequenceClassification` (`halo/models/upstream/seq_cls_heads.py`), a score head pooled at the last real token of the composite's backbone.
 
+## Decoder-layer kernels
+
+Every load of the family applies `apply_muse_glimmer_patches` (`halo/models/families/muse_glimmer.py`), which runs each decoder layer on CUDA through these kernels:
+
+- The four sandwich norms, each post-norm fused with the residual add after it and with the pre-norm that reads that sum (`halo/kernels/sandwich_norm.py`). They compute no weight gradient, so they take a layer whose norm weights are frozen, as under LoRA; a full fine-tune runs upstream's layer around the attention and MLP kernels.
+- The weightless per-head norm of the queries and keys, the query scale and the rotary embedding as one kernel, and the `sigmoid(gate_proj(x))` output gate as another (`halo/kernels/gated_attention.py`).
+- The MLP's GLU combine, on the fused GLU kernel.
+- Each vanilla PEFT LoRA projection, as one autograd function over the base and low-rank GEMMs (`halo/kernels/lora_linear.py`). Its dropout is torch's, called on the input PEFT's dropout takes, so it draws PEFT's mask and leaves the generator where PEFT's leaves it. Its backward applies that mask inside one Triton kernel, where the eager backward writes the dropout's gradient out in passes of its own.
+
+Each kernel rounds to the input's dtype where the eager form rounds. They launch through `halo/kernels/triton_launch.py`, which skips `JITFunction.run`'s per-call bookkeeping. On an AMD EPYC 7R13 host a launch of a compiled kernel takes about 7 µs of host time that way, and about 30 µs through `run`.
+
+A module or call the kernels cannot take runs upstream's forward, and rank 0 logs the reason once. Each of these sends a call there: a hook, a DTensor weight (tensor parallelism), a trained norm weight, DoRA or another LoRA variant, a merged, disabled or second adapter, and autocast to another dtype. `warm_muse_glimmer_kernels` compiles every kernel at load, for each layer layout and adapter rank, and draws nothing from a generator. `HALO_MUSE_GLIMMER_KERNELS=0` runs upstream's forwards ([Environment variables](../reference/configuration-reference.md#environment-variables)).
+
+`kernels/test_muse_glimmer_kernels.py` holds each LoRA projection to PEFT's at ranks 8, 64 and 128 in fp32, bf16 and fp16. From one generator state the kernels leave the generator where PEFT does, and their output and gradients sit as close to an fp64 computation on PEFT's mask as PEFT's own. On the tiny model, the kernels match upstream's forwards within 1e-4 in fp32 with LoRA dropout and under both checkpointing modes, and no kernel compiles in a step after the warm-up.
+
+On one H100 80GB, the LoRA reference row `muse-glimmer-30b-sft-lora-1gpu` (rank 64, gradient checkpointing, one row a step) trained at these rates under the kit's `compare.py measure`, one run per point. The later column also carries the [direct FA3 entry](../optimization/flash-attention.md#usage).
+
+| Tokens a step | Halo 1.3.0 | With the kernels | Peak allocated |
+|---|---:|---:|---:|
+| 1,024 | 1,172 tok/s | 1,979 tok/s | 61.05 GiB, unchanged |
+| 4,096 | 2,172 tok/s | 3,204 tok/s | 71.20 GiB, unchanged |
+
 ## Parallelism
 
 - **TP** runs HF's own plan, which shards Q/K/V, the attention gate and the MLP column-wise and `o_proj` and `down_proj` row-wise; Halo keeps the untied embedding whole, since a norm follows its lookup and a vocabulary-sharded lookup would run that norm before the reduction. `tensor_parallel_size` must divide the two KV heads, so it stops at 2. On the tiny model, TP=2 reproduces the unsharded composite's logits and decoder gradients on CPU, and on GPU (`test_tp_family_vs_reference.py --family muse_glimmer --mode tp2`) its loss sits within 2.5e-5 and all 99 gradients within tolerance. On the release the tp2 recipe's loss stayed within 0.0031 of the full fine-tune's at every one of 20 steps on the same rows.
