@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """Muse Glimmer's decoder-layer kernels against what they replace: each LoRA projection against PEFT's eager linear
-and an fp64 one on the mask PEFT's dropout drew, the tiny text model with the kernels on and off under LoRA dropout and
-both checkpointing modes, a hooked module left to upstream's forward, nothing compiling after the warm-up, and the
-composite handing its text model under a flash backend the masks upstream would build, without building them."""
+and an fp64 one on the mask PEFT's dropout drew, linears on one input in one call against each alone, the tiny text
+model with the kernels on and off under LoRA dropout, both checkpointing modes and an adapted gate beside a dropping
+attention, a hooked module left to upstream's forward, nothing compiling after the warm-up, and the composite handing
+its text model under a flash backend the masks upstream would build, without building them."""
 
 import contextlib
 import copy
@@ -11,6 +12,7 @@ from unittest import mock
 
 import torch
 from peft import LoraConfig, get_peft_model
+from peft.tuners.lora import layer as lora_layer
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
@@ -19,7 +21,7 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlim
 
 from halo.kernels import gated_attention, sandwich_norm, triton_launch
 from halo.kernels import lora_linear as lora_kernels
-from halo.kernels.lora_linear import frozen_linear, lora_linear
+from halo.kernels.lora_linear import LinearWeights, shared_input_linears
 from halo.models.families import muse_glimmer as family
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
@@ -38,6 +40,8 @@ RANKS = (8, 64, 128)
 DROPOUT = 0.05
 # The benchmark row's targets: every attention and MLP projection but the attention's gate, a plain frozen linear.
 TARGETS = r".*\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+# Every projection, the attention's gate too, as a list of names adapts them.
+ALL_TARGETS = r".*\.(self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)|mlp\.(gate_proj|up_proj|down_proj))"
 MODEL_FP32_TOL = 1e-4
 # What upstream's bf16 forward loses against its fp32 one, times this, bounds the kernels' bf16 forward.
 MODEL_BF16_ERROR_RATIO = 1.5
@@ -53,7 +57,7 @@ _KERNELS = (
     lora_kernels._dropout_grad_kernel,
     lora_kernels._sum_splits_kernel,
 )
-_ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "lora_linear", "frozen_linear")
+_ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "shared_input_linears")
 
 
 @contextlib.contextmanager
@@ -123,8 +127,9 @@ def _lora_case(
     drawn = []
     lora.lora_dropout["default"].register_forward_hook(lambda module, inputs, out: drawn.append(out != 0))
     peft, peft_state = _lora_vjp(lora, x, cotangent, weights)
+    linear = LinearWeights(*weights, scaling, dropout)
     fused, fused_state = _lora_vjp(
-        lambda t: lora_linear(t, *weights, scaling, dropout)[0], x, cotangent, weights, kernel_seed
+        lambda t: shared_input_linears(t, [linear])[0][0], x, cotangent, weights, kernel_seed
     )
     keep = drawn[0] if dropout else torch.ones_like(x, dtype=torch.bool)
     reference = _fp64_lora_vjp(x, cotangent, weights, keep, scaling, dropout)
@@ -182,7 +187,9 @@ def test_a_known_output_skips_the_projection_and_keeps_the_gradients(fused: bool
     made = {}
 
     def call(t, **given):
-        out, made["low_rank"] = lora_linear(t, *weights, scaling, DROPOUT, **given)
+        (out,), (made["low_rank"],) = shared_input_linears(
+            t, [LinearWeights(*weights, scaling, DROPOUT)], [given.get("known")], [given.get("known_low_rank")]
+        )
         return out
 
     with mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "1" if fused else "0"}):
@@ -211,7 +218,11 @@ def test_a_known_output_skips_the_projection_and_keeps_the_gradients(fused: bool
             raise AssertionError(f"{sorted(given)} of another shape went through")
 
 
-def test_frozen_linear_runs_the_product_f_linear_runs():
+def _frozen(x: torch.Tensor, weight: torch.Tensor, known: torch.Tensor | None = None) -> torch.Tensor:
+    return shared_input_linears(x, [LinearWeights(weight)], [known])[0][0]
+
+
+def test_a_frozen_linear_runs_the_product_f_linear_runs():
     """Its output and input gradient are ``F.linear``'s bit for bit. Given its output, a call returns it without a
     product and backpropagates the same gradient; either way it saves nothing for its backward, so a checkpoint's
     recompute given the output saves what the forward saved. An output of another shape raises."""
@@ -223,8 +234,8 @@ def test_frozen_linear_runs_the_product_f_linear_runs():
     results, products, saved = [], [], []
     calls = (
         lambda t: torch.nn.functional.linear(t, weight),
-        lambda t: frozen_linear(t, weight),
-        lambda t: frozen_linear(t, weight, known),
+        lambda t: _frozen(t, weight),
+        lambda t: _frozen(t, weight, known),
     )
     for index, linear in enumerate(calls):
         t = x.clone().requires_grad_()
@@ -239,28 +250,92 @@ def test_frozen_linear_runs_the_product_f_linear_runs():
         out.backward(cotangent)
         results.append((out, t.grad))
     (want, want_dx), (got, got_dx), (taken, taken_dx) = results
-    assert torch.equal(got, want) and torch.equal(got_dx, want_dx), "frozen_linear differs from F.linear"
+    assert torch.equal(got, want) and torch.equal(got_dx, want_dx), "the frozen linear differs from F.linear"
     assert taken.data_ptr() == known.data_ptr() and torch.equal(taken_dx, want_dx), "the known call differs"
-    assert products == [1, 1, 0], f"matrix products of F.linear, frozen_linear and it given its output: {products}"
-    # F.linear saves its weight; frozen_linear holds it, and saves nothing either way.
+    assert products == [1, 1, 0], f"matrix products of F.linear, the frozen linear and it given its output: {products}"
+    # F.linear saves its weight; the frozen linear holds it, and saves nothing either way.
     assert saved == [0], f"the calls that saved a tensor for their backward, by index: {saved}"
     try:
-        frozen_linear(x, weight, known[:, :-1])
+        _frozen(x, weight, known[:, :-1])
     except ValueError:
         return
     raise AssertionError("an output of another shape went through")
 
 
-def _tiny_model(dtype: torch.dtype, dropout: float = DROPOUT) -> nn.Module:
+class _CountingAdds(TorchDispatchMode):
+    """Counts the elementwise additions dispatched inside, the autograd engine's sums of gradients among them."""
+
+    def __init__(self):
+        super().__init__()
+        self.count = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket in (torch.ops.aten.add, torch.ops.aten.add_):
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+def _shared_input_run(linears: list[LinearWeights], x: torch.Tensor, cotangents: list[torch.Tensor], together: bool):
+    """Outputs, low-rank activations, the input's gradient, every adapter gradient, the generator state after and the
+    additions the backward dispatched, of ``linears`` on ``x`` in one call or each in its own."""
+    x = x.detach().clone().requires_grad_()
+    adapters = [w for linear in linears for w in (linear.lora_a, linear.lora_b) if w is not None]
+    for weight in adapters:
+        weight.grad = None
+    torch.cuda.manual_seed(5)
+    if together:
+        outs, low_ranks = shared_input_linears(x, linears)
+    else:
+        results = [shared_input_linears(x, [linear]) for linear in linears]
+        outs, low_ranks = [out for (out,), _ in results], [low_rank for _, (low_rank,) in results]
+    state = torch.cuda.get_rng_state()
+    with _CountingAdds() as adds:
+        torch.autograd.backward(outs, cotangents)
+    return outs, low_ranks, x.grad, [w.grad for w in adapters], state, adds.count
+
+
+def test_linears_on_one_input_match_each_alone(fused: bool):
+    """Three LoRA linears of other widths and ranks and a frozen one on one input, in one call, draw the masks the calls
+    of each alone draw in that order and leave the generator where they do. Each output, low-rank activation and adapter
+    gradient equals theirs bit for bit, and the input's gradient sums theirs, to bf16 rounding, in one buffer: the
+    backward adds nothing elementwise where the fused dropout runs, while the calls alone add their gradients."""
+    generator = torch.Generator(device="cuda").manual_seed(13)
+    linears = []
+    for out_features, rank in ((520, 64), (136, 8), (136, 128)):
+        lora = _peft_lora(1000, out_features, rank, DROPOUT, torch.bfloat16)
+        weights = (lora.base_layer.weight, lora.lora_A["default"].weight, lora.lora_B["default"].weight)
+        linears.append(LinearWeights(*weights, lora.scaling["default"], DROPOUT))
+    linears.append(LinearWeights(torch.randn(264, 1000, generator=generator, device="cuda").to(torch.bfloat16) / 32))
+    x = torch.randn(300, 1000, generator=generator, device="cuda").to(torch.bfloat16)
+    cotangents = [
+        torch.randn(300, linear.weight.shape[0], generator=generator, device="cuda").to(torch.bfloat16)
+        for linear in linears
+    ]
+    with mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "1" if fused else "0"}):
+        alone = _shared_input_run(linears, x, cotangents, together=False)
+        together = _shared_input_run(linears, x, cotangents, together=True)
+    for name, index in (("output", 0), ("low-rank activation", 1), ("adapter gradient", 3)):
+        pairs = [(got, want) for got, want in zip(together[index], alone[index], strict=True) if want is not None]
+        assert pairs and all(torch.equal(got, want) for got, want in pairs), f"an {name} differs from the calls alone"
+    assert torch.equal(together[4], alone[4]), "the generator was left elsewhere than by the calls alone"
+    assert (error := fro_rel_err(together[2], alone[2])) < 4e-3, f"input gradient {error:.2e} from the calls alone"
+    assert alone[5] >= len(linears) - 1, f"the calls alone summed their input gradients in {alone[5]} additions"
+    if fused:
+        assert together[5] == 0, f"one call's backward ran {together[5]} elementwise additions"
+
+
+def _tiny_model(
+    dtype: torch.dtype, dropout: float = DROPOUT, targets: str = TARGETS, attention_dropout: float = 0.0
+) -> nn.Module:
     torch.manual_seed(0)
-    config = MuseGlimmerTextConfig(**TINY_MUSE_GLIMMER_TEXT_CONFIG)
+    config = MuseGlimmerTextConfig(**{**TINY_MUSE_GLIMMER_TEXT_CONFIG, "attention_dropout": attention_dropout})
     config._attn_implementation = "sdpa"
     model = glimmer.MuseGlimmerTextModel(config)
     with torch.no_grad():
         for name, parameter in model.named_parameters():
             if "layernorm" in name:
                 parameter.normal_(std=0.1)
-    model = get_peft_model(model, LoraConfig(target_modules=TARGETS, r=8, lora_alpha=16, lora_dropout=dropout))
+    model = get_peft_model(model, LoraConfig(target_modules=targets, r=8, lora_alpha=16, lora_dropout=dropout))
     with torch.no_grad():
         for name, parameter in model.named_parameters():
             if "lora_B" in name:
@@ -314,6 +389,18 @@ def test_checkpointing_matches_the_plain_backward(model, reentrant: bool):
     finally:
         model.base_model.model.gradient_checkpointing_disable()
     assert (worst := _worst(checkpointed, plain)) < MODEL_FP32_TOL, f"reentrant={reentrant}: {worst:.2e}"
+
+
+def test_an_adapted_gate_draws_after_the_attention():
+    """An attention gate under an adapter whose dropout draws, beside an attention whose dropout draws too, draws its
+    mask after the attention's, as upstream's does, so the step matches upstream's."""
+    model = _tiny_model(torch.float32, targets=ALL_TARGETS, attention_dropout=0.1)
+    assert type(model.base_model.model.layers[0].self_attn.gate_proj) is lora_layer.Linear
+    tokens = _tokens(70)
+    with counting_kernel_calls() as calls:
+        fused = _model_run(model, "1", tokens)
+    assert all(calls[name].called for name in _ENTRY_POINTS), {name: c.call_count for name, c in calls.items()}
+    assert (worst := _worst(fused, _model_run(model, "0", tokens))) < MODEL_FP32_TOL, f"{worst:.2e}"
 
 
 def test_model_in_bf16_is_no_worse_than_upstream():
@@ -449,7 +536,13 @@ def run(ctx) -> dict:
             f"lora_known_output[fused={fused}]",
             lambda: test_a_known_output_skips_the_projection_and_keeps_the_gradients(fused),
         )
-    record_check(checks, "frozen_linear", test_frozen_linear_runs_the_product_f_linear_runs)
+    record_check(checks, "frozen_linear", test_a_frozen_linear_runs_the_product_f_linear_runs)
+    for fused in (True, False):
+        record_check(
+            checks,
+            f"shared_input_linears[fused={fused}]",
+            lambda: test_linears_on_one_input_match_each_alone(fused),
+        )
     model = _tiny_model(torch.float32)
     record_check(checks, "model_fp32", lambda: test_model_matches_upstream_in_fp32(copy.deepcopy(model)))
     for reentrant in (True, False):
@@ -460,6 +553,7 @@ def run(ctx) -> dict:
         )
     record_check(checks, "model_bf16", test_model_in_bf16_is_no_worse_than_upstream)
     record_check(checks, "hooked_module", lambda: test_a_hooked_module_runs_upstream(copy.deepcopy(model)))
+    record_check(checks, "adapted_gate_draw_order", test_an_adapted_gate_draws_after_the_attention)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up)
     record_check(checks, "no_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
     record_check(checks, "flash_composite_builds_no_masks", test_a_flash_composite_call_builds_no_masks)

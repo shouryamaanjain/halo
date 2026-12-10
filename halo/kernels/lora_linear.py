@@ -1,10 +1,13 @@
-"""A LoRA linear, ``x @ W.T + s * (dropout(x) @ A.T) @ B.T``, as one autograd function over GEMMs. The dropout keeps
-the mask torch's would draw from the same generator state, rebuilt from that state in the kernels that read it, so no
-dropped input or mask is stored between the passes; each low-rank term accumulates in the epilogue of the full-width
-GEMM instead of in passes of its own. The base weight takes no gradient. Given its known output, it and a frozen plain
-linear compute only what their backward reads, and given its low-rank activation too, a LoRA linear computes nothing."""
+"""Linears on one input, each ``x @ W.T + s * (dropout(x) @ A.T) @ B.T`` or its frozen first term, as one autograd
+function over GEMMs, so their input gradients sum in one buffer. The dropout keeps the mask torch's would draw from the
+same generator state, rebuilt from that state in the kernels that read it, so no dropped input or mask is stored between
+the passes; each low-rank term accumulates in the epilogue of its full-width GEMM. Given its known output, a linear
+computes only what its backward reads, and given its low-rank activation too, a LoRA linear computes nothing."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
 import triton
@@ -35,6 +38,26 @@ _MAX_FUSED_RANK = 128
 _SUM_BLOCK = 1024
 # A kernel's arguments from DropoutDraw.kernel_args that change from call to call, never specialized on.
 _DRAW_ARGS = ("from_buffer", "seed_lo", "seed_hi", "offset_lo", "offset_hi", "threads", "threshold")
+# The tensors _SharedInputLinears takes per linear after the input: its weight, A and B, and its known output and
+# low-rank activation, each a tensor or None.
+_PER_LINEAR = 5
+
+
+@dataclass(frozen=True)
+class LinearWeights:
+    """One bias-free linear of :func:`shared_input_linears`: its frozen ``weight`` ``[out, in]`` and, for a LoRA
+    linear, the adapter's ``lora_a`` ``[rank, in]`` and ``lora_b`` ``[out, rank]``, its ``scaling`` and the rate
+    ``dropout_p`` of the inverted dropout before A, 0 for none."""
+
+    weight: torch.Tensor
+    lora_a: torch.Tensor | None = None
+    lora_b: torch.Tensor | None = None
+    scaling: float = 1.0
+    dropout_p: float = 0.0
+
+    def __post_init__(self):
+        if (self.lora_a is None) != (self.lora_b is None):
+            raise ValueError("A LoRA linear takes both lora_a and lora_b, a frozen one neither.")
 
 
 def uses_fused_dropout() -> bool:
@@ -43,9 +66,9 @@ def uses_fused_dropout() -> bool:
 
 
 def supports_fused_dropout(rows: int, in_features: int, rank: int, dtype: torch.dtype, device: torch.device) -> bool:
-    """Whether :func:`lora_linear`'s kernels rebuild the dropout mask of a call on a contiguous, 16-byte aligned input
-    of ``rows`` rows ``in_features`` wide, of ``dtype`` on ``device``, under an adapter of ``rank``, the knob on and
-    the rate in (0, 1)."""
+    """Whether :func:`shared_input_linears`' kernels rebuild the dropout mask of a call on a contiguous, 16-byte
+    aligned input of ``rows`` rows ``in_features`` wide, of ``dtype`` on ``device``, under an adapter of ``rank``, the
+    knob on and the rate in (0, 1)."""
     return rank <= _MAX_FUSED_RANK and supports_dropout_draw(rows * in_features, in_features, dtype, device)
 
 
@@ -225,11 +248,13 @@ def _dropout_grad_kernel(
     RANK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ACCUMULATE: tl.constexpr,
 ):
     """Over column tile ``program_id(0)`` of the dropout's input ``x [m, k]`` and the row tiles
     ``[split * span_tiles, (split + 1) * span_tiles)`` of split ``program_id(1)``: ``dx = dropout'(low_rank_scale *
-    g @ a)`` for ``g [m, rank]`` and ``a [rank, k]``, and the partial sum ``g.T @ dropout(x)`` into ``part[split]``,
-    ``[rank, k]`` fp32, on the forward's mask drawn again from its state."""
+    g @ a)`` for ``g [m, rank]`` and ``a [rank, k]``, added to what ``dx`` holds with ``ACCUMULATE``, and the partial
+    sum ``g.T @ dropout(x)`` into ``part[split]``, ``[rank, k]`` fp32, on the forward's mask drawn again from its
+    state."""
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_ok = cols < k
     split = tl.program_id(1)
@@ -258,7 +283,12 @@ def _dropout_grad_kernel(
         factor = tl.where(keep, dropout_scale, 0.0)
         # The eager form rounds the low-rank product before the dropout's backward scales it.
         product = (tl.dot(g, a) * low_rank_scale).to(dtype).to(tl.float32)
-        tl.store(dx_ptr + offsets, (product * factor).to(dtype), mask=in_tile)
+        dropped = (product * factor).to(dtype)
+        if ACCUMULATE:
+            # Rounded as torch adds the term's own gradient to the sum: each rounded first.
+            held = tl.load(dx_ptr + offsets, mask=in_tile, other=0.0).to(tl.float32)
+            dropped = (held + dropped.to(tl.float32)).to(dtype)
+        tl.store(dx_ptr + offsets, dropped, mask=in_tile)
         acc = tl.dot(tl.trans(g), (x.to(tl.float32) * factor).to(dtype), acc)
     tl.store(
         part_ptr + (split * rank + ranks[:, None]).to(tl.int64) * k + cols[None, :],
@@ -324,16 +354,21 @@ def _grad_splits(m: int, k: int) -> int:
 
 
 def _dropout_grad(
-    g: torch.Tensor, lora_a: torch.Tensor, rows: torch.Tensor, draw: DropoutDraw, scale: float
+    g: torch.Tensor,
+    lora_a: torch.Tensor,
+    rows: torch.Tensor,
+    draw: DropoutDraw,
+    scale: float,
+    into: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The low-rank term's input gradient ``dropout'(scale * g @ lora_a)`` and A's gradient
-    ``scale * g.T @ dropout(rows)``, on the draw's mask drawn again."""
+    """The low-rank term's input gradient ``dropout'(scale * g @ lora_a)``, added in place to ``into`` where given, and
+    A's gradient ``scale * g.T @ dropout(rows)``, on the draw's mask drawn again."""
     m, rank = g.shape
     k = lora_a.shape[1]
     row_tiles = triton.cdiv(m, _GRAD_BLOCK_M)
     span = triton.cdiv(row_tiles, _grad_splits(m, k))
     splits = triton.cdiv(row_tiles, span)
-    dx = torch.empty(m, k, device=g.device, dtype=g.dtype)
+    dx = torch.empty(m, k, device=g.device, dtype=g.dtype) if into is None else into
     part = torch.empty(splits, rank, k, device=g.device, dtype=torch.float32)
     launch(
         _dropout_grad_kernel,
@@ -353,6 +388,7 @@ def _dropout_grad(
         RANK=_rank_block(rank),
         BLOCK_M=_GRAD_BLOCK_M,
         BLOCK_N=_GRAD_BLOCK_N,
+        ACCUMULATE=into is not None,
         num_warps=8,
     )
     da = torch.empty(rank, k, device=g.device, dtype=g.dtype)
@@ -363,147 +399,137 @@ def _dropout_grad(
 def _check_known(name: str, given: torch.Tensor | None, shape: tuple, x: torch.Tensor) -> None:
     if given is not None and (given.shape != shape or given.dtype != x.dtype or given.device != x.device):
         raise ValueError(
-            f"lora_linear was given a known {name} {tuple(given.shape)} {given.dtype} on {given.device} where the call "
-            f"makes {tuple(shape)} {x.dtype} on {x.device}: it must be this call's own."
+            f"shared_input_linears was given a known {name} {tuple(given.shape)} {given.dtype} on {given.device} where "
+            f"the call makes {tuple(shape)} {x.dtype} on {x.device}: it must be this call's own."
         )
 
 
-class _LoraLinear(torch.autograd.Function):
+class _SharedInputLinears(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        x,
-        weight,
-        lora_a,
-        lora_b,
-        scaling: float,
-        dropout_p: float,
-        known: torch.Tensor | None,
-        known_low_rank: torch.Tensor | None,
-    ):
+    def forward(ctx, x, rates: tuple[tuple[float, float], ...], *tensors):
         shape = x.shape
         contiguous = x.is_contiguous()
         rows = x.view(-1, shape[-1]) if contiguous else x.reshape(-1, shape[-1]).contiguous()
-        _check_known("output", known, (*shape[:-1], weight.shape[0]), x)
-        _check_known("low-rank activation", known_low_rank, (rows.shape[0], lora_a.shape[0]), x)
-        draw = None
-        if (
-            dropout_p > 0.0
-            and uses_fused_dropout()
-            and supports_fused_dropout(rows.shape[0], shape[-1], lora_a.shape[0], x.dtype, x.device)
-        ):
-            # On x as PEFT's dropout takes it: torch's kernel draws by element count, address and layout.
-            draw = draw_dropout(x, dropout_p)
-        source, mask = rows, None
-        if draw is None and dropout_p > 0.0:
-            # On the memory PEFT's dropout takes, so the call reads the generator as that one does: torch's kernel
-            # draws by element count, address and layout, which a contiguous x and its view of rows share.
-            source, mask = torch.native_dropout(rows if contiguous else x, dropout_p, True)
-            if not contiguous:
-                source, mask = source.reshape(rows.shape).contiguous(), mask.reshape(rows.shape).contiguous()
-        if known_low_rank is not None:
-            down = known_low_rank
-        elif draw is not None:
-            down = _dropout_down(rows, lora_a, draw)
-        else:
-            down = torch.nn.functional.linear(source, lora_a)
-        # With a draw, the input alone; otherwise the dropped input and torch's mask.
-        ctx.save_for_backward(source, mask, down)
+        outs, low_ranks, saved, draws = [], [], [], []
+        for (scaling, dropout_p), start in zip(rates, range(0, len(tensors), _PER_LINEAR), strict=True):
+            weight, lora_a, lora_b, known, known_low_rank = tensors[start : start + _PER_LINEAR]
+            out_shape = (*shape[:-1], weight.shape[0])
+            _check_known("output", known, out_shape, x)
+            if lora_a is None:
+                outs.append(torch.mm(rows, weight.t()).view(out_shape) if known is None else known)
+                saved += (None, None, None)
+                draws.append(None)
+                continue
+            _check_known("low-rank activation", known_low_rank, (rows.shape[0], lora_a.shape[0]), x)
+            draw = None
+            if (
+                dropout_p > 0.0
+                and uses_fused_dropout()
+                and supports_fused_dropout(rows.shape[0], shape[-1], lora_a.shape[0], x.dtype, x.device)
+            ):
+                # On x as PEFT's dropout takes it: torch's kernel draws by element count, address and layout.
+                draw = draw_dropout(x, dropout_p)
+            source, mask = rows, None
+            if draw is None and dropout_p > 0.0:
+                # On the memory PEFT's dropout takes, so the call reads the generator as that one does: torch's kernel
+                # draws by element count, address and layout, which a contiguous x and its view of rows share.
+                source, mask = torch.native_dropout(rows if contiguous else x, dropout_p, True)
+                if not contiguous:
+                    source, mask = source.reshape(rows.shape).contiguous(), mask.reshape(rows.shape).contiguous()
+            if known_low_rank is not None:
+                down = known_low_rank
+            elif draw is not None:
+                down = _dropout_down(rows, lora_a, draw)
+            else:
+                down = torch.nn.functional.linear(source, lora_a)
+            if known is None:
+                out = torch.nn.functional.linear(down, lora_b)
+                out.addmm_(rows, weight.t(), beta=scaling)
+                known = out.view(out_shape)
+            outs.append(known)
+            low_ranks.append(down)
+            # With a draw, the input alone; otherwise the dropped input and torch's mask.
+            saved += (source, mask, down)
+            draws.append(draw)
+        ctx.save_for_backward(*saved)
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks.
-        ctx.weights = (weight, lora_a, lora_b)
-        ctx.scaling, ctx.dropout_p, ctx.draw = scaling, dropout_p, draw
-        ctx.mark_non_differentiable(down)
+        ctx.weights = [tensors[start : start + 3] for start in range(0, len(tensors), _PER_LINEAR)]
+        ctx.shape, ctx.rates, ctx.draws = shape, rates, draws
+        ctx.mark_non_differentiable(*low_ranks)
         ctx.set_materialize_grads(False)
-        if known is not None:
-            return known, down
-        out = torch.nn.functional.linear(down, lora_b)
-        out.addmm_(rows, weight.t(), beta=scaling)
-        return out.view(*shape[:-1], weight.shape[0]), down
+        return (*outs, *low_ranks)
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor | None, _grad_low_rank: None):
-        if grad_out is None:
-            return (None,) * 8
-        source, mask, down = ctx.saved_tensors
-        weight, lora_a, lora_b = ctx.weights
-        scaling, dropout_p, draw = ctx.scaling, ctx.dropout_p, ctx.draw
-        grad = grad_out.reshape(-1, grad_out.shape[-1])
-        if grad.stride(-1) != 1:
-            grad = grad.contiguous()
-        through_b = torch.mm(grad, lora_b)
-        needs_dx, needs_da = ctx.needs_input_grad[0], ctx.needs_input_grad[2]
-        dx = da = db = None
-        if draw is not None and (needs_dx or needs_da):
-            dx, da = _dropout_grad(through_b, lora_a, source, draw, scaling)
-        elif draw is None:
-            if needs_dx:
-                if mask is not None:
-                    dx = _masked_low_rank(through_b, lora_a, mask, dropout_p, scaling)
-                else:
-                    dx = torch.mm(through_b * scaling, lora_a)
-            # beta=0 takes only the shape and dtype of the first argument.
-            if needs_da:
-                da = torch.addmm(lora_a, through_b.t(), source, beta=0, alpha=scaling)
-        if needs_dx:
-            dx.addmm_(grad, weight)
-            dx = dx.view(*grad_out.shape[:-1], weight.shape[1])
-        if ctx.needs_input_grad[3]:
-            db = torch.addmm(lora_b, grad.t(), down, beta=0, alpha=scaling)
-        return dx if needs_dx else None, None, da if needs_da else None, db, None, None, None, None
-
-
-def lora_linear(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    lora_a: torch.Tensor,
-    lora_b: torch.Tensor,
-    scaling: float,
-    dropout_p: float,
-    known: torch.Tensor | None = None,
-    known_low_rank: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """``x @ weight.T + scaling * (dropout(x) @ lora_a.T) @ lora_b.T`` for a frozen ``weight`` and an inverted dropout
-    of rate ``dropout_p`` (0 for none), in ``x``'s dtype, which all three weights share, and the low-rank activation
-    ``dropout(x) @ lora_a.T`` as ``[tokens, rank]``. ``known`` and ``known_low_rank`` are those results of an earlier
-    call on the same input at the same generator state, as a checkpoint's recompute makes: the call then returns them
-    and computes only what its backward reads."""
-    return _LoraLinear.apply(x, weight, lora_a, lora_b, scaling, dropout_p, known, known_low_rank)
-
-
-class _FrozenLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, weight, known: torch.Tensor | None):
-        shape = (*x.shape[:-1], weight.shape[0])
-        if known is None:
-            out = torch.mm(x.reshape(-1, x.shape[-1]), weight.t()).view(shape)
-        elif known.shape != shape or known.dtype != x.dtype or known.device != x.device:
-            raise ValueError(
-                f"frozen_linear was given a known output {tuple(known.shape)} {known.dtype} on {known.device} for an "
-                f"input {tuple(x.shape)} {x.dtype} on {x.device} and {weight.shape[0]} output features: it must be "
-                "this call's own output."
-            )
-        else:
-            out = known
-        # Held as it is, past the saved-tensor hooks: a call given its output saves what the call that made it saved.
-        ctx.weight = weight
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        weight = ctx.weight
+    def backward(ctx, *grads):
+        saved = ctx.saved_tensors
+        needs_dx = ctx.needs_input_grad[0]
         dx = None
-        if ctx.needs_input_grad[0]:
-            dx = torch.mm(grad_out.reshape(-1, grad_out.shape[-1]), weight).view(*grad_out.shape[:-1], weight.shape[1])
-        return dx, None, None
+        weight_grads = []
+        for index, ((scaling, dropout_p), (weight, lora_a, lora_b), draw) in enumerate(
+            zip(ctx.rates, ctx.weights, ctx.draws, strict=True)
+        ):
+            first = 2 + index * _PER_LINEAR
+            needs_da, needs_db = ctx.needs_input_grad[first + 1 : first + 3]
+            grad_out, da, db = grads[index], None, None
+            if grad_out is None:
+                weight_grads += (None,) * _PER_LINEAR
+                continue
+            grad = grad_out.reshape(-1, grad_out.shape[-1])
+            if grad.stride(-1) != 1:
+                grad = grad.contiguous()
+            if lora_a is not None:
+                source, mask, down = saved[3 * index : 3 * index + 3]
+                through_b = torch.mm(grad, lora_b)
+                if draw is not None and (needs_dx or needs_da):
+                    # Into the sum of the earlier linears' input gradients, which stays None without needs_dx.
+                    low_rank_dx, da = _dropout_grad(through_b, lora_a, source, draw, scaling, dx)
+                    dx = low_rank_dx if needs_dx else None
+                    del low_rank_dx
+                elif draw is None:
+                    if needs_dx:
+                        if mask is not None:
+                            low_rank_dx = _masked_low_rank(through_b, lora_a, mask, dropout_p, scaling)
+                        else:
+                            low_rank_dx = torch.mm(through_b * scaling, lora_a)
+                        dx = low_rank_dx if dx is None else dx.add_(low_rank_dx)
+                        del low_rank_dx
+                    # beta=0 takes only the shape and dtype of the first argument.
+                    if needs_da:
+                        da = torch.addmm(lora_a, through_b.t(), source, beta=0, alpha=scaling)
+                if needs_db:
+                    db = torch.addmm(lora_b, grad.t(), down, beta=0, alpha=scaling)
+            if needs_dx:
+                dx = torch.mm(grad, weight) if dx is None else dx.addmm_(grad, weight)
+            weight_grads += (None, da, db, None, None)
+        return None if dx is None else dx.view(ctx.shape), None, *weight_grads
 
 
-def frozen_linear(x: torch.Tensor, weight: torch.Tensor, known: torch.Tensor | None = None) -> torch.Tensor:
-    """``x @ weight.T`` for a frozen bias-free ``weight`` in ``x``'s dtype, the product ``F.linear`` runs. ``known`` is
-    that result from an earlier call on the same input, as a checkpoint's recompute makes: the call then returns it,
-    computing nothing, and saves for its backward what the call that made it saved."""
-    return _FrozenLinear.apply(x, weight, known)
+def shared_input_linears(
+    x: torch.Tensor,
+    linears: Sequence[LinearWeights],
+    known: Sequence[torch.Tensor | None] | None = None,
+    known_low_ranks: Sequence[torch.Tensor | None] | None = None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor | None]]:
+    """Each of ``linears`` on ``x``, ``x @ weight.T + scaling * (dropout(x) @ lora_a.T) @ lora_b.T`` or, without an
+    adapter, ``x @ weight.T``, in ``x``'s dtype, which every weight shares; and each LoRA linear's low-rank activation
+    ``dropout(x) @ lora_a.T`` as ``[tokens, rank]``, ``None`` for a frozen one. The dropouts draw in the order of
+    ``linears``, and the input gradients of all of them sum in one buffer. ``known`` and ``known_low_ranks``, by linear,
+    are those results of an earlier call on the same input at the same generator state, as a checkpoint's recompute
+    makes: a linear given them returns them and computes only what its backward reads. Raises on a known result of
+    another shape, dtype or device, or a known low-rank activation for a frozen linear."""
+    count = len(linears)
+    known = (None,) * count if known is None else known
+    known_low_ranks = (None,) * count if known_low_ranks is None else known_low_ranks
+    tensors = []
+    for linear, given, given_low_rank in zip(linears, known, known_low_ranks, strict=True):
+        if linear.lora_a is None and given_low_rank is not None:
+            raise ValueError("shared_input_linears was given a known low-rank activation for a frozen linear.")
+        tensors += (linear.weight, linear.lora_a, linear.lora_b, given, given_low_rank)
+    rates = tuple((linear.scaling, linear.dropout_p) for linear in linears)
+    results = _SharedInputLinears.apply(x, rates, *tensors)
+    made = iter(results[count:])
+    return list(results[:count]), [None if linear.lora_a is None else next(made) for linear in linears]
 
 
 def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:
@@ -521,4 +547,6 @@ def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_featur
     draw = DropoutDraw(seed=0, offset=0, buffer=buffer, from_buffer=False, threads=4096, threshold=1 << 31, scale=2.0)
     lora_a = torch.zeros(rank, in_features, **options)
     _dropout_down(rows, lora_a, draw)
-    _dropout_grad(torch.zeros(16, rank, **options), lora_a, rows, draw, 2.0)
+    # Alone, and adding into the input gradient of the linears before it on the same input.
+    for into in (None, torch.zeros_like(rows)):
+        _dropout_grad(torch.zeros(16, rank, **options), lora_a, rows, draw, 2.0, into)

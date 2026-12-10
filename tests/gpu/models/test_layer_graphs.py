@@ -738,22 +738,13 @@ def test_another_dropout_draw_fails_the_comparison(model) -> None:
 def _counting_stashed_projections():
     """A list each projection given a known output appends to: a LoRA one, or the attention's plain gate."""
     taken = []
-    lora, plain = family.lora_linear, family.frozen_linear
+    linears = family.shared_input_linears
 
-    def counted_lora(*args, **kwargs):
-        if len(args) > 6 and args[6] is not None:
-            taken.append(1)
-        return lora(*args, **kwargs)
+    def counted(x, weights, known=None, known_low_ranks=None):
+        taken.extend(1 for given in known or () if given is not None)
+        return linears(x, weights, known, known_low_ranks)
 
-    def counted_plain(x, weight, known=None):
-        if known is not None:
-            taken.append(1)
-        return plain(x, weight, known)
-
-    with (
-        mock.patch.object(family, "lora_linear", counted_lora),
-        mock.patch.object(family, "frozen_linear", counted_plain),
-    ):
+    with mock.patch.object(family, "shared_input_linears", counted):
         yield taken
 
 

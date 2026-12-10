@@ -29,8 +29,8 @@ from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_attention_kernels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import (
-    frozen_linear,
-    lora_linear,
+    LinearWeights,
+    shared_input_linears,
     supports_fused_dropout,
     uses_fused_dropout,
     warm_lora_linear_kernels,
@@ -172,9 +172,9 @@ def _attention_reason(attn: nn.Module, x: torch.Tensor, position_embeddings, kwa
 
 
 def _lora_reason(module: nn.Module, x: torch.Tensor) -> str | None:
-    """Why a PEFT LoRA linear cannot run on ``lora_linear``, or ``None``: an input the layer's kernels take, and one
-    active vanilla adapter, unmerged, over a frozen bias-free ``nn.Linear``, with plain weights in ``x``'s dtype and no
-    hooks."""
+    """Why a PEFT LoRA linear cannot run on ``shared_input_linears``, or ``None``: an input the layer's kernels take,
+    and one active vanilla adapter, unmerged, over a frozen bias-free ``nn.Linear``, with plain weights in ``x``'s dtype
+    and no hooks."""
     # The MLP reaches here on upstream's layer too, which takes the calls the layer's kernels refuse.
     if (reason := _input_reason(x, {})) is not None:
         return reason
@@ -213,21 +213,26 @@ def _is_fusable(reason: str | None) -> bool:
     return False
 
 
+def _is_frozen_linear(module: nn.Module, x: torch.Tensor) -> bool:
+    """Whether ``shared_input_linears`` runs ``module`` on ``x`` as a frozen linear: a hook-free bias-free ``nn.Linear``
+    with a frozen plain weight in ``x``'s dtype, on an input the layer's kernels take."""
+    if type(module) is not nn.Linear:
+        return False
+    weight = module.weight
+    return (
+        _input_reason(x, {}) is None
+        and module.bias is None
+        and type(weight) is nn.Parameter
+        and not weight.requires_grad
+        and weight.dtype == x.dtype
+        and not _has_hooks(module)
+    )
+
+
 def _takes_known_output(module: nn.Module, x: torch.Tensor) -> bool:
-    """Whether ``module``, given the output of an earlier call on ``x``, computes only what its backward reads: a PEFT
-    LoRA linear on ``lora_linear``, or a hook-free bias-free ``nn.Linear`` with a frozen plain weight in ``x``'s dtype
-    on ``frozen_linear``."""
-    if type(module) is nn.Linear:
-        weight = module.weight
-        return (
-            _input_reason(x, {}) is None
-            and module.bias is None
-            and type(weight) is nn.Parameter
-            and not weight.requires_grad
-            and weight.dtype == x.dtype
-            and not _has_hooks(module)
-        )
-    return type(module) is lora_layer.Linear and _lora_reason(module, x) is None
+    """Whether ``module``, given the output of an earlier call on ``x``, computes only what its backward reads: a frozen
+    linear or a PEFT LoRA linear on ``shared_input_linears``."""
+    return _is_frozen_linear(module, x) or (type(module) is lora_layer.Linear and _lora_reason(module, x) is None)
 
 
 class _LowRanks:
@@ -275,33 +280,59 @@ class _LowRanks:
             )
 
 
+def _linear_weights(module: nn.Module, x: torch.Tensor) -> LinearWeights | None:
+    """``module`` as ``shared_input_linears`` runs it on ``x``: a frozen linear, or a LoRA linear the kernels take with
+    its adapter and, in training, its dropout's rate; ``None`` for any other."""
+    if _is_frozen_linear(module, x):
+        return LinearWeights(module.weight)
+    if type(module) is not lora_layer.Linear or not _is_fusable(_lora_reason(module, x)):
+        return None
+    (name,) = module.active_adapters
+    dropout = module.lora_dropout[name]
+    p = dropout.p if type(dropout) is nn.Dropout and dropout.training else 0.0
+    return LinearWeights(
+        module.base_layer.weight, module.lora_A[name].weight, module.lora_B[name].weight, module.scaling[name], p
+    )
+
+
 def _project(
-    module: nn.Module, x: torch.Tensor, known: torch.Tensor | None = None, low_ranks: _LowRanks | None = None
-) -> torch.Tensor:
-    """``module(x)``, on ``lora_linear`` or ``frozen_linear`` for a linear one takes. Given ``known``, the output of an
-    earlier call on ``x`` at the same generator state, either returns it, computing only what its backward reads; a
-    module neither takes raises, as its forward stashed an output the recompute cannot use. A LoRA linear passes its
+    modules: tuple[nn.Module, ...],
+    x: torch.Tensor,
+    known: tuple[torch.Tensor | None, ...],
+    low_ranks: _LowRanks | None = None,
+) -> list[torch.Tensor]:
+    """``module(x)`` for each of ``modules``: in one ``shared_input_linears`` call where it runs all of them, so their
+    input gradients sum in one buffer, otherwise each on its own. Given its entry of ``known``, the output of an earlier
+    call on ``x`` at the same generator state, a linear that call runs returns it, computing only what its backward
+    reads; any other module raises, as its forward stashed an output the recompute cannot use. A LoRA linear passes its
     low-rank activation through ``low_ranks``."""
-    if type(module) is nn.Linear and _takes_known_output(module, x):
-        return frozen_linear(x, module.weight, known)
-    if type(module) is lora_layer.Linear and _is_fusable(_lora_reason(module, x)):
-        (name,) = module.active_adapters
-        dropout = module.lora_dropout[name]
-        p = dropout.p if type(dropout) is nn.Dropout and dropout.training else 0.0
-        weights = (module.base_layer.weight, module.lora_A[name].weight, module.lora_B[name].weight)
-        passes = low_ranks is not None and low_ranks.passes(module)
-        given = low_ranks.take(x.numel() // x.shape[-1], module.r[name]) if passes else None
-        out, low_rank = lora_linear(x, *weights, module.scaling[name], p, known, given)
+    linears = [_linear_weights(module, x) for module in modules]
+    if any(linear is None for linear in linears):
+        if len(modules) > 1:
+            return [
+                _project((module,), x, (given,), low_ranks)[0] for module, given in zip(modules, known, strict=True)
+            ]
+        if known[0] is not None:
+            raise RuntimeError(
+                f"A recompute was given the output its forward stashed for a {type(modules[0]).__name__} that now runs "
+                "its own forward, which cannot take it: something changed the module between the forward and its "
+                "backward. HALO_RECOMPUTE_STASH=0 stashes nothing."
+            )
+        return [modules[0](x)]
+    rows = x.numel() // x.shape[-1]
+    passing = [
+        linear.lora_a is not None and low_ranks is not None and low_ranks.passes(module)
+        for module, linear in zip(modules, linears, strict=True)
+    ]
+    given = [
+        low_ranks.take(rows, linear.lora_a.shape[0]) if passes else None
+        for linear, passes in zip(linears, passing, strict=True)
+    ]
+    outs, made = shared_input_linears(x, linears, known, given)
+    for passes, low_rank in zip(passing, made, strict=True):
         if passes:
             low_ranks.record(low_rank)
-        return out
-    if known is not None:
-        raise RuntimeError(
-            f"A recompute was given the output its forward stashed for a {type(module).__name__} that now runs its own "
-            "forward, which cannot take it: something changed the module between the forward and its backward. "
-            "HALO_RECOMPUTE_STASH=0 stashes nothing."
-        )
-    return module(x)
+    return outs
 
 
 def _glu_combine(mlp: nn.Module) -> GluCombine | None:
@@ -321,11 +352,15 @@ class _Projections:
         self.kept: list[torch.Tensor | None] = [None] * keep
         self.low_ranks = low_ranks
 
-    def __call__(self, module: nn.Module, x: torch.Tensor, index: int) -> torch.Tensor:
-        out = _project(module, x, self.known[index] if index < len(self.known) else None, self.low_ranks)
-        if index < len(self.kept):
-            self.kept[index] = out
-        return out
+    def __call__(self, x: torch.Tensor, *members: tuple[nn.Module, int]) -> list[torch.Tensor]:
+        """The outputs of the ``(module, place)`` ``members`` on ``x``, through one ``_project`` call."""
+        modules = tuple(module for module, _ in members)
+        known = tuple(self.known[index] if index < len(self.known) else None for _, index in members)
+        outs = _project(modules, x, known, self.low_ranks)
+        for (_, index), out in zip(members, outs, strict=True):
+            if index < len(self.kept):
+                self.kept[index] = out
+        return outs
 
 
 def _stash_modules(layer: nn.Module, x: torch.Tensor, position_embeddings, kwargs: dict) -> list[nn.Module]:
@@ -368,13 +403,15 @@ def _stash_sizes(modules: list[nn.Module], x: torch.Tensor) -> tuple[int, ...]:
 
 
 def _mlp_parts(mlp: nn.Module, x: torch.Tensor, project: _Projections) -> torch.Tensor:
-    """``mlp``'s output on ``x``, its down, gate and up projections run through ``project`` in that order."""
-    gate, up = project(mlp.gate_proj, x, 1), project(mlp.up_proj, x, 2)
+    """``mlp``'s output on ``x``, its down, gate and up projections at places 0, 1 and 2 of ``project``, the gate and
+    up projections in one call."""
+    gate, up = project(x, (mlp.gate_proj, 1), (mlp.up_proj, 2))
     combine = _glu_combine(mlp)
     hidden = combine(gate, up) if combine is not None else mlp.act_fn(gate) * up
     # An output the plan does not stash goes back to the allocator before the down projection allocates.
     del gate, up
-    return project(mlp.down_proj, hidden, 0)
+    (out,) = project(hidden, (mlp.down_proj, 0))
+    return out
 
 
 def _decoder_layer_forward(
@@ -448,21 +485,21 @@ def _attention_parts(
     project: _Projections,
     kwargs: dict,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The kernel attention's output and weights, its q, k, v, gate and o projections run through ``project`` in that
-    order."""
+    """The kernel attention's output and weights, its q, k, v, gate and o projections at places 0 to 4 of ``project``:
+    q, k and v in one call, with the gate where it runs on the kernels and draws nothing, since only then does running
+    it before the attention, not after as upstream does, leave every dropout draw and hook in upstream's order."""
     input_shape = hidden_states.shape[:-1]
     head_shape = (*input_shape, -1, self.head_dim)
     cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+    gate_linear = _linear_weights(self.gate_proj, hidden_states)
+    early_gate = gate_linear is not None and gate_linear.dropout_p == 0.0
+    members = ((self.q_proj, 0), (self.k_proj, 1), (self.v_proj, 2), *(((self.gate_proj, 3),) if early_gate else ()))
+    query, key, value, *gate = project(hidden_states, *members)
     # [batch, seq, heads, head_dim], which the attention interface reads as the [batch, heads, seq, head_dim] views.
     query, key = qk_norm_rope(
-        project(self.q_proj, hidden_states, 0).view(head_shape),
-        project(self.k_proj, hidden_states, 1).view(head_shape),
-        cos,
-        sin,
-        self.qk_norm.eps,
-        self.qk_scale_factor,
+        query.view(head_shape), key.view(head_shape), cos, sin, self.qk_norm.eps, self.qk_scale_factor
     )
-    key, value = key.transpose(1, 2), project(self.v_proj, hidden_states, 2).view(head_shape).transpose(1, 2)
+    key, value = key.transpose(1, 2), value.view(head_shape).transpose(1, 2)
     if cache is not None:
         key, value = cache.update(key, value, self.layer_idx, kwargs=kwargs)
     attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -479,8 +516,9 @@ def _attention_parts(
         sliding_window=self.sliding_window,
         **kwargs,
     )
-    gated = sigmoid_gate(attn_output.reshape(*input_shape, -1), project(self.gate_proj, hidden_states, 3))
-    return project(self.o_proj, gated, 4), attn_weights
+    (gate,) = gate if early_gate else project(hidden_states, (self.gate_proj, 3))
+    (out,) = project(sigmoid_gate(attn_output.reshape(*input_shape, -1), gate), (self.o_proj, 4))
+    return out, attn_weights
 
 
 def _attention_forward(
@@ -754,7 +792,7 @@ def _composite_forward(
 
 
 def _projection_key(module: nn.Module, x: torch.Tensor) -> tuple | None:
-    """A LoRA linear on ``lora_linear`` as its adapter, scale, dropout rate and whether its kernels rebuild the
+    """A LoRA linear on ``shared_input_linears`` as its adapter, scale, dropout rate and whether its kernels rebuild the
     dropout's mask, a hook-free ``nn.Linear`` as ``()``, anything else ``None``; ``x`` is the layer's input."""
     if type(module) is lora_layer.Linear and _lora_reason(module, x) is None:
         (name,) = module.active_adapters
