@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import launch
+
 # The widest row one program holds in registers.
 MAX_SANDWICH_HIDDEN = 16384
 
@@ -134,7 +136,9 @@ class _SandwichNorm(torch.autograd.Function):
         has_residual, has_next = residual is not None, next_weight is not None
         next_out = torch.empty_like(rows) if has_next else out
         next_rstd = torch.empty_like(rstd) if has_next else rstd
-        _sandwich_fwd_kernel[(rows.shape[0],)](
+        launch(
+            _sandwich_fwd_kernel,
+            (rows.shape[0],),
             rows,
             _rows(residual, hidden) if has_residual else rows,
             weight,
@@ -151,7 +155,9 @@ class _SandwichNorm(torch.autograd.Function):
             **_launch(hidden),
         )
         ctx.has_residual, ctx.has_next = has_residual, has_next
-        ctx.save_for_backward(rows, out if has_next else None, weight, next_weight, rstd, next_rstd)
+        ctx.save_for_backward(rows, out if has_next else None, rstd, next_rstd)
+        # Frozen: held as they are, past the saved-tensor hooks.
+        ctx.weights = (weight, next_weight)
         shape = x.shape
         if has_next:
             return out.view(shape), next_out.view(shape)
@@ -160,14 +166,17 @@ class _SandwichNorm(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor, grad_next: torch.Tensor | None = None):
-        rows, out, weight, next_weight, rstd, next_rstd = ctx.saved_tensors
+        rows, out, rstd, next_rstd = ctx.saved_tensors
+        weight, next_weight = ctx.weights
         hidden = weight.numel()
         has_next = ctx.has_next
         grad_rows = _rows(grad_out, hidden)
         dx = torch.empty_like(rows)
         # The sum's gradient: the output's own, or with a next norm both of its consumers' summed.
         dsum = torch.empty_like(rows) if has_next else grad_rows
-        _sandwich_bwd_kernel[(rows.shape[0],)](
+        launch(
+            _sandwich_bwd_kernel,
+            (rows.shape[0],),
             rows,
             out if has_next else rows,
             weight,

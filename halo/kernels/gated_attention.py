@@ -9,6 +9,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import launch
+
 _GATE_ROWS = 2
 _GATE_BLOCK = 1024
 # Off, so no rounded product fuses into the add after it: contraction would skip a rounding the eager form takes.
@@ -203,7 +205,8 @@ class _QKNormRope(torch.autograd.Function):
         q_out, k_out = torch.empty_like(q), torch.empty_like(k)
         cos_t, sin_t, stride_b, stride_t = _rope_args(cos, sin, q)
         batch, seq_len = q.shape[0], q.shape[1]
-        _qk_norm_rope_fwd_kernel[(batch * seq_len,)](
+        launch(
+            _qk_norm_rope_fwd_kernel, (batch * seq_len,),
             q, k, q_out, k_out, cos_t, sin_t, q.shape[2], k.shape[2], seq_len, stride_b, stride_t, eps, scale,
             HAS_ROPE=cos is not None, **_qk_launch(q, k),
         )  # fmt: skip
@@ -219,7 +222,8 @@ class _QKNormRope(torch.autograd.Function):
         has_rope, stride_b, stride_t = ctx.rope
         dq, dk = torch.empty_like(q), torch.empty_like(k)
         batch, seq_len = q.shape[0], q.shape[1]
-        _qk_norm_rope_bwd_kernel[(batch * seq_len,)](
+        launch(
+            _qk_norm_rope_bwd_kernel, (batch * seq_len,),
             q, k, dq_out.contiguous(), dk_out.contiguous(), dq, dk, cos_t, sin_t, q.shape[2], k.shape[2], seq_len,
             stride_b, stride_t, ctx.eps, ctx.scale, HAS_ROPE=has_rope, **_qk_launch(q, k),
         )  # fmt: skip
@@ -272,8 +276,8 @@ class _SigmoidGate(torch.autograd.Function):
         shape = x.shape
         x, gate = x.reshape(-1, shape[-1]).contiguous(), gate.reshape(-1, shape[-1]).contiguous()
         out = torch.empty_like(x)
-        grid, launch = _gate_launch(x)
-        _sigmoid_gate_fwd_kernel[grid](x, gate, out, *x.shape, **launch)
+        grid, options = _gate_launch(x)
+        launch(_sigmoid_gate_fwd_kernel, grid, x, gate, out, *x.shape, **options)
         ctx.save_for_backward(x, gate)
         return out.view(shape)
 
@@ -282,9 +286,9 @@ class _SigmoidGate(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         x, gate = ctx.saved_tensors
         dx, dgate = torch.empty_like(x), torch.empty_like(gate)
-        grid, launch = _gate_launch(x)
+        grid, options = _gate_launch(x)
         grad = grad_out.reshape(x.shape).contiguous()
-        _sigmoid_gate_bwd_kernel[grid](x, gate, grad, dx, dgate, *x.shape, **launch)
+        launch(_sigmoid_gate_bwd_kernel, grid, x, gate, grad, dx, dgate, *x.shape, **options)
         return dx.view(grad_out.shape), dgate.view(grad_out.shape)
 
 
