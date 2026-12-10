@@ -119,8 +119,12 @@ def _attention_reason(attn: nn.Module, x: torch.Tensor, position_embeddings, kwa
 
 
 def _lora_reason(module: nn.Module, x: torch.Tensor) -> str | None:
-    """Why a PEFT LoRA linear cannot run on ``lora_linear``, or ``None``: one active vanilla adapter, unmerged, over a
-    frozen bias-free ``nn.Linear``, with plain weights in ``x``'s dtype and no hooks."""
+    """Why a PEFT LoRA linear cannot run on ``lora_linear``, or ``None``: an input the layer's kernels take, and one
+    active vanilla adapter, unmerged, over a frozen bias-free ``nn.Linear``, with plain weights in ``x``'s dtype and no
+    hooks."""
+    # The MLP reaches here on upstream's layer too, which takes the calls the layer's kernels refuse.
+    if (reason := _input_reason(x, {})) is not None:
+        return reason
     if module.disable_adapters or module.merged or len(module.active_adapters) != 1:
         return "a LoRA linear with its adapters disabled or merged, or several active"
     (name,) = module.active_adapters
