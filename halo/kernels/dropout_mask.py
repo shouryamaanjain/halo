@@ -53,10 +53,14 @@ class DropoutDraw:
             self.buffer,
             int(self.from_buffer),
             *_words(self.seed),
-            *_words(self.offset),
+            *self.offset_args(),
             self.threads,
             _signed(self.threshold),
         )
+
+    def offset_args(self) -> tuple[int, int]:
+        """``offset_lo, offset_hi`` of :meth:`kernel_args`, for a kernel that reads several draws of one state."""
+        return _words(self.offset)
 
 
 class _GraphDraws:

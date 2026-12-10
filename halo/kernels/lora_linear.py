@@ -38,6 +38,8 @@ _MAX_FUSED_RANK = 128
 _SUM_BLOCK = 1024
 # A kernel's arguments from DropoutDraw.kernel_args that change from call to call, never specialized on.
 _DRAW_ARGS = ("from_buffer", "seed_lo", "seed_hi", "offset_lo", "offset_hi", "threads", "threshold")
+# The most adapters one launch of the dropout's forward kernel takes, one per grid row: its A pointers.
+_LAUNCH_ADAPTERS = 3
 # The tensors _SharedInputLinears takes per linear after the input: its weight, A and B, and its known output and
 # low-rank activation, each a tensor or None.
 _PER_LINEAR = 5
@@ -168,15 +170,32 @@ def _masked_low_rank(g: torch.Tensor, a: torch.Tensor, mask: torch.Tensor, p: fl
     return out
 
 
-@triton.jit(do_not_specialize=["m", "span_tiles", "dropout_scale", *_DRAW_ARGS])
+@triton.jit(
+    do_not_specialize=[
+        "m",
+        "span_tiles",
+        "linears",
+        "first_linear",
+        "dropout_scale",
+        *_DRAW_ARGS,
+        "offset1_lo",
+        "offset1_hi",
+        "offset2_lo",
+        "offset2_hi",
+    ]
+)
 def _dropout_down_kernel(
     x_ptr,
     a_ptr,
+    a1_ptr,
+    a2_ptr,
     part_ptr,
     m,
     k,
     rank,
     span_tiles,
+    linears,
+    first_linear,
     dropout_scale,
     buffer_ptr,
     from_buffer,
@@ -186,18 +205,28 @@ def _dropout_down_kernel(
     offset_hi,
     threads,
     threshold,
+    offset1_lo,
+    offset1_hi,
+    offset2_lo,
+    offset2_hi,
     RANK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     """Partial sums of ``dropout(x) @ a.T`` for ``x [m, k]`` and ``a [rank, k]``, over the column tiles
-    ``[split * span_tiles, (split + 1) * span_tiles)`` of split ``program_id(1)``, into ``part[split]``, ``[m, rank]``
-    fp32, on the mask torch draws from the draw's state. The keep scale multiplies each sum of the kept elements, not
-    each element, so an fp16 element the scale would take past the format's range does not overflow as in torch's
-    dropout. The product runs as ``a @ dropped.T``, so the masked tile is the operand read from shared memory."""
+    ``[split * span_tiles, (split + 1) * span_tiles)`` of split ``program_id(1)``, into ``part[split, linear]``,
+    ``[m, rank]`` fp32 of ``[splits, linears, m, rank]``, on the mask torch draws from the draw's state. Grid row
+    ``program_id(2)`` takes linear ``first_linear + program_id(2)``, the adapter ``a_ptr``, ``a1_ptr`` or ``a2_ptr``
+    on a draw at its own offset. The keep scale multiplies each sum of the kept elements, not each element, so an fp16
+    element the scale would take past the format's range does not overflow as in torch's dropout. The product runs as
+    ``a @ dropped.T``, so the masked tile is the operand read from shared memory."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     row_ok = rows < m
     split = tl.program_id(1)
+    if tl.program_id(2) == 1:
+        a_ptr, offset_lo, offset_hi = a1_ptr, offset1_lo, offset1_hi
+    elif tl.program_id(2) == 2:
+        a_ptr, offset_lo, offset_hi = a2_ptr, offset2_lo, offset2_hi
     seed, counter = dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, offset_hi)
     thread0, passes = dropout_row_origin(rows, k, threads)
     ranks = tl.arange(0, RANK)
@@ -217,8 +246,9 @@ def _dropout_down_kernel(
         a = tl.load(a_ptr + ranks[:, None] * k + cols[None, :], mask=rank_ok[:, None] & (cols < k)[None, :], other=0.0)
         # x * 0 keeps a dropped inf or NaN's NaN, as torch's dropout multiplies it by a zero.
         acc = tl.dot(a, tl.trans(tl.where(keep, x, x * 0)), acc)
+    linear = (split * linears + first_linear + tl.program_id(2)).to(tl.int64)
     tl.store(
-        part_ptr + (split * m + rows[None, :].to(tl.int64)) * rank + ranks[:, None],
+        part_ptr + (linear * m + rows[None, :]) * rank + ranks[:, None],
         acc * dropout_scale,
         mask=rank_ok[:, None] & row_ok[None, :],
     )
@@ -317,32 +347,49 @@ def _sum_splits(part: torch.Tensor, out: torch.Tensor, scale: float) -> None:
     launch(_sum_splits_kernel, (triton.cdiv(n, _SUM_BLOCK),), part, out, n, part.shape[0], scale, BLOCK=_SUM_BLOCK)
 
 
-def _dropout_down(rows: torch.Tensor, lora_a: torch.Tensor, draw: DropoutDraw) -> torch.Tensor:
-    """``dropout(rows) @ lora_a.T`` on the draw's mask."""
+def _dropout_down(rows: torch.Tensor, lora_as: Sequence[torch.Tensor], draws: Sequence[DropoutDraw]) -> torch.Tensor:
+    """``dropout(rows) @ lora_a.T`` for each adapter of ``lora_as``, all of one rank, on its draw of ``draws``, all of
+    one rate on ``rows``' generator state, as ``[adapters, rows, rank]``; up to three adapters a launch, one each grid
+    row. Raises ``ValueError`` on adapters of two ranks, or draws of two rates or generator states."""
     m, k = rows.shape
-    rank = lora_a.shape[0]
+    count, rank = len(lora_as), lora_as[0].shape[0]
+    draw = draws[0]
+    shared = (draw.seed, draw.from_buffer, draw.threads, draw.threshold, draw.scale)
+    if any(a.shape[0] != rank for a in lora_as) or any(
+        d.buffer is not draw.buffer or (d.seed, d.from_buffer, d.threads, d.threshold, d.scale) != shared
+        for d in draws
+    ):
+        raise ValueError("_dropout_down takes adapters of one rank on draws of one rate from one generator state.")
     tiles = triton.cdiv(k, _DOWN_BLOCK_K)
     span = triton.cdiv(tiles, _DOWN_SPLITS)
     splits = triton.cdiv(tiles, span)
-    part = torch.empty(splits, m, rank, device=rows.device, dtype=torch.float32)
-    launch(
-        _dropout_down_kernel,
-        (triton.cdiv(m, _DOWN_BLOCK_M), splits),
-        rows,
-        lora_a,
-        part,
-        m,
-        k,
-        rank,
-        span,
-        draw.scale,
-        *draw.kernel_args(),
-        RANK=_rank_block(rank),
-        BLOCK_M=_DOWN_BLOCK_M,
-        BLOCK_K=_DOWN_BLOCK_K,
-        num_warps=8,
-    )
-    down = torch.empty(m, rank, device=rows.device, dtype=rows.dtype)
+    part = torch.empty(splits, count, m, rank, device=rows.device, dtype=torch.float32)
+    for first in range(0, count, _LAUNCH_ADAPTERS):
+        launched = range(first, min(first + _LAUNCH_ADAPTERS, count))
+        # A grid row past the launch's adapters never runs, so the first stands in for them.
+        adapters = [lora_as[i] for i in launched] + [lora_as[first]] * (_LAUNCH_ADAPTERS - len(launched))
+        offsets = [draws[i].offset_args() for i in launched[1:]] + [(0, 0)] * (_LAUNCH_ADAPTERS - len(launched))
+        launch(
+            _dropout_down_kernel,
+            (triton.cdiv(m, _DOWN_BLOCK_M), splits, len(launched)),
+            rows,
+            *adapters,
+            part,
+            m,
+            k,
+            rank,
+            span,
+            count,
+            first,
+            draw.scale,
+            *draws[first].kernel_args(),
+            *(word for pair in offsets for word in pair),
+            RANK=_rank_block(rank),
+            BLOCK_M=_DOWN_BLOCK_M,
+            BLOCK_K=_DOWN_BLOCK_K,
+            num_warps=8,
+        )
+    down = torch.empty(count, m, rank, device=rows.device, dtype=rows.dtype)
     _sum_splits(part, down, 1.0)
     return down
 
@@ -410,51 +457,58 @@ class _SharedInputLinears(torch.autograd.Function):
         shape = x.shape
         contiguous = x.is_contiguous()
         rows = x.view(-1, shape[-1]) if contiguous else x.reshape(-1, shape[-1]).contiguous()
-        outs, low_ranks, saved, draws = [], [], [], []
-        for (scaling, dropout_p), start in zip(rates, range(0, len(tensors), _PER_LINEAR), strict=True):
-            weight, lora_a, lora_b, known, known_low_rank = tensors[start : start + _PER_LINEAR]
-            out_shape = (*shape[:-1], weight.shape[0])
-            _check_known("output", known, out_shape, x)
+        count = len(rates)
+        sources, masks, downs, draws = [None] * count, [None] * count, [None] * count, [None] * count
+        # Adapters whose low-rank activation the fused dropout makes, by rank and rate: one launch takes each group.
+        pending: dict[tuple, list[int]] = {}
+        for index, (_, dropout_p) in enumerate(rates):
+            weight, lora_a, _, known, known_low_rank = tensors[index * _PER_LINEAR : (index + 1) * _PER_LINEAR]
+            _check_known("output", known, (*shape[:-1], weight.shape[0]), x)
             if lora_a is None:
-                outs.append(torch.mm(rows, weight.t()).view(out_shape) if known is None else known)
-                saved += (None, None, None)
-                draws.append(None)
                 continue
             _check_known("low-rank activation", known_low_rank, (rows.shape[0], lora_a.shape[0]), x)
-            draw = None
             if (
                 dropout_p > 0.0
                 and uses_fused_dropout()
                 and supports_fused_dropout(rows.shape[0], shape[-1], lora_a.shape[0], x.dtype, x.device)
             ):
                 # On x as PEFT's dropout takes it: torch's kernel draws by element count, address and layout.
-                draw = draw_dropout(x, dropout_p)
-            source, mask = rows, None
-            if draw is None and dropout_p > 0.0:
+                draws[index] = draw_dropout(x, dropout_p)
+            sources[index] = rows
+            if draws[index] is None and dropout_p > 0.0:
                 # On the memory PEFT's dropout takes, so the call reads the generator as that one does: torch's kernel
                 # draws by element count, address and layout, which a contiguous x and its view of rows share.
                 source, mask = torch.native_dropout(rows if contiguous else x, dropout_p, True)
                 if not contiguous:
                     source, mask = source.reshape(rows.shape).contiguous(), mask.reshape(rows.shape).contiguous()
+                sources[index], masks[index] = source, mask
             if known_low_rank is not None:
-                down = known_low_rank
-            elif draw is not None:
-                down = _dropout_down(rows, lora_a, draw)
+                downs[index] = known_low_rank
+            elif draws[index] is not None:
+                pending.setdefault((lora_a.shape[0], dropout_p), []).append(index)
             else:
-                down = torch.nn.functional.linear(source, lora_a)
+                downs[index] = torch.nn.functional.linear(sources[index], lora_a)
+        for indices in pending.values():
+            made = _dropout_down(rows, [tensors[i * _PER_LINEAR + 1] for i in indices], [draws[i] for i in indices])
+            for index, down in zip(indices, made, strict=True):
+                downs[index] = down
+        outs = []
+        for index, (scaling, _) in enumerate(rates):
+            weight, lora_a, lora_b, known = tensors[index * _PER_LINEAR : index * _PER_LINEAR + 4]
             if known is None:
-                out = torch.nn.functional.linear(down, lora_b)
-                out.addmm_(rows, weight.t(), beta=scaling)
-                known = out.view(out_shape)
+                if lora_a is None:
+                    known = torch.mm(rows, weight.t())
+                else:
+                    known = torch.nn.functional.linear(downs[index], lora_b)
+                    known.addmm_(rows, weight.t(), beta=scaling)
+                known = known.view(*shape[:-1], weight.shape[0])
             outs.append(known)
-            low_ranks.append(down)
-            # With a draw, the input alone; otherwise the dropped input and torch's mask.
-            saved += (source, mask, down)
-            draws.append(draw)
-        ctx.save_for_backward(*saved)
+        # With a draw, the input alone; otherwise the dropped input and torch's mask.
+        ctx.save_for_backward(*(t for index in range(count) for t in (sources[index], masks[index], downs[index])))
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks.
         ctx.weights = [tensors[start : start + 3] for start in range(0, len(tensors), _PER_LINEAR)]
         ctx.shape, ctx.rates, ctx.draws = shape, rates, draws
+        low_ranks = [down for down in downs if down is not None]
         ctx.mark_non_differentiable(*low_ranks)
         ctx.set_materialize_grads(False)
         return (*outs, *low_ranks)
@@ -546,7 +600,7 @@ def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_featur
     buffer = torch.zeros(2, dtype=torch.int64, device=device)
     draw = DropoutDraw(seed=0, offset=0, buffer=buffer, from_buffer=False, threads=4096, threshold=1 << 31, scale=2.0)
     lora_a = torch.zeros(rank, in_features, **options)
-    _dropout_down(rows, lora_a, draw)
+    _dropout_down(rows, [lora_a], [draw])
     # Alone, and adding into the input gradient of the linears before it on the same input.
     for into in (None, torch.zeros_like(rows)):
         _dropout_grad(torch.zeros(16, rank, **options), lora_a, rows, draw, 2.0, into)

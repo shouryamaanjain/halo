@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """torch's dropout mask rebuilt from the generator state, by the forward kernel and the backward kernel, against
 ``torch.native_dropout``'s own, bit for bit: over widths and row counts that end a launch's threads mid-row and loop
-them, rates, and counters carried into the high word; the generator advanced as torch's call advances it; no draw where
-torch would run another kernel; and a captured graph reading the state from its buffer replaying the eager masks, which
-refuses a graph that also drew from torch."""
+them, rates, and counters carried into the high word; the generator advanced as torch's call advances it; several
+adapters' masks in one call; no draw where torch would run another kernel; and a captured graph reading the state from
+its buffer replaying the eager masks, which refuses a graph that also drew from torch."""
 
 import dataclasses
 
@@ -34,23 +34,31 @@ def _rebuilt_mask(x: torch.Tensor, draw: dropout_mask.DropoutDraw) -> torch.Tens
     return dx != 0
 
 
-def _forward_mask(x: torch.Tensor, draw: dropout_mask.DropoutDraw) -> torch.Tensor:
-    """The mask the fused forward draws from ``draw``. At keep scale 1 over an input of ones, a row of A holding 1, 2,
-    ..., 128 over 8 columns and 0 elsewhere sums their kept elements to a byte whose bits are their keep flags, exact
-    in bf16; each call reads the bytes of as many groups of 8 columns as A has rows."""
+def _forward_masks(x: torch.Tensor, draws: list[dropout_mask.DropoutDraw]) -> list[torch.Tensor]:
+    """The masks the fused forward draws from each of ``draws`` in one call, one adapter each. At keep scale 1 over an
+    input of ones, a row of A holding 1, 2, ..., 128 over 8 columns and 0 elsewhere sums their kept elements to a byte
+    whose bits are their keep flags, exact in bf16; each call reads the bytes of as many groups of 8 columns as A has
+    rows. Each adapter's A holds those rows rolled by its index, so an adapter multiplied by another's A reads wrong
+    bytes."""
     rows, width = x.shape
-    ones, unscaled = torch.ones_like(x), dataclasses.replace(draw, scale=1.0)
+    ones, unscaled = torch.ones_like(x), [dataclasses.replace(draw, scale=1.0) for draw in draws]
     a = torch.zeros(_MAX_FUSED_RANK, width, device=x.device, dtype=x.dtype)
     shifts = torch.arange(8, device=x.device, dtype=torch.int32)
-    keep = torch.empty(rows, width, device=x.device, dtype=torch.bool)
+    keeps = [torch.empty(rows, width, device=x.device, dtype=torch.bool) for _ in draws]
     for start in range(0, width, 8 * _MAX_FUSED_RANK):
         cols = torch.arange(start, min(start + 8 * _MAX_FUSED_RANK, width), device=x.device)
         groups = (cols - start) // 8
         a[groups, cols] = (2.0 ** (cols % 8)).to(x.dtype)
-        sums = _dropout_down(ones, a, unscaled)[:, : len(cols) // 8].to(torch.int32)
-        keep[:, cols] = ((sums[:, :, None] >> shifts) & 1).reshape(rows, -1).bool()
+        sums = _dropout_down(ones, [a.roll(i, 0) for i in range(len(draws))], unscaled)
+        for i, (keep, adapter_sums) in enumerate(zip(keeps, sums, strict=True)):
+            adapter_sums = adapter_sums.roll(-i, -1)[:, : len(cols) // 8].to(torch.int32)
+            keep[:, cols] = ((adapter_sums[:, :, None] >> shifts) & 1).reshape(rows, -1).bool()
         a[groups, cols] = 0
-    return keep
+    return keeps
+
+
+def _forward_mask(x: torch.Tensor, draw: dropout_mask.DropoutDraw) -> torch.Tensor:
+    return _forward_masks(x, [draw])[0]
 
 
 def test_the_rebuilt_mask_is_torchs(rows: int, width: int, p: float, offset: int) -> None:
@@ -80,6 +88,21 @@ def test_another_offset_draws_another_mask() -> None:
     _, mask = torch.native_dropout(x, 0.05, True)
     assert not torch.equal(_rebuilt_mask(x, draw), mask)
     assert not torch.equal(_forward_mask(x, draw), mask)
+
+
+def test_one_call_draws_each_adapters_mask() -> None:
+    """Four adapters on one input, one more than a launch takes, each draw the mask of their own draw in one call: the
+    masks torch draws one after another from the generator."""
+    x = torch.randn(300, 1000, device="cuda", dtype=torch.bfloat16)
+    generator = _generator()
+    generator.set_offset(0)
+    draws = [dropout_mask.draw_dropout(x, 0.5) for _ in range(4)]
+    generator.set_offset(0)
+    masks = [torch.native_dropout(x, 0.5, True)[1] for _ in range(4)]
+    for index, (got, want) in enumerate(zip(_forward_masks(x, draws), masks, strict=True)):
+        assert torch.equal(got, want), (
+            f"adapter {index}: {(got != want).sum().item()} of {want.numel()} elements differ"
+        )
 
 
 def test_no_draw_where_torch_runs_another_kernel() -> None:
@@ -167,6 +190,7 @@ def run(ctx) -> dict:
     widest = 8 * dropout_mask._max_threads(torch.cuda.current_device())
     record_check(checks, f"torchs_mask[1x{widest}]", lambda: test_the_rebuilt_mask_is_torchs(1, widest, 0.05, 0))
     record_check(checks, "negative_control", test_another_offset_draws_another_mask)
+    record_check(checks, "one_call_several_adapters", test_one_call_draws_each_adapters_mask)
     record_check(checks, "no_draw", test_no_draw_where_torch_runs_another_kernel)
     record_check(checks, "captured_graph", test_a_captured_graph_replays_the_eager_masks)
     record_check(checks, "torch_draw_in_graph_raises", test_a_graph_that_also_draws_from_torch_raises)

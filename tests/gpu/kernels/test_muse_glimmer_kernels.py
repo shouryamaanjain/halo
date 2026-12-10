@@ -295,15 +295,18 @@ def _shared_input_run(linears: list[LinearWeights], x: torch.Tensor, cotangents:
 
 
 def test_linears_on_one_input_match_each_alone(fused: bool):
-    """Three LoRA linears of other widths and ranks and a frozen one on one input, in one call, draw the masks the calls
-    of each alone draw in that order and leave the generator where they do. Each output, low-rank activation and adapter
-    gradient equals theirs bit for bit, and the input's gradient sums theirs, to bf16 rounding, in one buffer: the
-    backward adds nothing elementwise where the fused dropout runs, while the calls alone add their gradients."""
+    """Four LoRA linears of other widths and ranks, two of one rank, whose dropout's forward then runs in one launch,
+    and a frozen one on one input, in one call, draw the masks the calls of each alone draw in that order and leave the
+    generator where they do. Each output, low-rank activation and adapter gradient equals theirs bit for bit, and the
+    input's gradient sums theirs, to bf16 rounding, in one buffer: the backward adds nothing elementwise where the fused
+    dropout runs, while the calls alone add their gradients."""
     generator = torch.Generator(device="cuda").manual_seed(13)
     linears = []
-    for out_features, rank in ((520, 64), (136, 8), (136, 128)):
+    for out_features, rank in ((520, 64), (136, 8), (264, 64), (136, 128)):
         lora = _peft_lora(1000, out_features, rank, DROPOUT, torch.bfloat16)
         weights = (lora.base_layer.weight, lora.lora_A["default"].weight, lora.lora_B["default"].weight)
+        # _peft_lora seeds by rank, so the two of rank 64 would share an A.
+        weights[1].data.normal_(std=0.03, generator=generator)
         linears.append(LinearWeights(*weights, lora.scaling["default"], DROPOUT))
     linears.append(LinearWeights(torch.randn(264, 1000, generator=generator, device="cuda").to(torch.bfloat16) / 32))
     x = torch.randn(300, 1000, generator=generator, device="cuda").to(torch.bfloat16)
@@ -313,15 +316,19 @@ def test_linears_on_one_input_match_each_alone(fused: bool):
     ]
     with mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "1" if fused else "0"}):
         alone = _shared_input_run(linears, x, cotangents, together=False)
-        together = _shared_input_run(linears, x, cotangents, together=True)
+        with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
+            together = _shared_input_run(linears, x, cotangents, together=True)
     for name, index in (("output", 0), ("low-rank activation", 1), ("adapter gradient", 3)):
         pairs = [(got, want) for got, want in zip(together[index], alone[index], strict=True) if want is not None]
         assert pairs and all(torch.equal(got, want) for got, want in pairs), f"an {name} differs from the calls alone"
     assert torch.equal(together[4], alone[4]), "the generator was left elsewhere than by the calls alone"
-    assert (error := fro_rel_err(together[2], alone[2])) < 4e-3, f"input gradient {error:.2e} from the calls alone"
+    # Two roundings of bf16's 8-bit significand: the one call's sum rounds in other places than autograd's.
+    assert (error := fro_rel_err(together[2], alone[2])) < 2**-7, f"input gradient {error:.2e} from the calls alone"
     assert alone[5] >= len(linears) - 1, f"the calls alone summed their input gradients in {alone[5]} additions"
     if fused:
         assert together[5] == 0, f"one call's backward ran {together[5]} elementwise additions"
+        downs = sum(call.args[0] is lora_kernels._dropout_down_kernel for call in launches.call_args_list)
+        assert downs == 3, f"the dropout's forward ran {downs} launches for adapters of three ranks"
 
 
 def _tiny_model(
