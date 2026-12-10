@@ -30,6 +30,7 @@ from halo.models.attention.backend_setup import (
     patch_transformers_packed_sequence_probe,
 )
 from halo.models.attention.dsa_indexer import patch_glm5_next_indexer
+from halo.models.attention.fa3_varlen import install_flash_attention_3_direct_varlen
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.masked_matmul import dsa_matmul_enabled, install_glm5_next_masked_matmul
 from halo.models.attention.prefix_lm import apply_prefix_lm_causal_decoder
@@ -220,6 +221,10 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each hyper-connection and its mix launch some 450 kernels a forward and backward, most of them on a Sinkhorn
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
     apply_hyper_connection_patches(model_config)
+    # Else every varlen FA3 call passes through flash_attn_interface's torch.library custom ops, about 80 us of host
+    # time per forward and per backward, which a short sequence's host-bound step pays in full.
+    if attn_implementation == "flash_attention_3":
+        install_flash_attention_3_direct_varlen()
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":

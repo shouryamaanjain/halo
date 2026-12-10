@@ -218,6 +218,19 @@ sliding-window mask builders test `position_ids` for packed documents whenever n
 `flash_attention_mask` discards the packed mask that test feeds. The skip reads the mask interface off the
 registry per model, so an SDPA, eager or flex model in the same process keeps the probe its packed mask needs.
 
+**FA3's varlen entry on Hopper.** Every `flash_attention_3` load installs `install_flash_attention_3_direct_varlen`
+(`halo/models/attention/fa3_varlen.py`, from `apply_family_patches`). It replaces `flash_attn_interface`'s
+`flash_attn_varlen_func`, and transformers' cached reference to it, with one autograd function over the compiled
+`torch.ops.flash_attn_3` forward and backward. The function passes the ops the arguments FA3's entry would, so outputs
+and gradients match that entry bit for bit. FA3's entry routes each call through `torch.library` custom ops, which
+cost host time. On an H100 host (AMD EPYC 7R13), transformers' attention call took 222 µs of host time through FA3's
+entry and 149 µs through the direct call. Its backward took 348 µs and 282 µs. Both ran over 1,024 tokens at 32 query
+and 2 KV heads of width 128. A step of a short sequence waits on the host, so that time is step time there. FA3's own
+entry still runs a call under `torch.compile` and a call on tensors off CUDA. It also runs a call that passes an
+argument the function does not take: `seqused_*`, `qv`, descales, a softcap, `attention_chunk`, `num_splits`, `pack_gqa`, `sm_margin`,
+`return_attn_probs` or a keyword a later build adds. `HALO_FA3_DIRECT_VARLEN=0` keeps every call there
+([Environment variables](../reference/configuration-reference.md#environment-variables)).
+
 **Gradient checkpointing with EP.** EP MoE layers go through `enable_scoped_gradient_checkpointing`
 (`halo/models/gradient_checkpointing.py`), which enables GC and installs the recompute scope its
 recompute replays the DeepEP dispatch from. Enabling GC by any other route leaves EP without that scope
