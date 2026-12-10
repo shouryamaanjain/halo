@@ -51,6 +51,7 @@ from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
 from halo.models.moe.family_specs import find_moe_family_spec
+from halo.models.train_mode import patch_pretrained_model_train
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -258,10 +259,11 @@ def apply_run_model_policies(
     model, model_config, *, sinks_policy: SinksPolicy, attn_implementation: str, sinks_pretrained: bool = True
 ) -> None:
     """The run policies every loaded model takes: Hub tags, generation config, prefix-LM causal default, family patches
-    present, sinks policy.
+    present, sinks policy, a ``PreTrainedModel.train`` that skips a tree already in the mode.
     ``sinks_pretrained=False`` skips only a neutralized policy, with no pretrained sinks to neutralize. A sink-dropping
     backend over live sinks raises."""
     model.add_model_tags(list(HUB_TAGS))
+    patch_pretrained_model_train()
     sanitize_generation_config(model)
     apply_prefix_lm_causal_decoder(model, model_config)
     verify_qwen4_exp_patched(model)

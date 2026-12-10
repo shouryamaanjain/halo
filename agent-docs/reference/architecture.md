@@ -56,6 +56,7 @@ Leaf modules keep those imports one-way, each holding a contract several layers 
 | `halo/models/mtp/spec.py` | each family's released MTP head, one `MtpHeadSpec`, or the reason it is refused, and the objective a run asks of it |
 | `halo/models/external_tables.py` | the external-table contract the loaders and the gathered writers share: a frozen table held outside the module state as views of its checkpoint parts, its part keys and the files it was last read from or written to |
 | `halo/models/head_transform.py` | the head-path contract: each family's declared transform around `lm_head` (scale, softcap, vocabulary cut), verified against its own forward on a meta-device shell |
+| `halo/models/train_mode.py` | Halo's `PreTrainedModel.train`, which writes no flag on a tree already in the requested mode |
 | `halo/checkpoint/atomic.py` | exclusive staging with ordinary umask permissions (safetensors files included), atomic Torch-file publication, directory fsync — no rank coordination |
 | `halo/checkpoint/format.py` | every on-disk checkpoint name two modules share, and the builders that spell them — no model |
 | `halo/checkpoint/reading.py` | raw checkpoint reads: the layout cascade, the JSON configs, the streaming reader, the partial-checkpoint refusals, the tools' shard walks and header sizing — no model |

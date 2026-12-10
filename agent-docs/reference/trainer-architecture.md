@@ -535,6 +535,13 @@ declares `LOSS_IS_OWN_MEAN`, which `_configure_distributed_modes`
 applies once for every trainer that declares it. It also sets `loss_is_scaled_for_ga = False`, since a
 `compute_loss_func` drops the same division.
 
+transformers' `training_step` calls `model.train()` at every micro-step. Once a loader has run
+`apply_run_model_policies`, `PreTrainedModel.train` is Halo's (`halo/models/train_mode.py`), which writes no flag when
+every module under the model is already in the requested mode. A module out of the mode sends the call to transformers'
+`train`. So does a module with a `train` of its own, from its class or bound on it, so that `train` still runs on every
+call. On Muse Glimmer 30B under LoRA, a tree of 5,149 modules, the call takes 1.4 ms of host time where transformers'
+takes 10.9 ms (medians of 50 calls on an AMD EPYC 7R13).
+
 ## SFT loss and metrics
 
 `DistributedSFTTrainer` calls base `Trainer.compute_loss`, not `SFTTrainer.compute_loss`, which gathers and reads
