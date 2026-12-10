@@ -15,16 +15,16 @@ from halo.env import env_flag
 from halo.kernels.dropout_mask import (
     DropoutDraw,
     draw_dropout,
-    dropout_keep_bits,
+    dropout_keep_mask,
+    dropout_row_origin,
     dropout_state,
-    expand_keep_bits,
     supports_dropout_draw,
 )
 from halo.kernels.triton_launch import launch
 
 # Tiles of the fused dropout and A product. Its column tile and split count set the order its sums run in, so they
 # are fixed: every call on a shape rounds alike, whichever passes run it.
-_DOWN_BLOCK_M = 32
+_DOWN_BLOCK_M = 64
 _DOWN_BLOCK_K = 64
 _DOWN_SPLITS = 8
 # Tiles of the fused backward; only its split count orders A's gradient sums.
@@ -169,14 +169,17 @@ def _dropout_down_kernel(
 ):
     """Partial sums of ``dropout(x) @ a.T`` for ``x [m, k]`` and ``a [rank, k]``, over the column tiles
     ``[split * span_tiles, (split + 1) * span_tiles)`` of split ``program_id(1)``, into ``part[split]``, ``[m, rank]``
-    fp32, on the mask torch draws from the draw's state."""
+    fp32, on the mask torch draws from the draw's state. The keep scale multiplies each sum of the kept elements, not
+    each element, so an fp16 element the scale would take past the format's range does not overflow as in torch's
+    dropout. The product runs as ``a @ dropped.T``, so the masked tile is the operand read from shared memory."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     row_ok = rows < m
     split = tl.program_id(1)
     seed, counter = dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, offset_hi)
+    thread0, passes = dropout_row_origin(rows, k, threads)
     ranks = tl.arange(0, RANK)
     rank_ok = ranks < rank
-    acc = tl.zeros((BLOCK_M, RANK), dtype=tl.float32)
+    acc = tl.zeros((RANK, BLOCK_M), dtype=tl.float32)
     first = split * span_tiles
     for tile in tl.range(first, tl.minimum(first + span_tiles, tl.cdiv(k, BLOCK_K)), num_stages=3):
         cols = tile * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -185,16 +188,16 @@ def _dropout_down_kernel(
             mask=row_ok[:, None] & (cols < k)[None, :],
             other=0.0,
         )
-        bits = dropout_keep_bits(rows, tile * (BLOCK_K // 8), k, threads, seed, counter, threshold, BLOCK_K // 8)
-        dropped = (x.to(tl.float32) * tl.where(expand_keep_bits(bits, BLOCK_M, BLOCK_K), dropout_scale, 0.0)).to(
-            x.dtype
+        keep = dropout_keep_mask(
+            thread0, passes, tile * (BLOCK_K // 8), threads, seed, counter, threshold, BLOCK_K // 8
         )
-        a = tl.load(a_ptr + ranks[None, :] * k + cols[:, None], mask=(cols < k)[:, None] & rank_ok[None, :], other=0.0)
-        acc = tl.dot(dropped, a, acc)
+        a = tl.load(a_ptr + ranks[:, None] * k + cols[None, :], mask=rank_ok[:, None] & (cols < k)[None, :], other=0.0)
+        # x * 0 keeps a dropped inf or NaN's NaN, as torch's dropout multiplies it by a zero.
+        acc = tl.dot(a, tl.trans(tl.where(keep, x, x * 0)), acc)
     tl.store(
-        part_ptr + (split * m + rows[:, None].to(tl.int64)) * rank + ranks[None, :],
-        acc,
-        mask=row_ok[:, None] & rank_ok[None, :],
+        part_ptr + (split * m + rows[None, :].to(tl.int64)) * rank + ranks[:, None],
+        acc * dropout_scale,
+        mask=rank_ok[:, None] & row_ok[None, :],
     )
 
 
@@ -237,7 +240,7 @@ def _dropout_grad_kernel(
     acc = tl.zeros((RANK, BLOCK_N), dtype=tl.float32)
     dtype = dx_ptr.dtype.element_ty
     first = split * span_tiles
-    for tile in tl.range(first, tl.minimum(first + span_tiles, tl.cdiv(m, BLOCK_M)), num_stages=1):
+    for tile in tl.range(first, tl.minimum(first + span_tiles, tl.cdiv(m, BLOCK_M)), num_stages=3):
         rows = tile * BLOCK_M + tl.arange(0, BLOCK_M)
         row_ok = rows < m
         g = tl.load(
@@ -248,10 +251,11 @@ def _dropout_grad_kernel(
         in_tile = row_ok[:, None] & col_ok[None, :]
         offsets = rows[:, None].to(tl.int64) * k + cols[None, :]
         x = tl.load(x_ptr + offsets, mask=in_tile, other=0.0)
-        bits = dropout_keep_bits(
-            rows, tl.program_id(0) * (BLOCK_N // 8), k, threads, seed, counter, threshold, BLOCK_N // 8
+        thread0, passes = dropout_row_origin(rows, k, threads)
+        keep = dropout_keep_mask(
+            thread0, passes, tl.program_id(0) * (BLOCK_N // 8), threads, seed, counter, threshold, BLOCK_N // 8
         )
-        factor = tl.where(expand_keep_bits(bits, BLOCK_M, BLOCK_N), dropout_scale, 0.0)
+        factor = tl.where(keep, dropout_scale, 0.0)
         # The eager form rounds the low-rank product before the dropout's backward scales it.
         product = (tl.dot(g, a) * low_rank_scale).to(dtype).to(tl.float32)
         tl.store(dx_ptr + offsets, (product * factor).to(dtype), mask=in_tile)
@@ -349,7 +353,7 @@ def _dropout_grad(
         RANK=_rank_block(rank),
         BLOCK_M=_GRAD_BLOCK_M,
         BLOCK_N=_GRAD_BLOCK_N,
-        num_warps=4,
+        num_warps=8,
     )
     da = torch.empty(rank, k, device=g.device, dtype=g.dtype)
     _sum_splits(part, da, scale)

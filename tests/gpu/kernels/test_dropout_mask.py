@@ -1,14 +1,17 @@
 #!/usr/bin/env python
-"""torch's dropout mask rebuilt from the generator state against ``torch.native_dropout``'s own, bit for bit: over
-widths and row counts that end a launch's threads mid-row and loop them, rates, and counters carried into the high word;
-the generator advanced as torch's call advances it; no draw where torch would run another kernel; and a captured graph
-reading the state from its buffer replaying the eager masks, which refuses a graph that also drew from torch."""
+"""torch's dropout mask rebuilt from the generator state, by the forward kernel and the backward kernel, against
+``torch.native_dropout``'s own, bit for bit: over widths and row counts that end a launch's threads mid-row and loop
+them, rates, and counters carried into the high word; the generator advanced as torch's call advances it; no draw where
+torch would run another kernel; and a captured graph reading the state from its buffer replaying the eager masks, which
+refuses a graph that also drew from torch."""
+
+import dataclasses
 
 import torch
 
 from halo.kernels import dropout_mask
 from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws
-from halo.kernels.lora_linear import _dropout_grad
+from halo.kernels.lora_linear import _MAX_FUSED_RANK, _dropout_down, _dropout_grad
 from tests.common.harness import gpu_test_main, record_check
 
 # (rows, width): one row narrower than a block, rows ending mid-block, rows an odd number of vectors wide, and two
@@ -31,6 +34,25 @@ def _rebuilt_mask(x: torch.Tensor, draw: dropout_mask.DropoutDraw) -> torch.Tens
     return dx != 0
 
 
+def _forward_mask(x: torch.Tensor, draw: dropout_mask.DropoutDraw) -> torch.Tensor:
+    """The mask the fused forward draws from ``draw``. At keep scale 1 over an input of ones, a row of A holding 1, 2,
+    ..., 128 over 8 columns and 0 elsewhere sums their kept elements to a byte whose bits are their keep flags, exact
+    in bf16; each call reads the bytes of as many groups of 8 columns as A has rows."""
+    rows, width = x.shape
+    ones, unscaled = torch.ones_like(x), dataclasses.replace(draw, scale=1.0)
+    a = torch.zeros(_MAX_FUSED_RANK, width, device=x.device, dtype=x.dtype)
+    shifts = torch.arange(8, device=x.device, dtype=torch.int32)
+    keep = torch.empty(rows, width, device=x.device, dtype=torch.bool)
+    for start in range(0, width, 8 * _MAX_FUSED_RANK):
+        cols = torch.arange(start, min(start + 8 * _MAX_FUSED_RANK, width), device=x.device)
+        groups = (cols - start) // 8
+        a[groups, cols] = (2.0 ** (cols % 8)).to(x.dtype)
+        sums = _dropout_down(ones, a, unscaled)[:, : len(cols) // 8].to(torch.int32)
+        keep[:, cols] = ((sums[:, :, None] >> shifts) & 1).reshape(rows, -1).bool()
+        a[groups, cols] = 0
+    return keep
+
+
 def test_the_rebuilt_mask_is_torchs(rows: int, width: int, p: float, offset: int) -> None:
     x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
     generator = _generator()
@@ -42,6 +64,8 @@ def test_the_rebuilt_mask_is_torchs(rows: int, width: int, p: float, offset: int
     assert advanced == generator.get_offset(), f"the draw advanced to {advanced}, torch to {generator.get_offset()}"
     rebuilt = _rebuilt_mask(x, draw)
     assert torch.equal(rebuilt, mask), f"{(~(rebuilt == mask)).sum().item()} of {mask.numel()} elements differ"
+    forward = _forward_mask(x, draw)
+    assert torch.equal(forward, mask), f"the forward's: {(forward != mask).sum().item()} of {mask.numel()} differ"
     scaled = torch.where(rebuilt, x.float() * draw.scale, x.float() * 0.0).to(x.dtype)
     assert torch.equal(scaled.view(torch.int16), dropped.view(torch.int16)), "the keep scale differs from torch's"
 
@@ -55,6 +79,7 @@ def test_another_offset_draws_another_mask() -> None:
     generator.set_offset(68)
     _, mask = torch.native_dropout(x, 0.05, True)
     assert not torch.equal(_rebuilt_mask(x, draw), mask)
+    assert not torch.equal(_forward_mask(x, draw), mask)
 
 
 def test_no_draw_where_torch_runs_another_kernel() -> None:

@@ -47,7 +47,7 @@ class DropoutDraw:
 
     def kernel_args(self) -> tuple:
         """``buffer, from_buffer, seed_lo, seed_hi, offset_lo, offset_hi, threads, threshold`` for a kernel reading
-        them through :func:`dropout_state` and :func:`dropout_keep_bits`, each integer a signed 32-bit word, so one
+        them through :func:`dropout_state` and :func:`dropout_keep_mask`, each integer a signed 32-bit word, so one
         compiled kernel takes every draw, eager or captured."""
         return (
             self.buffer,
@@ -108,7 +108,7 @@ def supports_dropout_draw(numel: int, width: int, dtype: torch.dtype, device: to
     """Whether :func:`draw_dropout` draws for a contiguous, 16-byte aligned input of ``numel`` elements in rows
     ``width`` wide, of ``dtype`` on ``device``, at a rate in (0, 1): where torch runs its vectorized kernel over whole
     16-byte vectors of rows, under 2**31 elements, and a row's vectors wrap past the launch's last thread at most once,
-    as :func:`dropout_keep_bits` counts them."""
+    as :func:`dropout_keep_mask` counts them."""
     return (
         device.type == "cuda"
         and dtype.itemsize * _VECTOR == 16
@@ -199,43 +199,55 @@ def dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, offset_h
 
 
 @triton.jit
-def _keep_nibble(r0, r1, r2, r3, threshold, shift: tl.constexpr):
-    return (
-        ((r0 < threshold).to(tl.int32) << shift)
-        | ((r1 < threshold).to(tl.int32) << (shift + 1))
-        | ((r2 < threshold).to(tl.int32) << (shift + 2))
-        | ((r3 < threshold).to(tl.int32) << (shift + 3))
-    )
+def _philox(seed, c0, c1, c2, c3):
+    """Philox4x32-10 of counter ``(c0, c1, c2, c3)`` under key ``seed``, as ``tl.philox`` computes it, with each round's
+    two products taken whole from one 64-bit multiply instead of a high and a low multiply each."""
+    k0 = (seed & 0xFFFFFFFF).to(tl.uint32)
+    k1 = ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    for _ in tl.static_range(10):
+        b = c2.to(tl.uint64) * 0xCD9E8D57
+        a = c0.to(tl.uint64) * 0xD2511F53
+        c0 = (b >> 32).to(tl.uint32) ^ c1 ^ k0
+        c1 = b.to(tl.uint32)
+        c2 = (a >> 32).to(tl.uint32) ^ c3 ^ k1
+        c3 = a.to(tl.uint32)
+        k0 = tl.add(k0, 0x9E3779B9, sanitize_overflow=False)
+        k1 = tl.add(k1, 0xBB67AE85, sanitize_overflow=False)
+    return c0, c1, c2, c3
 
 
 @triton.jit
-def dropout_keep_bits(rows, first_vector, width, threads, seed, counter, threshold, BLOCK_V: tl.constexpr):
-    """The keep bits torch's vectorized dropout draws for 8-element vectors ``[first_vector, first_vector + BLOCK_V)``
-    of ``rows`` of a contiguous tensor ``width`` wide, a multiple of 8: an int32 per vector whose bit ``j`` keeps
-    element ``j``. Thread ``i`` of the launch takes vector ``i``, then ``i + threads`` and so on, and per pass draws two
-    Philox outputs, subsequence ``i``, from counters ``counter + 2 * pass`` and the one after."""
+def dropout_row_origin(rows, width, threads):
+    """The launch thread and pass that take the first 8-element vector of each of ``rows`` of a contiguous tensor
+    ``width`` wide."""
     first = rows * (width // 8)
     passes = first // threads
-    thread0 = first - passes * threads
+    return first - passes * threads, passes
+
+
+@triton.jit
+def dropout_keep_mask(thread0, passes, first_vector, threads, seed, counter, threshold, BLOCK_V: tl.constexpr):
+    """Where torch's vectorized dropout keeps the elements of 8-element vectors ``[first_vector, first_vector +
+    BLOCK_V)`` of the rows whose :func:`dropout_row_origin` is ``thread0, passes``, as ``[rows, BLOCK_V * 8]`` in
+    element order. Thread ``i`` of the launch takes vector ``i``, then ``i + threads`` and so on, and per pass draws two
+    Philox outputs, subsequence ``i``, from counters ``counter + 2 * pass`` and the one after."""
     thread = thread0[:, None] + (first_vector + tl.arange(0, BLOCK_V))[None, :]
     # A row is narrower than the launch, so its vectors wrap past the last thread at most once.
     wrapped = thread >= threads
     thread = tl.where(wrapped, thread - threads, thread).to(tl.uint32)
     step = ((passes[:, None] + wrapped.to(tl.int32)) * 2).to(tl.uint32)
     counter_lo = (counter & 0xFFFFFFFF).to(tl.uint32)
-    c0 = counter_lo + step
-    c1 = (counter >> 32).to(tl.uint32) + (c0 < counter_lo).to(tl.uint32)
-    d0 = c0 + 1
-    d1 = c1 + (d0 < c0).to(tl.uint32)
+    c0 = tl.add(counter_lo, step, sanitize_overflow=False)
+    c1 = tl.add((counter >> 32).to(tl.uint32), (c0 < counter_lo).to(tl.uint32), sanitize_overflow=False)
+    d0 = tl.add(c0, 1, sanitize_overflow=False)
+    d1 = tl.add(c1, (d0 < c0).to(tl.uint32), sanitize_overflow=False)
     zero = tl.zeros_like(c0)
     limit = threshold.to(tl.uint32)
-    r0, r1, r2, r3 = tl.philox(seed, c0, c1, thread, zero, n_rounds=10)
-    bits = _keep_nibble(r0, r1, r2, r3, limit, 0)
-    r0, r1, r2, r3 = tl.philox(seed, d0, d1, thread, zero, n_rounds=10)
-    return bits | _keep_nibble(r0, r1, r2, r3, limit, 4)
-
-
-@triton.jit
-def expand_keep_bits(bits, BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr):
-    """``[BLOCK_M, BLOCK_K // 8]`` keep bits as the ``[BLOCK_M, BLOCK_K]`` keep mask."""
-    return tl.reshape(((bits[:, :, None] >> tl.arange(0, 8)[None, None, :]) & 1) != 0, (BLOCK_M, BLOCK_K))
+    r0, r1, r2, r3 = _philox(seed, c0, c1, thread, zero)
+    r4, r5, r6, r7 = _philox(seed, d0, d1, thread, zero)
+    # Each join interleaves its halves, so these nest elements 0..7 of a vector in order along the last axis.
+    keep = tl.join(
+        tl.join(tl.join(r0 < limit, r4 < limit), tl.join(r2 < limit, r6 < limit)),
+        tl.join(tl.join(r1 < limit, r5 < limit), tl.join(r3 < limit, r7 < limit)),
+    )
+    return tl.reshape(keep, (thread0.shape[0], BLOCK_V * 8))
