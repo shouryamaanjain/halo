@@ -31,7 +31,7 @@ A resumed run restores `step` with the optimizer state, so it rounds exactly as 
 
 ## Fused launch
 
-On sm_100 and sm_103 (B200, B300) one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization, so a step costs a few launches whatever the parameter count. A launch goes out as soon as its 256 are collected, while the host builds the rest. On any other GPU, Hopper included, each launch steps one parameter. The optimizer's build line names the step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
+On sm_90, sm_100 and sm_103 (H100 and H200, B200, B300) one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization, so a step costs a few launches whatever the parameter count. A launch goes out as soon as its 256 are collected, while the host builds the rest. On any other GPU each launch steps one parameter. The optimizer's build line names the step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
 
 A per-step table, copied to the device pinned and non-blocking, holds one row per tensor: its local-shard offsets, element count, scalars, seed and first program. Each program steps up to 16 consecutive 1024-element blocks of one tensor, which it finds by binary search over the first-program column (8 probes at the cap). The block's index within its tensor keys the Philox counter, so every element draws the noise a launch over its tensor alone would, and the result is bit-identical to stepping each tensor in its own launch.
 
