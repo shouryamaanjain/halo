@@ -47,7 +47,7 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.layer_graphs import build_graphed_forward
-from halo.models.parked_weights import park_weights, restore_weights, uses_weight_parking
+from halo.models.parked_weights import is_parked, park_weights, restore_weights, uses_weight_parking
 from halo.models.recompute_stash import plan_stash, stash_output, take_stashed_output
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
@@ -65,6 +65,7 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _FORWARD_ATTR = "_halo_muse_glimmer_kernels"
 _GLU_ATTR = "_halo_glu_combine"
 # On a MuseGlimmerModel: whether its vision modules are parked; ``False`` once they came back, never to park again.
+# A parked input embedding stays parked: every call reads it.
 _PARKED_ATTR = "_halo_vision_parked"
 # The reason of a call off CUDA or empty: expected, so never logged.
 _EXPECTED_FALLBACK = "input off CUDA or empty"
@@ -615,13 +616,22 @@ def _vision_parameters(model: nn.Module) -> list[nn.Parameter]:
     return [p for module in modules for p in module.parameters()]
 
 
-def _park_vision_weights(composite: nn.Module) -> None:
-    """Park the frozen weights of the composite's vision modules once, which a text-only training run never reads, in a
-    single-rank run: another rank's collectives would read them through the host."""
+def _input_embedding_weights(model: nn.Module) -> list[nn.Parameter]:
+    """The weight of a ``MuseGlimmerModel``'s input embedding where it is an ``nn.Embedding``, which a forward reads
+    only in one gather of its tokens' rows."""
+    embedding = model.get_input_embeddings()
+    return [embedding.weight] if isinstance(embedding, nn.Embedding) else []
+
+
+def _park_frozen_weights(composite: nn.Module) -> None:
+    """Park, once, the frozen weights of the composite's vision modules, which a text-only training run never reads,
+    and of its input embedding, in a single-rank run: another rank's collectives would read them through the host."""
     model = composite.model
     if _PARKED_ATTR in model.__dict__ or not uses_weight_parking() or is_multi_rank_run():
         return
-    model.__dict__[_PARKED_ATTR] = park_weights(composite, _vision_parameters(model)) > 0
+    vision = _vision_parameters(model)
+    park_weights(composite, [*vision, *_input_embedding_weights(model)])
+    model.__dict__[_PARKED_ATTR] = any(is_parked(p) for p in vision)
 
 
 def _get_image_features(self, pixel_values: torch.Tensor, image_grid_thw: torch.LongTensor, **kwargs):
@@ -697,11 +707,11 @@ def _composite_forward(
     mm_encoder_outputs: dict | None = None,
     **kwargs,
 ):
-    """Upstream's forward, where a training call without images parks the vision modules first, one that
+    """Upstream's forward, where a training call without images parks the frozen weights first, one that
     :func:`_takes_fused_head` takes its loss on the fused head, returning no logits but their token accuracy, and the
     text model takes :func:`_flash_mask_mapping`'s masks where they apply."""
     if pixel_values is None and pixel_values_videos is None and self.training and torch.is_grad_enabled():
-        _park_vision_weights(self)
+        _park_frozen_weights(self)
     masks = _flash_mask_mapping(self.model.language_model.config, attention_mask, cache)
     inputs = {
         "input_ids": input_ids,

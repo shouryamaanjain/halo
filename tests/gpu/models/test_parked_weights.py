@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 """Frozen weights parked in pinned host memory: the device bytes they free, which tensors stay, reads alike through a
 forward and its gradients, a clone, a concatenation, a copy to the host and the state dict, and a restore's bytes and
-its restart of the stash's measurement and the layer graphs' count. Muse Glimmer's frozen vision weights parked by a
-text row's training forward, its losses and gradients unchanged, brought back by an image row for good, and kept on
-the device across ranks, with the knob off, outside a training forward and while trained."""
+its restart of the stash's measurement and the layer graphs' count. Muse Glimmer's frozen vision weights and input
+embedding parked by a text row's training forward, its losses and gradients unchanged, the vision weights brought back
+by an image row for good while the embedding stays, and both kept on the device across ranks, with the knob off,
+outside a training forward and while trained."""
 
 import copy
 import os
@@ -104,12 +105,13 @@ def test_a_restore_restarts_the_stash_and_graph_counts() -> None:
 
 
 def _glimmer() -> tuple[nn.Module, dict, dict]:
-    """The tiny composite on the device with its vision modules and head frozen, as a LoRA run leaves them, and its
-    image and text rows."""
+    """The tiny composite on the device with its vision modules, input embedding and head frozen, as a LoRA run leaves
+    them, and its image and text rows."""
     torch.manual_seed(0)
     model, image_row, text_row = composite_model_and_rows("muse_glimmer")
     model = model.to("cuda", torch.bfloat16)
-    for parameter in [*family._vision_parameters(model.model), model.lm_head.weight]:
+    frozen = [*family._vision_parameters(model.model), *family._input_embedding_weights(model.model)]
+    for parameter in [*frozen, model.lm_head.weight]:
         parameter.requires_grad_(False)
     image_row = {key: value.cuda() for key, value in image_row.items()}
     image_row["pixel_values"] = image_row["pixel_values"].to(torch.bfloat16)
@@ -130,27 +132,31 @@ def _assert_same(got: tuple, want: tuple, row: str) -> None:
     assert not differ, f"{row}: gradients differ: {differ}"
 
 
-def test_glimmer_parks_its_vision_weights_through_text_rows() -> None:
+def test_glimmer_parks_its_frozen_weights_through_text_rows() -> None:
     model, image_row, text_row = _glimmer()
     twin = copy.deepcopy(model)
     with mock.patch.dict(os.environ, {"HALO_PARK_WEIGHTS": "0"}):
         want_text, want_image = _losses(twin, text_row), _losses(twin, image_row)
     vision = family._vision_parameters(model.model)
-    assert vision and not any(is_parked(p) for p in family._vision_parameters(twin.model))
+    (embedding,) = family._input_embedding_weights(model.model)
+    assert vision and not any(is_parked(p) for p in model.parameters())
+    assert not any(is_parked(p) for p in twin.parameters())
     got_text = _losses(model, text_row)
     assert model.model.__dict__[family._PARKED_ATTR] is True and all(is_parked(p) for p in vision)
+    assert is_parked(embedding) and embedding is model.get_input_embeddings().weight
     _assert_same(got_text, want_text, "text row")
     got_image = _losses(model, image_row)
     assert model.model.__dict__[family._PARKED_ATTR] is False and not any(is_parked(p) for p in vision)
     _assert_same(got_image, want_image, "image row")
-    # Once back, the vision weights stay: images may come again.
+    # Once back, the vision weights stay, since images may come again; every row reads the embedding where it is.
     _assert_same(_losses(model, text_row), want_text, "text row after the image row")
-    assert not any(is_parked(p) for p in vision)
+    assert not any(is_parked(p) for p in vision) and is_parked(embedding)
 
 
 def test_glimmer_parks_only_frozen_weights_in_a_single_rank_training_forward() -> None:
     model, _, text_row = _glimmer()
     vision = family._vision_parameters(model.model)
+    (embedding,) = family._input_embedding_weights(model.model)
     with mock.patch.object(family, "is_multi_rank_run", return_value=True):
         _losses(model, text_row)
     with mock.patch.dict(os.environ, {"HALO_PARK_WEIGHTS": "0"}):
@@ -161,11 +167,12 @@ def test_glimmer_parks_only_frozen_weights_in_a_single_rank_training_forward() -
     with torch.no_grad():
         model(**text_row, use_cache=False)
     model.train()
-    assert not any(is_parked(p) for p in vision) and family._PARKED_ATTR not in model.model.__dict__
+    assert not any(is_parked(p) for p in model.parameters()) and family._PARKED_ATTR not in model.model.__dict__
     trained = vision[0]
-    trained.requires_grad_(True)
+    for parameter in (trained, embedding):
+        parameter.requires_grad_(True)
     _losses(model, text_row)
-    assert not is_parked(trained) and all(is_parked(p) for p in vision[1:])
+    assert not is_parked(trained) and all(is_parked(p) for p in vision[1:]) and not is_parked(embedding)
 
 
 @gpu_test_main(exact_world_size=1, prefix="parked_weights", partial_state=False)
@@ -174,7 +181,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "read_alike_and_free_the_device", test_parked_weights_read_alike_and_free_the_device)
     record_check(checks, "restore_restarts_counts", test_a_restore_restarts_the_stash_and_graph_counts)
-    record_check(checks, "glimmer_parks_vision_through_text", test_glimmer_parks_its_vision_weights_through_text_rows)
+    record_check(checks, "glimmer_parks_frozen_through_text", test_glimmer_parks_its_frozen_weights_through_text_rows)
     record_check(
         checks,
         "glimmer_parks_only_frozen_single_rank_training",
