@@ -1,0 +1,217 @@
+"""Triton kernels for Gemma-2-style sandwich norms, ``x * rsqrt(mean(x^2) + eps) * (1 + w)`` computed in fp32 and stored
+in the input's dtype: the norm alone, or a post-norm fused with the residual add after it and with the pre-norm that
+reads that sum. One program holds one whole row, so each tensor is read and written once, and every rounding to the
+input's dtype is the eager form's. The weights are frozen: the backward returns no weight gradient."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from torch.autograd.function import once_differentiable
+
+# The widest row one program holds in registers.
+MAX_SANDWICH_HIDDEN = 16384
+
+
+def _launch(hidden: int) -> dict:
+    block = triton.next_power_of_2(hidden)
+    return {"BLOCK": block, "num_warps": 16 if block >= 8192 else 8}
+
+
+@triton.jit
+def _normalize(x, weight_ptr, cols, in_col, hidden, eps):
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+    weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+    return x * rstd * (1.0 + weight), rstd
+
+
+@triton.jit
+def _normalize_backward(grad, x, rstd, weight_ptr, cols, in_col, hidden):
+    # y = x * r * (1 + w), r = rsqrt(mean(x^2) + eps): dx = r * (g - x * r * mean(g * x * r)) for g = dy * (1 + w).
+    weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+    scaled = grad * (1.0 + weight)
+    normed = x * rstd
+    return rstd * (scaled - normed * (tl.sum(scaled * normed, axis=0) / hidden))
+
+
+@triton.jit(do_not_specialize=["eps", "next_eps"])
+def _sandwich_fwd_kernel(
+    x_ptr,
+    residual_ptr,
+    weight_ptr,
+    next_weight_ptr,
+    out_ptr,
+    next_out_ptr,
+    rstd_ptr,
+    next_rstd_ptr,
+    hidden,
+    eps,
+    next_eps,
+    HAS_RESIDUAL: tl.constexpr,
+    HAS_NEXT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    in_col = cols < hidden
+    offsets = row * hidden + cols
+    dtype = out_ptr.dtype.element_ty
+    x = tl.load(x_ptr + offsets, mask=in_col, other=0.0).to(tl.float32)
+    normed, rstd = _normalize(x, weight_ptr, cols, in_col, hidden, eps)
+    out = normed.to(dtype)
+    tl.store(rstd_ptr + row, rstd)
+    if HAS_RESIDUAL:
+        residual = tl.load(residual_ptr + offsets, mask=in_col, other=0.0).to(tl.float32)
+        out = (residual + out.to(tl.float32)).to(dtype)
+    tl.store(out_ptr + offsets, out, mask=in_col)
+    if HAS_NEXT:
+        next_normed, next_rstd = _normalize(out.to(tl.float32), next_weight_ptr, cols, in_col, hidden, next_eps)
+        tl.store(next_rstd_ptr + row, next_rstd)
+        tl.store(next_out_ptr + offsets, next_normed.to(dtype), mask=in_col)
+
+
+@triton.jit
+def _sandwich_bwd_kernel(
+    x_ptr,
+    out_ptr,
+    weight_ptr,
+    next_weight_ptr,
+    rstd_ptr,
+    next_rstd_ptr,
+    grad_out_ptr,
+    grad_next_ptr,
+    dx_ptr,
+    dsum_ptr,
+    hidden,
+    HAS_NEXT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    in_col = cols < hidden
+    offsets = row * hidden + cols
+    dtype = dx_ptr.dtype.element_ty
+    grad = tl.load(grad_out_ptr + offsets, mask=in_col, other=0.0).to(tl.float32)
+    if HAS_NEXT:
+        out = tl.load(out_ptr + offsets, mask=in_col, other=0.0).to(tl.float32)
+        grad_next = tl.load(grad_next_ptr + offsets, mask=in_col, other=0.0).to(tl.float32)
+        next_rstd = tl.load(next_rstd_ptr + row)
+        from_next = _normalize_backward(grad_next, out, next_rstd, next_weight_ptr, cols, in_col, hidden)
+        # Autograd sums the sum's two gradients in the input's dtype, each rounded to it first.
+        grad = (grad + from_next.to(dtype).to(tl.float32)).to(dtype).to(tl.float32)
+        tl.store(dsum_ptr + offsets, grad.to(dtype), mask=in_col)
+    x = tl.load(x_ptr + offsets, mask=in_col, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row)
+    dx = _normalize_backward(grad, x, rstd, weight_ptr, cols, in_col, hidden)
+    tl.store(dx_ptr + offsets, dx.to(dtype), mask=in_col)
+
+
+def _rows(t: torch.Tensor, hidden: int) -> torch.Tensor:
+    return t.contiguous().view(-1, hidden)
+
+
+class _SandwichNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        residual: torch.Tensor | None,
+        weight: torch.Tensor,
+        eps: float,
+        next_weight: torch.Tensor | None,
+        next_eps: float,
+    ):
+        hidden = weight.numel()
+        if residual is not None and (residual.shape != x.shape or residual.dtype != x.dtype):
+            raise ValueError(
+                f"sandwich_residual adds a {residual.dtype} {tuple(residual.shape)} residual to a {x.dtype} "
+                f"{tuple(x.shape)} input; the kernel takes one shape and dtype for both."
+            )
+        rows = _rows(x, hidden)
+        out = torch.empty_like(rows)
+        rstd = torch.empty(rows.shape[0], device=x.device, dtype=torch.float32)
+        has_residual, has_next = residual is not None, next_weight is not None
+        next_out = torch.empty_like(rows) if has_next else out
+        next_rstd = torch.empty_like(rstd) if has_next else rstd
+        _sandwich_fwd_kernel[(rows.shape[0],)](
+            rows,
+            _rows(residual, hidden) if has_residual else rows,
+            weight,
+            next_weight if has_next else weight,
+            out,
+            next_out,
+            rstd,
+            next_rstd,
+            hidden,
+            eps,
+            next_eps,
+            HAS_RESIDUAL=has_residual,
+            HAS_NEXT=has_next,
+            **_launch(hidden),
+        )
+        ctx.has_residual, ctx.has_next = has_residual, has_next
+        ctx.save_for_backward(rows, out if has_next else None, weight, next_weight, rstd, next_rstd)
+        shape = x.shape
+        if has_next:
+            return out.view(shape), next_out.view(shape)
+        return out.view(shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor, grad_next: torch.Tensor | None = None):
+        rows, out, weight, next_weight, rstd, next_rstd = ctx.saved_tensors
+        hidden = weight.numel()
+        has_next = ctx.has_next
+        grad_rows = _rows(grad_out, hidden)
+        dx = torch.empty_like(rows)
+        # The sum's gradient: the output's own, or with a next norm both of its consumers' summed.
+        dsum = torch.empty_like(rows) if has_next else grad_rows
+        _sandwich_bwd_kernel[(rows.shape[0],)](
+            rows,
+            out if has_next else rows,
+            weight,
+            next_weight if has_next else weight,
+            rstd,
+            next_rstd,
+            grad_rows,
+            _rows(grad_next, hidden) if has_next else grad_rows,
+            dx,
+            dsum,
+            hidden,
+            HAS_NEXT=has_next,
+            **_launch(hidden),
+        )
+        shape = grad_out.shape
+        return dx.view(shape), dsum.view(shape) if ctx.has_residual else None, None, None, None, None
+
+
+def sandwich_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """``x * rsqrt(mean(x^2) + eps) * (1 + weight)`` over the last dimension."""
+    return _SandwichNorm.apply(x, None, weight, eps, None, 0.0)
+
+
+def sandwich_residual(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    next_weight: torch.Tensor | None = None,
+    next_eps: float = 0.0,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """``residual + norm(x)``, and with ``next_weight`` also ``next_norm`` of that sum, as the pair ``(sum, normed)``."""
+    return _SandwichNorm.apply(x, residual, weight, eps, next_weight, next_eps)
+
+
+def warm_sandwich_norm_kernels(device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+    """Compile every forward and backward variant for rows of ``hidden`` features in ``dtype``. Rank-local."""
+    options = {"device": device, "dtype": dtype}
+    x = torch.zeros(16, hidden, requires_grad=True, **options)
+    residual = torch.zeros(16, hidden, requires_grad=True, **options)
+    weight = torch.zeros(hidden, **options)
+    outputs = (
+        sandwich_norm(x, weight, 1e-6),
+        sandwich_residual(x, residual, weight, 1e-6),
+        *sandwich_residual(x, residual, weight, 1e-6, weight, 1e-6),
+    )
+    torch.autograd.backward(outputs, [torch.ones_like(o) for o in outputs])
