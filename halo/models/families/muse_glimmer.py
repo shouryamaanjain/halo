@@ -13,6 +13,7 @@ import torch
 from peft.tuners.lora import layer as lora_layer
 from torch import nn
 from transformers.loss.loss_utils import ForCausalLMLoss
+from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.utils.deprecation import deprecate_kwarg
@@ -27,7 +28,13 @@ from halo.kernels.cross_entropy import (
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_attention_kernels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lora_linear import frozen_linear, lora_linear, warm_lora_linear_kernels
+from halo.kernels.lora_linear import (
+    frozen_linear,
+    lora_linear,
+    supports_fused_dropout,
+    uses_fused_dropout,
+    warm_lora_linear_kernels,
+)
 from halo.kernels.sandwich_norm import (
     MAX_SANDWICH_HIDDEN,
     sandwich_norm,
@@ -222,10 +229,58 @@ def _takes_known_output(module: nn.Module, x: torch.Tensor) -> bool:
     return type(module) is lora_layer.Linear and _lora_reason(module, x) is None
 
 
-def _project(module: nn.Module, x: torch.Tensor, known: torch.Tensor | None = None) -> torch.Tensor:
+class _LowRanks:
+    """The low-rank activations of the LoRA projections among ``modules`` in one layer call, in call order: recorded by
+    a forward that stashes them, or handed back one by one to its recompute from the flat buffer that forward stashed."""
+
+    def __init__(self, modules: list[nn.Module], stashed: torch.Tensor | None = None, record: bool = False):
+        self.modules = modules if stashed is not None or record else []
+        self.stashed = stashed
+        self.taken = 0
+        self.recorded: list[torch.Tensor] = []
+
+    def passes(self, module: nn.Module) -> bool:
+        return any(module is other for other in self.modules)
+
+    def take(self, rows: int, rank: int) -> torch.Tensor | None:
+        """The next stashed activation, ``[rows, rank]``; ``None`` in the forward that records them."""
+        if self.stashed is None:
+            return None
+        end = self.taken + rows * rank
+        if end > self.stashed.numel():
+            raise RuntimeError(
+                "A recompute's LoRA projections take more low-rank activations than their forward stashed: something "
+                "changed the layer between the forward and its backward. HALO_RECOMPUTE_STASH=0 stashes nothing."
+            )
+        taken, self.taken = self.stashed[self.taken : end].view(rows, rank), end
+        return taken
+
+    def record(self, low_rank: torch.Tensor) -> None:
+        if self.stashed is None:
+            self.recorded.append(low_rank)
+
+    def buffer(self, like: torch.Tensor) -> torch.Tensor:
+        """The recorded activations as one flat tensor, empty in ``like``'s dtype without any."""
+        if not self.recorded:
+            return like.new_empty(0)
+        return torch.cat([low_rank.reshape(-1) for low_rank in self.recorded])
+
+    def verify_taken(self) -> None:
+        """Raise where a recompute left stashed activations its projections did not take."""
+        if self.stashed is not None and self.taken != self.stashed.numel():
+            raise RuntimeError(
+                "A recompute's LoRA projections took fewer low-rank activations than their forward stashed: something "
+                "changed the layer between the forward and its backward. HALO_RECOMPUTE_STASH=0 stashes nothing."
+            )
+
+
+def _project(
+    module: nn.Module, x: torch.Tensor, known: torch.Tensor | None = None, low_ranks: _LowRanks | None = None
+) -> torch.Tensor:
     """``module(x)``, on ``lora_linear`` or ``frozen_linear`` for a linear one takes. Given ``known``, the output of an
     earlier call on ``x`` at the same generator state, either returns it, computing only what its backward reads; a
-    module neither takes raises, as its forward stashed an output the recompute cannot use."""
+    module neither takes raises, as its forward stashed an output the recompute cannot use. A LoRA linear passes its
+    low-rank activation through ``low_ranks``."""
     if type(module) is nn.Linear and _takes_known_output(module, x):
         return frozen_linear(x, module.weight, known)
     if type(module) is lora_layer.Linear and _is_fusable(_lora_reason(module, x)):
@@ -233,7 +288,12 @@ def _project(module: nn.Module, x: torch.Tensor, known: torch.Tensor | None = No
         dropout = module.lora_dropout[name]
         p = dropout.p if type(dropout) is nn.Dropout and dropout.training else 0.0
         weights = (module.base_layer.weight, module.lora_A[name].weight, module.lora_B[name].weight)
-        return lora_linear(x, *weights, module.scaling[name], p, known)
+        passes = low_ranks is not None and low_ranks.passes(module)
+        given = low_ranks.take(x.numel() // x.shape[-1], module.r[name]) if passes else None
+        out, low_rank = lora_linear(x, *weights, module.scaling[name], p, known, given)
+        if passes:
+            low_ranks.record(low_rank)
+        return out
     if known is not None:
         raise RuntimeError(
             f"A recompute was given the output its forward stashed for a {type(module).__name__} that now runs its own "
@@ -252,24 +312,27 @@ def _glu_combine(mlp: nn.Module) -> GluCombine | None:
 
 class _Projections:
     """One call's projections by their place in a block's stash order: each given the output ``known`` holds there, an
-    earlier call's on the same input at the same generator state, and the first ``keep`` of them kept as ``kept``."""
+    earlier call's on the same input at the same generator state, the first ``keep`` of them kept as ``kept``, and the
+    LoRA ones' low-rank activations passed through ``low_ranks``."""
 
-    def __init__(self, known: tuple[torch.Tensor, ...] = (), keep: int = 0):
+    def __init__(self, known: tuple[torch.Tensor, ...] = (), keep: int = 0, low_ranks: _LowRanks | None = None):
         self.known = known
         self.kept: list[torch.Tensor | None] = [None] * keep
+        self.low_ranks = low_ranks
 
     def __call__(self, module: nn.Module, x: torch.Tensor, index: int) -> torch.Tensor:
-        out = _project(module, x, self.known[index] if index < len(self.known) else None)
+        out = _project(module, x, self.known[index] if index < len(self.known) else None, self.low_ranks)
         if index < len(self.kept):
             self.kept[index] = out
         return out
 
 
-def _stash_sizes(layer: nn.Module, x: torch.Tensor, position_embeddings, kwargs: dict) -> tuple[int, ...]:
-    """Bytes of the outputs ``layer``'s call on ``x`` may stash for its recompute, in the order of the recompute each
-    saves per byte: the MLP's down, gate and up projections, then the attention's q, k, v, gate and o, each block's
-    projections in its :class:`_Projections` order. A block whose module has hooks, or a projection that takes no known
-    output, ends the list; a hook on every module's call empties it, since a stashing call runs each block's parts."""
+def _stash_modules(layer: nn.Module, x: torch.Tensor, position_embeddings, kwargs: dict) -> list[nn.Module]:
+    """The projections whose outputs ``layer``'s call on ``x`` may stash for its recompute, in the order of the
+    recompute each saves per byte: the MLP's down, gate and up projections, then the attention's q, k, v, gate and o,
+    each block's projections in its :class:`_Projections` order. A block whose module has hooks, or a projection that
+    takes no known output, ends the list; a hook on every module's call empties it, since a stashing call runs each
+    block's parts."""
     mlp, attn = layer.mlp, layer.self_attn
     if (
         _has_global_hooks()
@@ -277,7 +340,7 @@ def _stash_sizes(layer: nn.Module, x: torch.Tensor, position_embeddings, kwargs:
         or _has_hooks(mlp)
         or not _takes_known_output(mlp.down_proj, x)
     ):
-        return ()
+        return []
     modules = [mlp.down_proj]
     if _takes_known_output(mlp.gate_proj, x) and _takes_known_output(mlp.up_proj, x):
         modules += [mlp.gate_proj, mlp.up_proj]
@@ -289,8 +352,18 @@ def _stash_sizes(layer: nn.Module, x: torch.Tensor, position_embeddings, kwargs:
             and all(_takes_known_output(module, x) for module in projections)
         ):
             modules += projections
+    return modules
+
+
+def _stash_sizes(modules: list[nn.Module], x: torch.Tensor) -> tuple[int, ...]:
+    """Bytes of the outputs of ``modules`` on ``x``, the first with the low-rank activations of the LoRA ones, which a
+    stashing call keeps whatever else it stashes: they spare its recompute the dropout and the A product of each."""
     rows = x.numel() // x.shape[-1]
-    return tuple(rows * module.out_features * x.element_size() for module in modules)
+    sizes = [rows * module.out_features * x.element_size() for module in modules]
+    if sizes:
+        ranks = (module.r[module.active_adapters[0]] for module in modules if type(module) is lora_layer.Linear)
+        sizes[0] += sum(rows * rank * x.element_size() for rank in ranks)
+    return tuple(sizes)
 
 
 def _mlp_parts(mlp: nn.Module, x: torch.Tensor, project: _Projections) -> torch.Tensor:
@@ -327,13 +400,17 @@ def _decoder_layer_forward(
     )
     normed = sandwich_norm(hidden_states, norm.weight, norm.eps)
     attention_kwargs = {"position_ids": position_ids, **kwargs}
+    modules = _stash_modules(self, normed, position_embeddings, attention_kwargs)
     count = 0
     if not known and cache is None:
-        count = plan_stash(self, layer_input, _stash_sizes(self, normed, position_embeddings, attention_kwargs))
-    # The stash's order puts the MLP's three projections before the attention's five.
-    mlp_projections = _Projections(known[:3], min(count, 3))
-    attention_projections = _Projections(known[3:], max(count - 3, 0))
-    if len(known) > 3 or count > 3:
+        count = plan_stash(self, layer_input, _stash_sizes(modules, normed))
+    # The stash holds the outputs, the MLP's three projections before the attention's five, then the low-rank
+    # activations of every LoRA projection among the modules.
+    outputs, stashed_low_ranks = (known[:-1], known[-1]) if known else ((), None)
+    low_ranks = _LowRanks(modules, stashed_low_ranks, record=count > 0)
+    mlp_projections = _Projections(outputs[:3], min(count, 3), low_ranks)
+    attention_projections = _Projections(outputs[3:], max(count - 3, 0), low_ranks)
+    if len(modules) > 3 and (known or count):
         attn_output, _ = _attention_parts(
             self.self_attn, normed, position_embeddings, attention_mask, cache, attention_projections, attention_kwargs
         )
@@ -355,7 +432,9 @@ def _decoder_layer_forward(
     )
     mlp_output = _mlp_parts(self.mlp, normed, mlp_projections) if known or count else self.mlp(normed)
     if count:
-        stash_output(self, layer_input, (*mlp_projections.kept, *attention_projections.kept))
+        kept = (*mlp_projections.kept, *attention_projections.kept)
+        stash_output(self, layer_input, (*kept, low_ranks.buffer(normed)))
+    low_ranks.verify_taken()
     return sandwich_residual(mlp_output, hidden_states, post_feedforward.weight, post_feedforward.eps)
 
 
@@ -583,6 +662,22 @@ def _takes_fused_head(model: nn.Module, labels: torch.Tensor | None, logits_to_k
     )
 
 
+def _flash_mask_mapping(text_config, attention_mask: torch.Tensor | None, cache) -> dict | None:
+    """With Halo's kernels on, the masks upstream's text model builds for a call handed no mask and no cache under a
+    flash backend: no mask for any layer type. Handed in, they spare it the check for packed rows each mask type runs,
+    a host read whose answer a flash backend's mask ignores. ``None`` for any other call."""
+    if (
+        not uses_muse_glimmer_kernels()
+        or attention_mask is not None
+        or cache is not None
+        or not getattr(text_config, "is_causal", True)
+        or getattr(text_config, "sliding_window", None) is None
+        or ALL_MASK_ATTENTION_FUNCTIONS.get(text_config._attn_implementation) is not flash_attention_mask
+    ):
+        return None
+    return dict.fromkeys(text_config.layer_types)
+
+
 @can_return_tuple
 @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
 def _composite_forward(
@@ -602,17 +697,19 @@ def _composite_forward(
     mm_encoder_outputs: dict | None = None,
     **kwargs,
 ):
-    """Upstream's forward, where a training call without images parks the vision modules first and one that
-    :func:`_takes_fused_head` takes its loss on the fused head, returning no logits but their token accuracy."""
+    """Upstream's forward, where a training call without images parks the vision modules first, one that
+    :func:`_takes_fused_head` takes its loss on the fused head, returning no logits but their token accuracy, and the
+    text model takes :func:`_flash_mask_mapping`'s masks where they apply."""
     if pixel_values is None and pixel_values_videos is None and self.training and torch.is_grad_enabled():
         _park_vision_weights(self)
+    masks = _flash_mask_mapping(self.model.language_model.config, attention_mask, cache)
     inputs = {
         "input_ids": input_ids,
         "pixel_values": pixel_values,
         "image_grid_thw": image_grid_thw,
         "pixel_values_videos": pixel_values_videos,
         "video_grid_thw": video_grid_thw,
-        "attention_mask": attention_mask,
+        "attention_mask": attention_mask if masks is None else masks,
         "position_ids": position_ids,
         "cache": cache,
         "inputs_embeds": inputs_embeds,
@@ -647,12 +744,19 @@ def _composite_forward(
 
 
 def _projection_key(module: nn.Module, x: torch.Tensor) -> tuple | None:
-    """A LoRA linear on ``lora_linear`` as its adapter, scale and dropout rate, a hook-free ``nn.Linear`` as ``()``,
-    anything else ``None``."""
+    """A LoRA linear on ``lora_linear`` as its adapter, scale, dropout rate and whether its kernels rebuild the
+    dropout's mask, a hook-free ``nn.Linear`` as ``()``, anything else ``None``; ``x`` is the layer's input."""
     if type(module) is lora_layer.Linear and _lora_reason(module, x) is None:
         (name,) = module.active_adapters
         dropout = module.lora_dropout[name]
-        return name, module.scaling[name], dropout.p if type(dropout) is nn.Dropout and dropout.training else 0.0
+        p = dropout.p if type(dropout) is nn.Dropout and dropout.training else 0.0
+        rows, rank = x.numel() // x.shape[-1], module.r[name]
+        rebuilt = (
+            0.0 < p < 1.0
+            and uses_fused_dropout()
+            and supports_fused_dropout(rows, module.in_features, rank, x.dtype, x.device)
+        )
+        return name, module.scaling[name], p, rebuilt
     if type(module) is nn.Linear and not _has_hooks(module):
         return ()
     return None
@@ -668,8 +772,9 @@ def _graph_key(
     **kwargs,
 ) -> tuple | None:
     """What a CUDA graph of the call holds fixed, or ``None`` where any part of the layer would leave the kernels, a
-    hook would go unrun or attention would leave FA3's varlen call, the one graph-tested, or infer document bounds on
-    the host: FA3's deterministic flag, the GLU combine, and each projection's adapter, scale and dropout rate."""
+    hook would go unrun, attention would leave FA3's varlen call, the one graph-tested, or infer document bounds on the
+    host, or Halo's kernels would rebuild some of its LoRA dropout masks and torch draw others: FA3's deterministic
+    flag, the GLU combine, and each projection's adapter, scale, dropout rate and whether its mask is rebuilt."""
     if attention_mask is not None or cache is not None or not uses_muse_glimmer_kernels():
         return None
     attn, mlp = layer.self_attn, layer.mlp
@@ -696,6 +801,9 @@ def _graph_key(
     )
     projections = tuple(_projection_key(module, hidden_states) for module in modules)
     if None in projections:
+        return None
+    # Masks the kernels rebuild and masks torch's dropout draws in one graph would come from the same offsets.
+    if len({key[3] for key in projections if key and key[2] > 0}) > 1:
         return None
     return flash_attention_deterministic(), _glu_combine(mlp), projections
 

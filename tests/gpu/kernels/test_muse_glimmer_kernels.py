@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Muse Glimmer's decoder-layer kernels against what they replace: each LoRA projection against PEFT's eager linear
 and an fp64 one on the mask PEFT's dropout drew, the tiny text model with the kernels on and off under LoRA dropout and
-both checkpointing modes, a hooked module left to upstream's forward, and nothing compiling after the warm-up."""
+both checkpointing modes, a hooked module left to upstream's forward, nothing compiling after the warm-up, and the
+composite handing its text model under a flash backend the masks upstream would build, without building them."""
 
 import contextlib
 import copy
@@ -12,6 +13,7 @@ import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
+from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
@@ -22,6 +24,7 @@ from halo.models.families import muse_glimmer as family
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
 from tests.common.numerics import fro_rel_err
+from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY
 
 KNOB = "HALO_MUSE_GLIMMER_KERNELS"
 # A LoRA output or gradient holds under this or ``PEFT_ERROR_RATIO`` times PEFT's own error against fp64, whichever is
@@ -46,6 +49,9 @@ _KERNELS = (
     gated_attention._sigmoid_gate_fwd_kernel,
     gated_attention._sigmoid_gate_bwd_kernel,
     lora_kernels._masked_low_rank_kernel,
+    lora_kernels._dropout_down_kernel,
+    lora_kernels._dropout_grad_kernel,
+    lora_kernels._sum_splits_kernel,
 )
 _ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "lora_linear", "frozen_linear")
 
@@ -118,7 +124,7 @@ def _lora_case(
     lora.lora_dropout["default"].register_forward_hook(lambda module, inputs, out: drawn.append(out != 0))
     peft, peft_state = _lora_vjp(lora, x, cotangent, weights)
     fused, fused_state = _lora_vjp(
-        lambda t: lora_linear(t, *weights, scaling, dropout), x, cotangent, weights, kernel_seed
+        lambda t: lora_linear(t, *weights, scaling, dropout)[0], x, cotangent, weights, kernel_seed
     )
     keep = drawn[0] if dropout else torch.ones_like(x, dtype=torch.bool)
     reference = _fp64_lora_vjp(x, cotangent, weights, keep, scaling, dropout)
@@ -162,9 +168,10 @@ class _CountingProducts(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def test_a_known_output_skips_the_projection_and_keeps_the_gradients():
-    """Given the output its first call made, a second call from the same generator state returns that output without
-    the base and up products, draws the same mask and backpropagates the same gradients bit for bit; an output of
+def test_a_known_output_skips_the_projection_and_keeps_the_gradients(fused: bool):
+    """Given the output its first call made, a second call from the same generator state returns it without the base
+    and up products, draws the same mask and backpropagates the same gradients bit for bit; given the low-rank
+    activation too, it runs no product at all, and with the fused dropout no kernel either. An output or activation of
     another shape raises."""
     lora = _peft_lora(1000, 520, 64, DROPOUT, torch.bfloat16)
     weights = (lora.base_layer.weight, lora.lora_A["default"].weight, lora.lora_B["default"].weight)
@@ -172,24 +179,36 @@ def test_a_known_output_skips_the_projection_and_keeps_the_gradients():
     generator = torch.Generator(device="cuda").manual_seed(7)
     x = torch.randn(300, 1000, generator=generator, device="cuda").to(torch.bfloat16)
     cotangent = torch.randn(300, 520, generator=generator, device="cuda").to(torch.bfloat16)
-    plain, plain_state = _lora_vjp(lambda t: lora_linear(t, *weights, scaling, DROPOUT), x, cotangent, weights)
-    known = plain[0].clone()
-    taken, taken_state = _lora_vjp(lambda t: lora_linear(t, *weights, scaling, DROPOUT, known), x, cotangent, weights)
-    assert taken[0].data_ptr() == known.data_ptr(), "the call computed an output it was given"
-    for name, got, want in zip(("out", "dx", "dA", "dB"), taken, plain, strict=True):
-        assert torch.equal(got, want), f"{name} differs from the call that computed the output"
-    assert torch.equal(taken_state, plain_state), "the call given its output left the generator elsewhere"
-    products = []
-    for given in (None, known):
-        with _CountingProducts() as counting:
-            lora_linear(x, *weights, scaling, DROPOUT, given)
-        products.append(counting.count)
-    assert products == [3, 1], f"matrix products without and with the output given: {products}"
-    try:
-        lora_linear(x, *weights, scaling, DROPOUT, known[:-1])
-    except ValueError:
-        return
-    raise AssertionError("an output of another shape went through")
+    made = {}
+
+    def call(t, **given):
+        out, made["low_rank"] = lora_linear(t, *weights, scaling, DROPOUT, **given)
+        return out
+
+    with mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "1" if fused else "0"}):
+        plain, plain_state = _lora_vjp(call, x, cotangent, weights)
+        known, low_rank = plain[0].clone(), made["low_rank"].clone()
+        for given in ({"known": known}, {"known_low_rank": low_rank}, {"known": known, "known_low_rank": low_rank}):
+            taken, taken_state = _lora_vjp(lambda t, given=given: call(t, **given), x, cotangent, weights)
+            assert taken[0].data_ptr() == known.data_ptr() or "known" not in given, "the call computed its output"
+            for name, got, want in zip(("out", "dx", "dA", "dB"), taken, plain, strict=True):
+                assert torch.equal(got, want), f"{sorted(given)}: {name} differs from the call that computed it"
+            assert torch.equal(made["low_rank"], low_rank), f"{sorted(given)}: another low-rank activation"
+            assert torch.equal(taken_state, plain_state), f"{sorted(given)}: the generator was left elsewhere"
+        products = []
+        for given in ({}, {"known": known}, {"known": known, "known_low_rank": low_rank}):
+            with _CountingProducts() as counting:
+                call(x, **given)
+            products.append(counting.count)
+        # The fused dropout makes the low-rank activation in a kernel of its own; torch's takes a product.
+        want = [2, 0, 0] if fused else [3, 1, 0]
+        assert products == want, f"products with nothing, the output, both given: {products}"
+        for given in ({"known": known[:-1]}, {"known_low_rank": low_rank[:, :-1]}):
+            try:
+                call(x, **given)
+            except ValueError:
+                continue
+            raise AssertionError(f"{sorted(given)} of another shape went through")
 
 
 def test_frozen_linear_runs_the_product_f_linear_runs():
@@ -359,6 +378,57 @@ def test_a_removed_warm_up_is_caught_by_the_count():
     assert _compiled_binaries() > 0
 
 
+class _TextModelReached(Exception):
+    """Raised by the text model's stand-in once it holds the masks the composite handed it."""
+
+
+def test_a_flash_composite_call_builds_no_masks():
+    """A composite call under a flash backend with no mask and no cache hands its text model no mask for any layer
+    type, which upstream's builders return there for a row of two documents too, so the text model builds none; with
+    the kernels off, under SDPA or given a mask, it hands on what it was given."""
+    torch.manual_seed(0)
+    model = TINY_MUSE_GLIMMER_FAMILY.build({}).to("cuda", torch.bfloat16).train()
+    text_config = model.model.language_model.config
+    tokens = torch.randint(text_config.vocab_size, (1, 64), generator=torch.Generator().manual_seed(4)).cuda()
+    positions = torch.cat([torch.arange(40), torch.arange(24)])[None].cuda()
+    mask = torch.ones_like(tokens)
+    handed = []
+
+    def reached(self, *args, attention_mask=None, **kwargs):
+        handed.append(attention_mask)
+        raise _TextModelReached
+
+    implementation = text_config._attn_implementation
+    try:
+        for backend, kernels, given in (
+            ("flash_attention_3", "1", None),
+            ("flash_attention_3", "0", None),
+            ("sdpa", "1", None),
+            ("flash_attention_3", "1", mask),
+        ):
+            text_config._attn_implementation = backend
+            with knob(kernels), mock.patch.object(glimmer.MuseGlimmerTextModel, "forward", reached):
+                try:
+                    model(input_ids=tokens, position_ids=positions, attention_mask=given, use_cache=False)
+                except _TextModelReached:
+                    continue
+            raise AssertionError(f"the composite never reached its text model under {backend}, knob {kernels}")
+        text_config._attn_implementation = "flash_attention_3"
+        built = {
+            "config": text_config,
+            "inputs_embeds": model.model.get_input_embeddings()(tokens),
+            "attention_mask": None,
+            "cache": None,
+            "position_ids": positions,
+        }
+        upstream = (create_causal_mask(**built), create_sliding_window_causal_mask(**built))
+    finally:
+        text_config._attn_implementation = implementation
+    assert handed[0] == dict.fromkeys(text_config.layer_types), handed[0]
+    assert handed[1] is None and handed[2] is None and handed[3] is mask, handed[1:]
+    assert upstream == (None, None), upstream
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
 def run(ctx) -> dict:
     torch.set_float32_matmul_precision("highest")
@@ -373,7 +443,12 @@ def run(ctx) -> dict:
                     lambda: test_lora_linear_matches_peft(dtype, rank, dropout),
                 )
     record_check(checks, "lora_negative_control", test_a_wrong_mask_fails_the_bound)
-    record_check(checks, "lora_known_output", test_a_known_output_skips_the_projection_and_keeps_the_gradients)
+    for fused in (True, False):
+        record_check(
+            checks,
+            f"lora_known_output[fused={fused}]",
+            lambda: test_a_known_output_skips_the_projection_and_keeps_the_gradients(fused),
+        )
     record_check(checks, "frozen_linear", test_frozen_linear_runs_the_product_f_linear_runs)
     model = _tiny_model(torch.float32)
     record_check(checks, "model_fp32", lambda: test_model_matches_upstream_in_fp32(copy.deepcopy(model)))
@@ -387,6 +462,7 @@ def run(ctx) -> dict:
     record_check(checks, "hooked_module", lambda: test_a_hooked_module_runs_upstream(copy.deepcopy(model)))
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up)
     record_check(checks, "no_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
+    record_check(checks, "flash_composite_builds_no_masks", test_a_flash_composite_call_builds_no_masks)
     return {"checks": checks}
 
 

@@ -16,6 +16,7 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
+from halo.kernels import lora_linear
 from halo.models import layer_graphs, recompute_stash
 from halo.models.attention.fa3_varlen import install_flash_attention_3_direct_varlen
 from halo.models.families import muse_glimmer as family
@@ -32,8 +33,10 @@ CAPTURE_STEP = layer_graphs.STABLE_STEPS
 STASH_STEP = recompute_stash.MEASURED_STEPS
 # FA3 has no kernel for the tiny config's head_dim of 32.
 HEAD_DIM = 64
+RANK = 8
 # A layer's stashed outputs at LENGTH tokens in the stash's order: the MLP's down, gate and up projections, then the
-# attention's q, k, v, gate and o.
+# attention's q, k, v, gate and o, the first stashed with the low-rank activations of the seven LoRA projections.
+_LOW_RANK_BYTES = 7 * LENGTH * RANK * torch.bfloat16.itemsize
 _WIDTHS = (
     TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
     TINY_MUSE_GLIMMER_TEXT_CONFIG["intermediate_size"],
@@ -44,11 +47,13 @@ _WIDTHS = (
     TINY_MUSE_GLIMMER_TEXT_CONFIG["num_attention_heads"] * HEAD_DIM,
     TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
 )
-STASH_SIZES = tuple(LENGTH * width * torch.bfloat16.itemsize for width in _WIDTHS)
+STASH_SIZES = tuple(
+    LENGTH * width * torch.bfloat16.itemsize + _LOW_RANK_BYTES * (i == 0) for i, width in enumerate(_WIDTHS)
+)
 FIRST_STASH_BYTES, FULL_STASH_BYTES = STASH_SIZES[0], sum(STASH_SIZES)
 
 
-def _model() -> torch.nn.Module:
+def _model(rank_pattern: dict | None = None) -> torch.nn.Module:
     torch.manual_seed(0)
     config = MuseGlimmerTextConfig(**{**TINY_MUSE_GLIMMER_TEXT_CONFIG, "head_dim": HEAD_DIM})
     config._attn_implementation = "flash_attention_3"
@@ -59,7 +64,9 @@ def _model() -> torch.nn.Module:
                 parameter.normal_(std=0.1)
     model = get_peft_model(
         model,
-        LoraConfig(target_modules=TARGETS, r=8, lora_alpha=16, lora_dropout=0.05),
+        LoraConfig(
+            target_modules=TARGETS, r=RANK, lora_alpha=2 * RANK, lora_dropout=0.05, rank_pattern=rank_pattern or {}
+        ),
         autocast_adapter_dtype=False,
     )
     with torch.no_grad():
@@ -275,6 +282,17 @@ def test_graphs_replay_the_eager_steps(model) -> None:
     _same_run(_eager(model, steps), graphed)
 
 
+def test_a_layer_mixing_rebuilt_and_torch_masks_runs_eagerly() -> None:
+    """A down projection whose adapter is too wide for the kernels to rebuild its dropout mask, beside projections
+    whose masks they rebuild, keeps every layer eager, since one graph would draw both kinds from the same offsets; the
+    steps match the eager ones bit for bit."""
+    mixed = _model(rank_pattern={"down_proj": lora_linear._MAX_FUSED_RANK + 8})
+    steps = _batches(CAPTURE_STEP + 2)
+    graphed, counts = _captured_per_step(copy.deepcopy(mixed), steps)
+    assert counts == [0] * len(steps), counts
+    _same_run(_eager(mixed, steps), graphed)
+
+
 def test_another_step_restarts_the_count(model) -> None:
     """A step of another length between two alike breaks the run of steps a capture waits for."""
     lengths = [LENGTH, LENGTH, LENGTH + 32] + [LENGTH] * (CAPTURE_STEP + 1)
@@ -335,17 +353,20 @@ def test_each_capture_recomputes_around_the_outputs_it_stashed(model) -> None:
     ):
         watch = lambda _, session: live.append(_live_in_pool(session.pool))  # noqa: E731
         graphed = _train(copy.deepcopy(model), steps, graphs=True, watch=watch)
-    counts = [len(graphs.stashed) for graphs in _graphs_of(graphed[2])]
+    counts = [graphs.stashed_count for graphs in _graphs_of(graphed[2])]
     assert counts == [1 + index % len(STASH_SIZES) for index in range(LAYERS)], counts
+    # The low-rank activations close each stash, in the first output's bytes.
+    assert [len(graphs.stashed) for graphs in _graphs_of(graphed[2])] == [count + 1 for count in counts]
     want = sum(sum(STASH_SIZES[:count]) for count in counts)
     assert live[CAPTURE_STEP] == want, f"the captures hold {live[CAPTURE_STEP]} bytes in their pool, not {want}"
     _same_run(_eager(model, steps), graphed)
 
 
-def _stand_in_capture(keeps: bool, stashed: tuple) -> types.SimpleNamespace:
-    """A captured layer as the session's policies read it."""
+def _stand_in_capture(keeps: bool, count: int) -> types.SimpleNamespace:
+    """A captured layer as the session's policies read it, its stash of ``count`` outputs closed by another tensor, as
+    the family's low-rank activations close it."""
     layer = types.SimpleNamespace()
-    graphs = types.SimpleNamespace(keeps=keeps, stashes=bool(stashed), stashed=stashed)
+    graphs = types.SimpleNamespace(keeps=keeps, stashes=count > 0, stashed=(0,) * (count + 1), stashed_count=count)
     layer.__dict__[layer_graphs._GRAPHS_ATTR] = graphs
     return layer
 
@@ -355,7 +376,7 @@ def test_a_capture_stashes_what_fits_beside_each_later_ones_first(model) -> None
     a later recompute of the other two takes, fewer where only fewer do, and none where not even its first fits. Once a
     recompute graph took back its first output alone, the scratch is in the pool already."""
     sizes, later = (10, 40, 40), 5
-    for captured, scratch in (([], 80), ([_stand_in_capture(False, (0,))], 0)):
+    for captured, scratch in (([], 80), ([_stand_in_capture(False, 1)], 0)):
         session = layer_graphs._Session()
         session.previous = {("call", index) for index in range(len(captured) + later + 1)}
         session.captured = captured
@@ -716,10 +737,10 @@ def _counting_stashed_projections():
     taken = []
     lora, plain = family.lora_linear, family.frozen_linear
 
-    def counted_lora(*args):
+    def counted_lora(*args, **kwargs):
         if len(args) > 6 and args[6] is not None:
             taken.append(1)
-        return lora(*args)
+        return lora(*args, **kwargs)
 
     def counted_plain(x, weight, known=None):
         if known is not None:
@@ -892,6 +913,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "replays_the_eager_steps", lambda: test_graphs_replay_the_eager_steps(model))
     record_check(checks, "another_step_restarts_the_count", lambda: test_another_step_restarts_the_count(model))
+    record_check(checks, "mixed_masks_run_eagerly", test_a_layer_mixing_rebuilt_and_torch_masks_runs_eagerly)
     record_check(
         checks, "rebuilds_as_captured", lambda: test_each_backward_rebuilds_its_activations_as_the_capture_chose(model)
     )

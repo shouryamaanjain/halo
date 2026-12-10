@@ -1,0 +1,152 @@
+#!/usr/bin/env python
+"""torch's dropout mask rebuilt from the generator state against ``torch.native_dropout``'s own, bit for bit: over
+widths and row counts that end a launch's threads mid-row and loop them, rates, and counters carried into the high word;
+the generator advanced as torch's call advances it; no draw where torch would run another kernel; and a captured graph
+reading the state from its buffer replaying the eager masks, which refuses a graph that also drew from torch."""
+
+import torch
+
+from halo.kernels import dropout_mask
+from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws
+from halo.kernels.lora_linear import _dropout_grad
+from tests.common.harness import gpu_test_main, record_check
+
+# (rows, width): one row narrower than a block, rows ending mid-block, rows an odd number of vectors wide, and two
+# release-sized inputs, over which each of a launch's threads loops several times.
+SHAPES = ((1, 8), (3, 264), (300, 1000), (2048, 6656), (1024, 19968))
+RATES = (0.05, 0.5, 0.9)
+# A Philox counter (offset / 4) a few draws short of 2**32, so the draws of a later pass carry into the high word.
+HIGH_WORD_OFFSET = 4 * (2**32 - 3)
+
+
+def _generator() -> torch.Generator:
+    return torch.cuda.default_generators[torch.cuda.current_device()]
+
+
+def _rebuilt_mask(x: torch.Tensor, draw: dropout_mask.DropoutDraw) -> torch.Tensor:
+    """The mask the fused backward rebuilds from ``draw``: its input gradient under a low-rank product of 16 everywhere
+    is nonzero exactly where the mask keeps."""
+    ones = torch.ones(x.shape[0], 16, device=x.device, dtype=x.dtype)
+    dx, _ = _dropout_grad(ones, torch.ones(16, x.shape[-1], device=x.device, dtype=x.dtype), x, draw, 1.0)
+    return dx != 0
+
+
+def test_the_rebuilt_mask_is_torchs(rows: int, width: int, p: float, offset: int) -> None:
+    x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+    generator = _generator()
+    generator.set_offset(offset)
+    draw = dropout_mask.draw_dropout(x, p)
+    advanced = generator.get_offset()
+    generator.set_offset(offset)
+    dropped, mask = torch.native_dropout(x, p, True)
+    assert advanced == generator.get_offset(), f"the draw advanced to {advanced}, torch to {generator.get_offset()}"
+    rebuilt = _rebuilt_mask(x, draw)
+    assert torch.equal(rebuilt, mask), f"{(~(rebuilt == mask)).sum().item()} of {mask.numel()} elements differ"
+    scaled = torch.where(rebuilt, x.float() * draw.scale, x.float() * 0.0).to(x.dtype)
+    assert torch.equal(scaled.view(torch.int16), dropped.view(torch.int16)), "the keep scale differs from torch's"
+
+
+def test_another_offset_draws_another_mask() -> None:
+    """Negative control: the comparison above sees a mask drawn one offset step later."""
+    x = torch.randn(300, 1000, device="cuda", dtype=torch.bfloat16)
+    generator = _generator()
+    generator.set_offset(64)
+    draw = dropout_mask.draw_dropout(x, 0.05)
+    generator.set_offset(68)
+    _, mask = torch.native_dropout(x, 0.05, True)
+    assert not torch.equal(_rebuilt_mask(x, draw), mask)
+
+
+def test_no_draw_where_torch_runs_another_kernel() -> None:
+    """fp32, a strided input, one off 16 bytes, rows off a multiple of 8, a row of more vectors than a launch has
+    threads, a host tensor and rates 0 and 1 draw nothing and leave the generator where it was."""
+    base = torch.randn(8, 272, device="cuda", dtype=torch.bfloat16)
+    threads = dropout_mask._max_threads(base.device.index)
+    refused = {
+        "row past the threads": (torch.zeros(1, 8 * (threads + 1), device="cuda", dtype=torch.bfloat16), 0.1),
+        "fp32": (base.float(), 0.1),
+        "strided": (base[:, ::2], 0.1),
+        "misaligned": (base.view(-1)[1:2169], 0.1),
+        "width": (base[:, :12].contiguous(), 0.1),
+        "host": (base.cpu(), 0.1),
+        "rate 0": (base, 0.0),
+        "rate 1": (base, 1.0),
+    }
+    generator = _generator()
+    for name, (x, p) in refused.items():
+        before = generator.get_offset()
+        assert dropout_mask.draw_dropout(x, p) is None, f"{name}: drew"
+        assert generator.get_offset() == before, f"{name}: moved the generator"
+
+
+def _captured_masks(x: torch.Tensor, rates: tuple[float, ...], with_torch_draw: bool):
+    """A graph rebuilding a mask per rate from its draw buffer, the masks it writes and the offset its draws add up
+    to; with ``with_torch_draw`` it also draws from torch's generator."""
+    buffer = torch.zeros(2, dtype=torch.int64, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), drawing_into_graph(buffer) as scope:
+        graph.capture_begin()
+        masks = [_rebuilt_mask(x, dropout_mask.draw_dropout(x, p)) for p in rates]
+        if with_torch_draw:
+            torch.rand(4, device="cuda")
+        graph.capture_end()
+    torch.cuda.current_stream().wait_stream(stream)
+    return graph, buffer, masks, scope.drawn
+
+
+def test_a_captured_graph_replays_the_eager_masks() -> None:
+    """Replayed from two generator states, the graph writes the masks the eager draws make from each, and leaves the
+    generator where they do."""
+    x = torch.randn(300, 1000, device="cuda", dtype=torch.bfloat16)
+    rates = (0.05, 0.5)
+    graph, buffer, masks, drawn = _captured_masks(x, rates, with_torch_draw=False)
+    generator = _generator()
+    for seed in (11, 12):
+        generator.manual_seed(seed)
+        eager = [_rebuilt_mask(x, dropout_mask.draw_dropout(x, p)) for p in rates]
+        after = generator.get_offset()
+        generator.manual_seed(seed)
+        offset = fill_draw_buffer(buffer)
+        graph.replay()
+        finish_graph_draws(buffer, offset, drawn)
+        assert all(torch.equal(m, e) for m, e in zip(masks, eager, strict=True)), f"seed {seed}: other masks"
+        assert generator.get_offset() == after, f"seed {seed}: the replay left the generator elsewhere"
+
+
+def test_a_graph_that_also_draws_from_torch_raises() -> None:
+    x = torch.randn(64, 264, device="cuda", dtype=torch.bfloat16)
+    graph, buffer, _, drawn = _captured_masks(x, (0.05,), with_torch_draw=True)
+    offset = fill_draw_buffer(buffer)
+    graph.replay()
+    try:
+        finish_graph_draws(buffer, offset, drawn)
+    except RuntimeError:
+        return
+    raise AssertionError("a replay whose graph drew from torch's generator went through")
+
+
+@gpu_test_main(exact_world_size=1, prefix="dropout_mask", partial_state=False)
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    for rows, width in SHAPES:
+        for p in RATES:
+            for offset in (0, 4 * 12345, HIGH_WORD_OFFSET):
+                record_check(
+                    checks,
+                    f"torchs_mask[{rows}x{width}, p={p}, offset={offset}]",
+                    lambda r=rows, w=width, p=p, o=offset: test_the_rebuilt_mask_is_torchs(r, w, p, o),
+                )
+    # The widest row the rebuild takes: as many vectors as the launch has threads.
+    widest = 8 * dropout_mask._max_threads(torch.cuda.current_device())
+    record_check(checks, f"torchs_mask[1x{widest}]", lambda: test_the_rebuilt_mask_is_torchs(1, widest, 0.05, 0))
+    record_check(checks, "negative_control", test_another_offset_draws_another_mask)
+    record_check(checks, "no_draw", test_no_draw_where_torch_runs_another_kernel)
+    record_check(checks, "captured_graph", test_a_captured_graph_replays_the_eager_masks)
+    record_check(checks, "torch_draw_in_graph_raises", test_a_graph_that_also_draws_from_torch_raises)
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

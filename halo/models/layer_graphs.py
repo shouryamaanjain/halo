@@ -19,6 +19,7 @@ from torch.autograd.function import once_differentiable
 from torch.optim.optimizer import register_optimizer_step_post_hook
 
 from halo.env import env_flag
+from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.recompute_stash import (
     HEADROOM_FRACTION,
@@ -232,7 +233,7 @@ class _Session:
         scratch = 0 if recomputing or self.kept_bytes is None else self.kept_bytes
         later = self.later_captures()
         # The fewest outputs a recompute graph took back so far sized the scratch: one taking back fewer grows it.
-        fewest = min((len(g.stashed) for g in graphs if g.stashes), default=len(sizes))
+        fewest = min((g.stashed_count for g in graphs if g.stashes), default=len(sizes))
         reserve = later * sizes[0] + sum(sizes[1:fewest]) if later else 0
         return resolve_stash_count(sizes, reserve, lambda nbytes: self.fits(nbytes + scratch))
 
@@ -277,7 +278,7 @@ class _Session:
         if self.captured and len(self.captured) != self._reported and is_global_main_process():
             gib = 2**30
             graphs = [layer.__dict__[_GRAPHS_ATTR] for layer in self.captured]
-            counts = collections.Counter(len(g.stashed) for g in graphs if g.stashes)
+            counts = collections.Counter(g.stashed_count for g in graphs if g.stashes)
             stashed = ", ".join(f"{layers} of them {count}" for count, layers in sorted(counts.items(), reverse=True))
             logger.info(
                 f"{len(graphs)} decoder layers replay CUDA graphs from a "
@@ -362,9 +363,17 @@ class _LayerGraphs:
         self.has_grad: list[bool] = []
         self.forward_graph = torch.cuda.CUDAGraph()
         self.backward_graph = torch.cuda.CUDAGraph()
-        # Of a stashing layer: the outputs its forward graph stashes in the pool, and the graph recomputing the
-        # activations its backward graph reads around them.
+        # The generator state the dropout masks the graphs rebuild are drawn from, filled before a forward or recompute
+        # replay; the backward graph reads the one its activations were made from. Each graph's draws add up to its
+        # count.
+        self.draws = torch.zeros(2, dtype=torch.int64, device=hidden_states.device)
+        self.forward_drawn = 0
+        self.recompute_drawn = 0
+        # Of a stashing layer: the tensors its forward graph stashes in the pool, how many of the outputs
+        # stash_sizes() counts they hold, and the graph recomputing the activations its backward graph reads around
+        # them.
         self.stashed: tuple[torch.Tensor, ...] = ()
+        self.stashed_count = 0
         self.recompute_graph: torch.cuda.CUDAGraph | None = None
         # A kept capture's output, whose autograd graph holds the activations in the pool for every replay.
         self.root: torch.Tensor | None = None
@@ -414,16 +423,19 @@ class _LayerGraphs:
             # accumulator, bound to the stream it ran on, which a capture may not wait for.
             x = self.hidden.tensor.detach().requires_grad_()
             stashing = capturing_into_graph(count=self.stash_count) if self.stashes else contextlib.nullcontext()
-            with stashing as stash:
+            with stashing as stash, drawing_into_graph(self.draws) as draws:
                 out = _record(self.forward_graph, functools.partial(run_forward, True))
+            self.forward_drawn = draws.drawn
             # A family forward that stashed nothing for this call leaves the layer replaying its forward.
             self.stashes = self.stashes and bool(stash.held)
             if self.stashes:
                 # The forward's activations go back to the pool, where the recompute's take their place.
                 out = None
-                self.stashed, self.recompute_graph = stash.held, torch.cuda.CUDAGraph()
-                with capturing_into_graph(self.stashed):
+                self.stashed, self.stashed_count = stash.held, stash.planned
+                self.recompute_graph = torch.cuda.CUDAGraph()
+                with capturing_into_graph(self.stashed), drawing_into_graph(self.draws) as draws:
                     out = _record(self.recompute_graph, functools.partial(run_forward, False))
+                self.recompute_drawn = draws.drawn
             self.has_grad = _record(self.backward_graph, functools.partial(run_backward, out))
         torch.cuda.current_stream().wait_stream(session.stream)
         if self.keeps:
@@ -446,7 +458,7 @@ class _LayerGraphs:
         call as theirs."""
         self.hidden.copy_from(hidden_states)
         self.copy_inputs(tensors)
-        self.forward_graph.replay()
+        self._replay_drawing(self.forward_graph, self.forward_drawn)
         self.written = self.session.tick(self.index)
         self.owner = token if self.keeps or self.stashes else None
 
@@ -455,7 +467,7 @@ class _LayerGraphs:
         replay stashed."""
         self.hidden.copy_from(hidden_states)
         self.copy_inputs(tensors)
-        self.recompute_graph.replay()
+        self._replay_drawing(self.recompute_graph, self.recompute_drawn)
         self.session.tick(self.index)
 
     def holds_activations_of(self, token: object) -> bool:
@@ -474,6 +486,15 @@ class _LayerGraphs:
         return self.input_grad.tensor.clone(), [
             v if has else None for v, has in zip(views, self.has_grad, strict=True)
         ]
+
+    def _replay_drawing(self, graph: torch.cuda.CUDAGraph, drawn: int) -> None:
+        """Replay ``graph`` from the generator's state, advancing it past the graph's draws as their eager calls do."""
+        if not drawn:
+            graph.replay()
+            return
+        offset = fill_draw_buffer(self.draws)
+        graph.replay()
+        finish_graph_draws(self.draws, offset, drawn)
 
 
 class _ReplayedLayer(torch.autograd.Function):

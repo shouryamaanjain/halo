@@ -138,13 +138,14 @@ _budget = _Budget()
 
 
 class _GraphCapture:
-    """A layer graph's capture the stash serves: of a forward, which plans to stash ``count`` outputs, which ``held``
-    then names, tensors the forward graph rewrites at each replay; or, given ``held``, of a recompute that takes them
-    back."""
+    """A layer graph's capture the stash serves: of a forward, which may stash ``count`` outputs, plans ``planned`` of
+    them and stashes ``held``, tensors the forward graph rewrites at each replay; or, given ``held``, of a recompute
+    that takes them back."""
 
     def __init__(self, held: tuple[torch.Tensor, ...] | None, count: int):
         self.held = held
         self.count = count
+        self.planned = 0
         self.recompute = held is not None
 
 
@@ -185,10 +186,13 @@ def plan_stash(layer: torch.nn.Module, key: torch.Tensor, sizes: Sequence[int]) 
     """How many leading outputs of ``sizes`` bytes the forward of ``layer``'s call on ``key`` (the input its checkpoint
     saves) stashes, the family ordering them by the recompute each saves per byte: as many as the budget or a layer
     graph's capture fits, where the forward runs under a checkpoint on the device, and none inside a recompute. The
-    forward hands that many to :func:`stash_output` once it made them. A family calls it for every such forward, one
-    offering nothing included, so a second forward on ``key`` drops the first one's stash."""
+    forward hands :func:`stash_output` tensors of those bytes in all once it made them. A family calls it for every
+    such forward, one offering nothing included, so a second forward on ``key`` drops the first one's stash."""
     if (capture := _captures.current) is not None:
-        return 0 if capture.recompute else min(capture.count, len(sizes))
+        if capture.recompute:
+            return 0
+        capture.planned = min(capture.count, len(sizes))
+        return capture.planned
     if not uses_recompute_stash() or in_backward_pass() or not _stashes_for(layer):
         return 0
     stashes = layer.__dict__.setdefault(_STASH_ATTR, WeakIdKeyDictionary())
@@ -207,7 +211,8 @@ def plan_stash(layer: torch.nn.Module, key: torch.Tensor, sizes: Sequence[int]) 
 
 
 def stash_output(layer: torch.nn.Module, key: torch.Tensor, outputs: Sequence[torch.Tensor]) -> None:
-    """Keep ``outputs``, as many as :func:`plan_stash` gave ``layer``'s call on ``key``, for the recompute of that call."""
+    """Keep ``outputs``, the bytes :func:`plan_stash` planned for ``layer``'s call on ``key``, for the recompute of that
+    call."""
     if (capture := _captures.current) is not None:
         capture.held = tuple(t.detach() for t in outputs)
         return
@@ -270,8 +275,9 @@ def stop_stashing(reason: str) -> None:
 @contextlib.contextmanager
 def capturing_into_graph(held: tuple[torch.Tensor, ...] | None = None, count: int = 0):
     """Route the stash through a layer graph's capture. Without ``held``, the forward's plan stashes up to ``count``
-    outputs, which the context yields as ``.held``: the forward graph rewrites those tensors at each replay. With it,
-    ``take_stashed_output`` returns ``held`` to the recompute being captured."""
+    outputs, the context yielding how many it planned as ``.planned`` and the tensors it stashed as ``.held``: the
+    forward graph rewrites those at each replay. With it, ``take_stashed_output`` returns ``held`` to the recompute
+    being captured."""
     previous, _captures.current = _captures.current, _GraphCapture(held, count)
     try:
         yield _captures.current

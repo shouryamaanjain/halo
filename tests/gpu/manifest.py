@@ -659,6 +659,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_fa3_direct_varlen.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_muse_glimmer_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=900),
     "kernels/test_cross_entropy.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=300),
+    "kernels/test_dropout_mask.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=300),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_layer_graphs.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=600),
