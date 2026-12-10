@@ -113,14 +113,17 @@ class _LoraLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, lora_a, lora_b, scaling: float, dropout_p: float):
         shape = x.shape
-        rows = x.reshape(-1, shape[-1]).contiguous()
+        contiguous = x.is_contiguous()
+        rows = x.view(-1, shape[-1]) if contiguous else x.reshape(-1, shape[-1]).contiguous()
         dropped, mask = rows, None
         if dropout_p > 0.0:
-            # On x as PEFT's dropout takes it, so the call reads the generator as that one does.
-            dropped, mask = torch.native_dropout(x, dropout_p, True)
-            dropped, mask = dropped.reshape(rows.shape).contiguous(), mask.reshape(rows.shape).contiguous()
-        down = torch.mm(dropped, lora_a.t())
-        out = torch.mm(down, lora_b.t())
+            # On the memory PEFT's dropout takes, so the call reads the generator as that one does: torch's kernel
+            # draws by element count, address and layout, which a contiguous x and its view of rows share.
+            dropped, mask = torch.native_dropout(rows if contiguous else x, dropout_p, True)
+            if not contiguous:
+                dropped, mask = dropped.reshape(rows.shape).contiguous(), mask.reshape(rows.shape).contiguous()
+        down = torch.nn.functional.linear(dropped, lora_a)
+        out = torch.nn.functional.linear(down, lora_b)
         out.addmm_(rows, weight.t(), beta=scaling)
         ctx.save_for_backward(dropped, mask, down)
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks.
@@ -146,11 +149,11 @@ class _LoraLinear(torch.autograd.Function):
                 dx = torch.mm(through_b * scaling, lora_a)
             dx.addmm_(grad, weight)
             dx = dx.view(*grad_out.shape[:-1], weight.shape[1])
-        # beta=0 never reads the uninitialized output.
+        # beta=0 takes only the shape and dtype of the first argument.
         if ctx.needs_input_grad[2]:
-            da = torch.empty_like(lora_a).addmm_(through_b.t(), dropped, beta=0, alpha=scaling)
+            da = torch.addmm(lora_a, through_b.t(), dropped, beta=0, alpha=scaling)
         if ctx.needs_input_grad[3]:
-            db = torch.empty_like(lora_b).addmm_(grad.t(), down, beta=0, alpha=scaling)
+            db = torch.addmm(lora_b, grad.t(), down, beta=0, alpha=scaling)
         return dx, None, da, db, None, None
 
 
