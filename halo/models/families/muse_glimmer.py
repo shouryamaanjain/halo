@@ -1,8 +1,8 @@
 """Muse Glimmer's decoder layer on Triton kernels, behind ``HALO_MUSE_GLIMMER_KERNELS``: the four sandwich norms with
 the residual adds between them (``halo/kernels/sandwich_norm.py``), the attention's q/k norm, scale, rotary and output
 gate (``halo/kernels/gated_attention.py``), the MLP's fused GLU, and each vanilla LoRA projection as one GEMM chain
-with its dropout drawn from a seed (``halo/kernels/lora_linear.py``). A module or call the kernels cannot take runs
-upstream's forward, saved here as the reference."""
+around torch's dropout (``halo/kernels/lora_linear.py``). A module or call the kernels cannot take runs upstream's
+forward, saved here as the reference."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_attention_kernels
-from halo.kernels.lora_linear import LORA_INPUT_WIDTH_MULTIPLE, lora_linear, warm_lora_linear_kernels
+from halo.kernels.lora_linear import lora_linear, warm_lora_linear_kernels
 from halo.kernels.sandwich_norm import (
     MAX_SANDWICH_HIDDEN,
     sandwich_norm,
@@ -56,7 +56,7 @@ def _has_hooks(*modules: nn.Module) -> bool:
 
 def _holds_plain_parameters(*modules: nn.Module) -> bool:
     """A sharded DTensor parameter is a subclass of Tensor the kernels cannot read."""
-    return all(type(p) is nn.Parameter for m in modules for p in m.parameters(recurse=False))
+    return all(type(p) is nn.Parameter for m in modules for p in m._parameters.values() if p is not None)
 
 
 def _input_reason(x: torch.Tensor, kwargs: dict) -> str | None:
@@ -131,14 +131,17 @@ def _lora_reason(module: nn.Module, x: torch.Tensor) -> str | None:
         return "a LoRA linear over a layer other than a bias-free nn.Linear"
     if base.weight.requires_grad:
         return "a LoRA linear whose base weight trains"
-    if type(module.lora_dropout[name]) not in (nn.Dropout, nn.Identity):
-        return f"a LoRA dropout of type {type(module.lora_dropout[name]).__name__}"
-    if _has_hooks(module, base, lora_a, lora_b, module.lora_dropout[name]):
+    dropout = module.lora_dropout[name]
+    if (
+        type(dropout) not in (nn.Dropout, nn.Identity)
+        or getattr(dropout, "inplace", False)
+        or getattr(dropout, "p", 0) >= 1
+    ):
+        return f"a LoRA dropout other than an out-of-place nn.Dropout below rate 1 or an nn.Identity: {dropout!r}"
+    if _has_hooks(module, base, lora_a, lora_b, dropout):
         return "a forward or backward hook on a LoRA linear"
     if not _holds_plain_parameters(base, lora_a, lora_b):
         return "LoRA weights that are not plain tensors, as sharded DTensors are"
-    if module.in_features % LORA_INPUT_WIDTH_MULTIPLE:
-        return f"a LoRA linear whose input width is not a multiple of {LORA_INPUT_WIDTH_MULTIPLE}"
     if not base.weight.dtype == lora_a.weight.dtype == lora_b.weight.dtype == x.dtype:
         return f"LoRA weights in {lora_a.weight.dtype} and {base.weight.dtype} where the input is {x.dtype}"
     return None
@@ -283,7 +286,7 @@ def _glimmer_layouts(model: nn.Module) -> set[tuple]:
             )
         )
         for module in layer.modules():
-            if type(module) is lora_layer.Linear and not module.in_features % LORA_INPUT_WIDTH_MULTIPLE:
+            if type(module) is lora_layer.Linear:
                 layouts.add((module.base_layer.weight.device, module.base_layer.weight.dtype, module.in_features))
     return layouts
 
