@@ -395,9 +395,12 @@ def _dropout_down(rows: torch.Tensor, lora_as: Sequence[torch.Tensor], draws: Se
 
 
 def _grad_splits(m: int, k: int) -> int:
-    """Row splits of the fused backward: enough programs to fill the device on a narrow input, few partial sums of A's
-    gradient on a wide one."""
-    return min(8, triton.cdiv(m, 512 if k <= 8192 else 2048))
+    """Row splits of the fused backward, the fastest of 1 to 16 on an H100 at the reference row's input widths, 4,096,
+    6,656 and 19,968, over 1,024 to 8,192 rows: four on a narrow input, two on a short batch or a wide input under
+    4,096 rows, five otherwise."""
+    if k <= 4096:
+        return 4
+    return 2 if m <= 1024 or (k > 16384 and m < 4096) else 5
 
 
 def _dropout_grad(
