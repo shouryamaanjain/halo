@@ -706,9 +706,10 @@ def test_a_peak_near_the_device_refuses_the_capture(model) -> None:
 
 def test_a_pool_too_large_releases_the_capture(model) -> None:
     """The gate passes the peak alone and refuses it with the first capture's pool, kept and then recomputing, whose
-    graphs are freed."""
+    graphs are freed. The eager stash is off: where it runs, the kept capture's refusal closes the captures."""
     steps = _batches(CAPTURE_STEP + 1)
     with (
+        mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}),
         _tracking_graphs() as (built, pools),
         mock.patch.object(layer_graphs._Session, "fits", lambda session, extra=0: session.pool_bytes == 0),
     ):
@@ -739,7 +740,8 @@ def test_a_close_mid_forward_leaves_pending_backwards_their_graphs(model) -> Non
 
 
 def test_running_out_of_memory_mid_capture_runs_eagerly(model) -> None:
-    """An allocation failing inside a capture ends it, kept and then recomputing, and the run carries on eagerly."""
+    """An allocation failing inside the first capture, kept, ends it, and the run carries on eagerly on the eager
+    stash."""
     record = layer_graphs._record
 
     def fail(graph, body):
@@ -796,11 +798,11 @@ def _counting_stashed_projections():
         yield taken
 
 
-def _stashed_per_step(model, steps, **train) -> tuple[tuple, list[int]]:
-    """An eager run, and each step's projections that took a stashed output."""
+def _stashed_per_step(model, steps, graphs: bool = False, **train) -> tuple[tuple, list[int]]:
+    """A run, eager by default, and each step's projections that took a stashed output eagerly."""
     with _counting_stashed_projections() as taken:
         totals = [0]
-        run = _train(model, steps, graphs=False, watch=lambda *_: totals.append(len(taken)), **train)
+        run = _train(model, steps, graphs=graphs, watch=lambda *_: totals.append(len(taken)), **train)
     return run, [after - before for before, after in zip(totals, totals[1:], strict=False)]
 
 
@@ -1188,6 +1190,29 @@ def test_a_restarted_measurement_brings_held_weights_back(model) -> None:
     _same_run(_eager(model, steps), run)
 
 
+def test_a_first_capture_that_cannot_keep_runs_eagerly_on_the_stash(model) -> None:
+    """Where the first capture may not keep its activations, or keeps them in a pool the gate refuses, the captures
+    close while the eager stash runs and the graphs are freed. From the fourth step every layer stashes its eight
+    outputs eagerly, bit for bit. With the stash off that capture is taken again recomputing, as
+    test_a_first_capture_too_large_to_keep_is_taken_again holds."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps)
+    refusals = (
+        ("may_keep", lambda session: False, "do not fit beside", 0),
+        ("fits", lambda session, extra=0: session.pool_bytes == 0, "pool beside", 1),
+    )
+    for gate, answer, reason, captures in refusals:
+        with _tracking_graphs() as (built, pools), mock.patch.object(layer_graphs._Session, gate, answer):
+            graphed, counts = _stashed_per_step(copy.deepcopy(model), steps, graphs=True)
+        closed = graphed[2].closed or ""
+        assert not graphed[2].captured and reason in closed and "eager stash holds more" in closed, (gate, closed)
+        assert len(built) == captures, (gate, len(built))
+        if captures:
+            _freed(built, pools)
+        assert CAPTURE_STEP == STASH_STEP and counts == [0] * STASH_STEP + [len(STASH_SIZES) * LAYERS] * 2, counts
+        _same_run(eager, graphed)
+
+
 @gpu_test_main(exact_world_size=1, prefix="layer_graphs", partial_state=False)
 def run(ctx) -> dict:
     family.apply_muse_glimmer_patches()
@@ -1278,6 +1303,11 @@ def run(ctx) -> dict:
     record_check(checks, "holds_whole_frozen_weights", lambda: test_only_whole_frozen_weights_are_held(model))
     record_check(
         checks, "restart_brings_weights_back", lambda: test_a_restarted_measurement_brings_held_weights_back(model)
+    )
+    record_check(
+        checks,
+        "no_kept_first_capture_runs_eagerly",
+        lambda: test_a_first_capture_that_cannot_keep_runs_eagerly_on_the_stash(model),
     )
     return {"checks": checks}
 

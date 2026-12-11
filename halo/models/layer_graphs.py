@@ -2,7 +2,9 @@
 :func:`build_graphed_forward` with a key saying when a call is. Once three optimizer steps made the same calls, each
 layer's forward and backward are captured and replayed through one autograd function. As memory allows, a layer keeps
 the activations its forward wrote for its backward, or recomputes them from a graph that takes back the outputs its
-forward stashed (``halo/models/recompute_stash.py``), or replays its forward. ``HALO_LAYER_GRAPHS=0`` turns it off."""
+forward stashed (``halo/models/recompute_stash.py``), or replays its forward. Where the first layer's activations do not
+fit and the eager stash runs, no layer is captured: the eager stash holds more of the outputs a recompute reads than
+recompute graphs beside their pool. ``HALO_LAYER_GRAPHS=0`` turns it off."""
 
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ _GRAPHS_ATTR = "_halo_layer_graphs"
 STABLE_STEPS = 3
 # Share of the device the pool and the stashes leave free beyond the reserved peak of the eager steps the captures are
 # budgeted against, which a step replaying graphs can pass.
-HEADROOM_FRACTION = 0.04
+HEADROOM_FRACTION = 0.02
 
 
 def uses_layer_graphs() -> bool:
@@ -656,10 +658,21 @@ def _try_capture(layer, forward, key, hidden_states, args, kwargs, tensors, keep
     return graphs if session.fits() else session.memory_refusal()
 
 
+def _eager_stash_reason(detail: str) -> str | None:
+    """Why the layers run eagerly where the first capture cannot keep its activations, for ``detail``; ``None`` where
+    the eager stash is off or ``HALO_LAYER_GRAPHS_KEEP=0`` asks for recompute graphs."""
+    if not (uses_recompute_stash() and uses_kept_activations()):
+        return None
+    return (
+        f"the first capture's activations {detail}, and the eager stash holds more of the outputs a recompute reads "
+        "than recompute graphs beside their pool do"
+    )
+
+
 def _capture(layer, forward: Callable, key: Hashable, hidden_states, args, kwargs, tensors) -> _LayerGraphs | None:
     """The layer's graphs, or ``None`` when they do not fit beside the steady steps' peak, which closes captures. A
-    first capture whose kept activations do not fit is taken again on a fresh pool, recomputing, as every capture after
-    it does."""
+    first capture whose kept activations do not fit closes them too where the eager stash runs; otherwise it is taken
+    again on a fresh pool, recomputing, as every capture after it does."""
     session = _session
     if session.pool is None:
         session.peak = max(session.peak, torch.cuda.max_memory_reserved())
@@ -667,12 +680,18 @@ def _capture(layer, forward: Callable, key: Hashable, hidden_states, args, kwarg
         session.close(session.memory_refusal())
         return None
     session.ensure_stream(hidden_states)
-    keep = session.may_keep()
+    keep, first = session.may_keep(), not session.captured
+    if first and not keep and (reason := _eager_stash_reason("do not fit beside the steady steps' peak")):
+        session.close(reason)
+        return None
     graphs = _try_capture(layer, forward, key, hidden_states, args, kwargs, tensors, keep)
-    if isinstance(graphs, str) and keep and not session.captured:
-        session.keeping = False
+    if isinstance(graphs, str) and keep and first:
         session.pool, session.pool_bytes = None, 0
         torch.cuda.empty_cache()
+        if reason := _eager_stash_reason(f"did not fit ({graphs})"):
+            session.close(reason)
+            return None
+        session.keeping = False
         graphs = _try_capture(layer, forward, key, hidden_states, args, kwargs, tensors, keep=False)
     if isinstance(graphs, str):
         session.close(graphs)
