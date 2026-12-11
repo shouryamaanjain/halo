@@ -22,8 +22,10 @@ from transformers.utils.generic import can_return_tuple
 from halo.env import env_flag
 from halo.kernels.cross_entropy import (
     fused_cross_entropy_sum,
+    resolve_head_rows,
     softcapped_head_cross_entropy_sum,
     warm_fused_cross_entropy_kernels,
+    warm_softcapped_head_kernels,
 )
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_attention_kernels
@@ -63,6 +65,9 @@ UPSTREAM_GET_IMAGE_FEATURES = glimmer.MuseGlimmerModel.get_image_features
 UPSTREAM_NORMED_EMBEDDING_FORWARD = glimmer.MuseGlimmerTextNormedEmbedding.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# The fused head makes the hidden states' gradient in its forward, at the loss's 1/divisor scale. fp16's range
+# cannot hold it there, where a GradScaler's scale would have kept it in range, so an fp16 head stays eager.
+_FUSED_HEAD_DTYPES = (torch.bfloat16, torch.float32)
 _FORWARD_ATTR = "_halo_muse_glimmer_kernels"
 _GLU_ATTR = "_halo_glu_combine"
 # On a MuseGlimmerModel: whether its vision modules are parked; ``False`` once they came back, never to park again.
@@ -581,6 +586,9 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             if weight.is_cuda and weight.dtype in _SUPPORTED_DTYPES:
                 vocab = module.config.text_config.vocab_size
                 warm_fused_cross_entropy_kernels(weight.device, weight.dtype, vocab, LABEL_IGNORE_INDEX)
+                takes_head = type(weight) is nn.Parameter and weight.shape[0] == vocab
+                if uses_fused_head() and takes_head and weight.dtype in _FUSED_HEAD_DTYPES:
+                    warm_softcapped_head_kernels(weight)
                 # lookup_rows's distinct tokens, of a short and a long batch: torch's sort loads its kernels lazily.
                 for tokens in (16, 1 << 16):
                     torch.unique(torch.arange(tokens, device=weight.device), return_inverse=True)
@@ -608,15 +616,15 @@ def _shifted_targets(
     return shift_labels.reshape(-1).to(device=device, dtype=torch.long)
 
 
-def _reduced(
-    total: torch.Tensor, targets: torch.Tensor, ignore_index: int, num_items_in_batch: torch.Tensor | int | None
-) -> torch.Tensor:
-    """``ForCausalLMLoss``'s reduction of a summed cross-entropy: over ``num_items_in_batch``, else the targets scored."""
+def _loss_divisor(
+    targets: torch.Tensor, ignore_index: int, num_items_in_batch: torch.Tensor | int | None
+) -> torch.Tensor | int:
+    """What ``ForCausalLMLoss`` divides a summed cross-entropy by: ``num_items_in_batch``, else the targets scored."""
     if num_items_in_batch is None:
-        return total / (targets != ignore_index).sum()
+        return (targets != ignore_index).sum()
     if torch.is_tensor(num_items_in_batch):
-        num_items_in_batch = num_items_in_batch.to(total.device)
-    return total / num_items_in_batch
+        return num_items_in_batch.to(targets.device)
+    return num_items_in_batch
 
 
 def _causal_lm_loss(
@@ -649,7 +657,7 @@ def _causal_lm_loss(
         )
     targets = _shifted_targets(labels, shift_labels, ignore_index, logits.device)
     total = fused_cross_entropy_sum(logits.reshape(-1, vocab_size), targets, ignore_index)
-    return _reduced(total, targets, ignore_index, num_items_in_batch)
+    return total / _loss_divisor(targets, ignore_index, num_items_in_batch)
 
 
 def _vision_parameters(model: nn.Module) -> list[nn.Parameter]:
@@ -694,7 +702,7 @@ def _get_image_features(self, pixel_values: torch.Tensor, image_grid_thw: torch.
 def _takes_fused_head(model: nn.Module, labels: torch.Tensor | None, logits_to_keep) -> bool:
     """Whether a composite call takes its loss on ``softcapped_head_cross_entropy_sum``: a training call with labels
     that keeps every logit and the composite's own loss, over a frozen, hook-free, bias-free ``nn.Linear`` head on CUDA
-    as wide as the vocabulary, under no autocast but the head's dtype."""
+    in bf16 or fp32 as wide as the vocabulary, under no autocast but the head's dtype."""
     head, text = model.lm_head, model.config.text_config
     weight = head.weight
     return (
@@ -712,7 +720,7 @@ def _takes_fused_head(model: nn.Module, labels: torch.Tensor | None, logits_to_k
         and type(weight) is nn.Parameter
         and not weight.requires_grad
         and weight.is_cuda
-        and weight.dtype in _SUPPORTED_DTYPES
+        and weight.dtype in _FUSED_HEAD_DTYPES
         and not _has_hooks(head)
         and not _has_global_hooks()
         and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == weight.dtype)
@@ -777,6 +785,11 @@ def _composite_forward(
     }
     if not _takes_fused_head(self, labels, logits_to_keep):
         return UPSTREAM_COMPOSITE_FORWARD(self, **inputs, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    weight, text = self.lm_head.weight, self.config.text_config
+    targets = _shifted_targets(labels, kwargs.get("shift_labels"), ignore_index, weight.device)
+    # Read on the host before the layers run, where the device has little queued to finish first.
+    rows = resolve_head_rows(targets, ignore_index)
     outputs = self.model(**inputs, **kwargs)
     hidden = outputs.last_hidden_state
     fields = {
@@ -786,18 +799,18 @@ def _composite_forward(
         "image_outputs": outputs.image_outputs,
         "video_outputs": outputs.video_outputs,
     }
-    weight, text = self.lm_head.weight, self.config.text_config
     if type(hidden) is not torch.Tensor or hidden.dtype != weight.dtype or hidden.device != weight.device:
         # Upstream's head, over hidden states the fused head does not take.
         logits = MuseHeadTransform.transform(self.config).scale_logits(self.lm_head(hidden))
         loss = self.loss_function(logits, labels, text.vocab_size, **kwargs)
         return glimmer.MuseGlimmerCausalLMOutputWithPast(loss=loss, logits=logits, **fields)
-    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
-    targets = _shifted_targets(labels, kwargs.get("shift_labels"), ignore_index, hidden.device)
+    divisor = _loss_divisor(targets, ignore_index, kwargs.get("num_items_in_batch"))
+    # The gradient the division below sends the sum, as its backward computes it.
+    grad_scale = torch.ones((), device=hidden.device, dtype=torch.float32) / divisor
     total, hits = softcapped_head_cross_entropy_sum(
-        hidden, weight, targets, ignore_index, text.output_multiplier, text.final_logit_softcapping
+        hidden, weight, targets, ignore_index, text.output_multiplier, text.final_logit_softcapping, grad_scale, rows
     )
-    loss = _reduced(total, targets, ignore_index, kwargs.get("num_items_in_batch"))
+    loss = total / divisor
     accuracy = hits.sum() / (targets != ignore_index).sum().clamp(min=1)
     return MuseGlimmerFusedHeadOutput(loss=loss, logits=None, token_accuracy=accuracy, **fields)
 

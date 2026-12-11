@@ -3,8 +3,9 @@
 the gradient in bf16, fp16 and fp32, with ignored rows; NaN on a target off the vocabulary; one compile for the shifted
 labels' view; its memory against the eager form's; and Muse Glimmer's composite routing its loss through it as
 transformers' ``ForCausalLMLoss`` computes it, a missing label shift caught. The fused softcapped head against the eager
-head ahead of the kernel, bit for bit, with its argmax hits, its one plane and its single backward, alone and as the
-composite's head."""
+head ahead of the kernel, bit for bit, with its argmax hits, in chunks of rows holding one chunk's plane, its gradient
+made in the forward and scaled by the one that arrives, projecting only the rows it is given and NaN where they leave
+out a scored one, alone and as the composite's head, which projects its scored rows."""
 
 import copy
 import os
@@ -17,8 +18,10 @@ from transformers.loss.loss_utils import ForCausalLMLoss
 from halo.kernels import cross_entropy
 from halo.kernels.cross_entropy import (
     fused_cross_entropy_sum,
+    resolve_head_rows,
     softcapped_head_cross_entropy_sum,
     warm_fused_cross_entropy_kernels,
+    warm_softcapped_head_kernels,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.families import muse_glimmer as family
@@ -70,6 +73,23 @@ def _ulps_apart(got: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
     return (line(got) - line(want)).abs()
 
 
+def _assert_within_a_rounding(got: torch.Tensor, want: torch.Tensor) -> None:
+    """At most one place of their dtype apart, or 2^-17 of the largest value near zero: the same products summed in
+    fp32 in another order (a GEMM over another row count, split along its inner dimension or not), each rounded once.
+    A row given another row's gradient lands far outside it."""
+    got, want = got.float(), want.float()
+    bound = 2**-7 * want.abs() + 2**-17 * want.abs().max()
+    outside = int(((got - want).abs() > bound).sum())
+    assert outside == 0, f"{outside} of {got.numel()} gradient elements lie past a rounding of the eager head's"
+
+
+def _fwd_launch_rows(launches: mock.MagicMock) -> list[int]:
+    """The row count of each launch of the forward kernel a ``launch`` mock saw."""
+    return [
+        call.args[1][0] for call in launches.call_args_list if call.args[0] is cross_entropy._cross_entropy_fwd_kernel
+    ]
+
+
 def _head_inputs(dtype: torch.dtype, rows: int = 600, seed: int = 0) -> tuple[torch.Tensor, ...]:
     """Hidden states ``[2, rows / 2, HEAD_WIDTH]``, a frozen head at the vocabulary and targets. The head's
     ``TIED_COLUMNS`` are one row of weights, every third hidden state points along it so the tie is its argmax, a sixth
@@ -96,9 +116,17 @@ def _eager_head(
 
 
 def _fused_head(
-    hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    scale: float = 1.0,
+    rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return softcapped_head_cross_entropy_sum(hidden, weight, targets, LABEL_IGNORE_INDEX, LOGIT_SCALE, SOFTCAP)
+    """The fused head, its gradient made for a sum backpropagated at ``scale``."""
+    grad_scale = torch.tensor(scale, device="cuda", dtype=torch.float32)
+    return softcapped_head_cross_entropy_sum(
+        hidden, weight, targets, LABEL_IGNORE_INDEX, LOGIT_SCALE, SOFTCAP, grad_scale, rows
+    )
 
 
 def test_matches_eager(dtype: torch.dtype) -> None:
@@ -154,7 +182,13 @@ def test_one_compile_serves_the_shifted_labels() -> None:
     _kernel(logits.detach().requires_grad_(), shifted).backward(torch.ones(3, device="cuda")[1])
     hidden, weight, _ = _head_inputs(torch.bfloat16, rows=64)
     total, _ = softcapped_head_cross_entropy_sum(
-        hidden.requires_grad_(), weight, shifted, LABEL_IGNORE_INDEX, LOGIT_SCALE, SOFTCAP
+        hidden.requires_grad_(),
+        weight,
+        shifted,
+        LABEL_IGNORE_INDEX,
+        LOGIT_SCALE,
+        SOFTCAP,
+        torch.ones(3, device="cuda")[1],
     )
     total.backward(torch.ones(3, device="cuda")[1])
     assert [_compiled_binaries(kernel) for kernel in kernels] == warm, "the shifted labels compiled a new binary"
@@ -196,7 +230,7 @@ def test_softcapped_head_is_the_eager_head(dtype: torch.dtype, autocast: bool) -
         return total.detach(), leaf.grad, extra
 
     want_total, want_grad, logits = run(_eager_head)
-    got_total, got_grad, hits = run(_fused_head)
+    got_total, got_grad, hits = run(lambda *args: _fused_head(*args, scale=scale))
     assert got_total.dtype == torch.float32 and got_grad.dtype == dtype and hits.dtype == torch.int32
     assert torch.equal(got_total, want_total), (got_total.item(), want_total.item())
     differ = int((got_grad != want_grad).sum())
@@ -211,11 +245,12 @@ def test_softcapped_head_is_the_eager_head(dtype: torch.dtype, autocast: bool) -
     )
 
 
-def test_softcapped_head_holds_one_plane() -> None:
-    """Forward and backward add the projection's output plane and little else, where the eager head holds three: the
-    tanh's output, the capped logits and, in the backward, their gradient."""
-    hidden, weight, targets = _head_inputs(torch.bfloat16, rows=2048)
+def test_softcapped_head_holds_one_chunks_plane() -> None:
+    """Forward and backward add the plane of one chunk of rows and little else, where the eager head holds three planes
+    of every row: the tanh's output, the capped logits and, in the backward, their gradient."""
+    hidden, weight, targets = _head_inputs(torch.bfloat16, rows=4 * cross_entropy._HEAD_CHUNK_ROWS)
     plane = targets.numel() * VOCAB * torch.bfloat16.itemsize
+    chunk_plane = cross_entropy._HEAD_CHUNK_ROWS * VOCAB * torch.bfloat16.itemsize
 
     def peak(head) -> int:
         leaf = hidden.detach().requires_grad_()
@@ -230,20 +265,129 @@ def test_softcapped_head_holds_one_plane() -> None:
     assert eager >= 2.9 * plane, (
         f"the eager head peaked {eager / plane:.2f} planes over its input, under the control's 2.9"
     )
-    assert fused <= 1.05 * plane, f"the fused head peaked {fused / plane:.2f} planes over its input"
+    assert fused <= 1.05 * chunk_plane, f"the fused head peaked {fused / chunk_plane:.2f} chunk planes over its input"
 
 
-def test_softcapped_head_refuses_a_second_backward() -> None:
-    """The first backward writes over the plane the second would read, so the second raises."""
+def test_head_warm_up_takes_a_weight_that_requires_grad() -> None:
+    """The family warms the head at load, before training freezes it, so the warm-up takes a weight that requires grad
+    and leaves it no gradient."""
+    weight = torch.nn.Parameter(torch.randn(1000, 64, device="cuda", dtype=torch.bfloat16))
+    warm_softcapped_head_kernels(weight)
+    assert weight.grad is None, "the warm-up left the weight a gradient"
+
+
+def test_head_chunks_take_the_warmed_row_counts() -> None:
+    """Every multiple of the row quantum from the fewest rows ``resolve_head_rows`` asks for splits into chunks that are
+    each a multiple of the quantum from that fewest up to the chunk's most rows: the counts the warm-up loads the
+    products' kernels for, none under the counts where cuBLAS splits the gradient's GEMM."""
+    quantum, fewest, most = (
+        cross_entropy._HEAD_ROW_QUANTUM,
+        cross_entropy._HEAD_MIN_CHUNK_ROWS,
+        cross_entropy._HEAD_CHUNK_ROWS,
+    )
+    warmed = set(range(fewest, most + 1, quantum))
+    for rows in range(fewest, 1 << 16, quantum):
+        chunks = cross_entropy._head_chunks(rows)
+        assert [start for start, _ in chunks] == [0, *(stop for _, stop in chunks[:-1])] and chunks[-1][1] == rows
+        sizes = {stop - start for start, stop in chunks}
+        assert sizes <= warmed, (rows, sorted(sizes))
+
+
+def test_softcapped_head_chunks_are_the_eager_head() -> None:
+    """2,860 rows in chunks of at most 1,024 take three, of 4, 4 and 3 quanta of 256 rows, the 44 rows past the last
+    quantum joining the last: the eager head's sum and hits bit for bit, and its gradient within a rounding, since cuBLAS
+    may split a chunk's product along the vocabulary where the whole one's is not."""
+    hidden, weight, targets = _head_inputs(torch.bfloat16, rows=2860)
+    leaf = hidden.detach().requires_grad_()
+    want_total, logits = _eager_head(leaf, weight, targets)
+    want_total.backward()
+    want_grad, leaf.grad = leaf.grad, None
+    with (
+        mock.patch.object(cross_entropy, "_HEAD_CHUNK_ROWS", 1024),
+        mock.patch.object(cross_entropy, "_HEAD_ROW_QUANTUM", 256),
+        mock.patch.object(cross_entropy, "launch", wraps=cross_entropy.launch) as launches,
+    ):
+        got_total, hits = _fused_head(leaf, weight, targets)
+    got_total.backward()
+    chunks = _fwd_launch_rows(launches)
+    assert chunks == [1024, 1024, 812], chunks
+    assert torch.equal(got_total, want_total), (got_total.item(), want_total.item())
+    assert torch.equal(hits.bool(), (logits.argmax(-1) == targets) & (targets != LABEL_IGNORE_INDEX))
+    _assert_within_a_rounding(leaf.grad, want_grad)
+
+
+def test_softcapped_head_scales_its_gradient_in_the_backward() -> None:
+    """The gradient the forward makes for its scale is the eager head's at that scale, bit for bit, and a backward at
+    another scale gets it times their ratio, a second backward through the graph too."""
     hidden, weight, targets = _head_inputs(torch.bfloat16, rows=64)
-    total, _ = _fused_head(hidden.requires_grad_(), weight, targets)
-    total.backward(retain_graph=True)
-    try:
-        total.backward()
-    except RuntimeError as error:
-        assert "second backward" in str(error), error
-    else:
-        raise AssertionError("a second backward through the fused head ran")
+    leaf = hidden.detach().requires_grad_()
+    eager_total, _ = _eager_head(leaf, weight, targets)
+    (eager_total * 0.5).backward()
+    want, leaf.grad = leaf.grad, None
+    total, _ = _fused_head(leaf, weight, targets, scale=0.5)
+    (total * 0.5).backward(retain_graph=True)
+    assert torch.equal(leaf.grad, want), "the gradient made for the sum's scale is not the eager head's"
+    leaf.grad = None
+    (total * 1.5).backward()
+    assert torch.equal(leaf.grad, want * 3), "a backward at 3x the made gradient's scale got another gradient"
+
+
+def test_softcapped_head_projects_only_its_rows() -> None:
+    """``resolve_head_rows`` picks the scored rows in order, then the first unscored ones up to a multiple of the row
+    quantum and at least a chunk's fewest rows, and none where that is every row. Given them, the head projects those
+    rows alone and gives the eager head's sum and hits on every row bit for bit, a zero gradient on the others and the
+    eager gradient within a rounding; an index leaving out a scored row makes the sum and the gradient NaN."""
+    quantum, fewest = cross_entropy._HEAD_ROW_QUANTUM, cross_entropy._HEAD_MIN_CHUNK_ROWS
+    hidden, weight, targets = _head_inputs(torch.bfloat16, rows=4 * quantum + 2 * fewest)
+    targets[: 4 * quantum + 40] = LABEL_IGNORE_INDEX
+    rows = resolve_head_rows(targets, LABEL_IGNORE_INDEX)
+    scored = targets != LABEL_IGNORE_INDEX
+    picked = scored.nonzero().squeeze(1)
+    padded = -(-picked.numel() // quantum) * quantum
+    assert fewest < padded < targets.numel(), (fewest, padded, targets.numel())
+    assert rows is not None and rows.numel() == padded and torch.equal(rows[: picked.numel()], picked)
+    assert torch.equal(rows[picked.numel() :], torch.arange(rows.numel() - picked.numel(), device="cuda"))
+    assert resolve_head_rows(torch.zeros_like(targets), LABEL_IGNORE_INDEX) is None
+    few = torch.full_like(targets, LABEL_IGNORE_INDEX)
+    few[-5:] = 1
+    assert resolve_head_rows(few, LABEL_IGNORE_INDEX).numel() == fewest
+    leaf = hidden.detach().requires_grad_()
+    want_total, logits = _eager_head(leaf, weight, targets)
+    want_total.backward()
+    want_grad, leaf.grad = leaf.grad, None
+    with mock.patch.object(cross_entropy, "launch", wraps=cross_entropy.launch) as launches:
+        got_total, hits = _fused_head(leaf, weight, targets, rows=rows)
+    got_total.backward()
+    assert sum(_fwd_launch_rows(launches)) == rows.numel(), _fwd_launch_rows(launches)
+    assert torch.equal(got_total, want_total), (got_total.item(), want_total.item())
+    assert torch.equal(hits.bool(), (logits.argmax(-1) == targets) & scored)
+    unprojected = torch.ones_like(scored)
+    unprojected[rows] = False
+    assert torch.count_nonzero(leaf.grad.view(-1, HEAD_WIDTH)[unprojected]) == 0
+    _assert_within_a_rounding(leaf.grad, want_grad)
+    leaf = hidden.detach().requires_grad_()
+    short, _ = _fused_head(leaf, weight, targets, rows=rows[1:])
+    short.backward()
+    assert short.isnan() and leaf.grad.isnan().all(), (short.item(), int(leaf.grad.isnan().sum()))
+
+
+def test_a_zero_divisor_gives_the_eager_heads_zero_gradient() -> None:
+    """Every target ignored and the sum divided by 0, as a step with no scored target divides it: the fused head under
+    the infinite scale that divisor makes gives the hidden states the eager head's gradient of zeros, not NaN, and
+    both heads a NaN loss."""
+    hidden, weight, targets = _head_inputs(torch.bfloat16, rows=64)
+    targets.fill_(LABEL_IGNORE_INDEX)
+    results = []
+    for head in (_eager_head, lambda *args: _fused_head(*args, scale=float("inf"))):
+        leaf = hidden.detach().requires_grad_()
+        total, _ = head(leaf, weight, targets)
+        loss = total / 0
+        loss.backward()
+        results.append((loss.detach(), leaf.grad))
+    (eager_loss, eager_grad), (fused_loss, fused_grad) = results
+    assert eager_loss.isnan() and fused_loss.isnan(), (eager_loss.item(), fused_loss.item())
+    assert torch.count_nonzero(eager_grad) == 0, "the eager head's gradient is not zero"
+    assert torch.equal(fused_grad, eager_grad), f"{int(fused_grad.isnan().sum())} NaN elements of the fused gradient"
 
 
 def test_glimmer_loss_is_transformers(model) -> None:
@@ -308,6 +452,56 @@ def test_glimmer_fused_head_is_the_eager_head(model) -> None:
     torch.testing.assert_close(fused.token_accuracy, hits / scored.sum(), rtol=0, atol=0)
 
 
+def test_an_fp16_head_stays_eager(model) -> None:
+    """The composite's fp16 head keeps the eager head, whose gradient a GradScaler's scale holds in fp16's range, where
+    the fused head would make it in its forward at the loss's 1/divisor scale; a bf16 or fp32 head takes the fused
+    head."""
+    labels = torch.zeros(1, 8, dtype=torch.long, device="cuda")
+    taken = {}
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        copied = copy.deepcopy(model).to(dtype)
+        copied.lm_head.weight.requires_grad_(False)
+        taken[dtype] = family._takes_fused_head(copied, labels, 0)
+    assert taken == {torch.float16: False, torch.bfloat16: True, torch.float32: True}, taken
+
+
+def test_glimmer_fused_head_projects_its_scored_rows(model) -> None:
+    """Under a row quantum and chunks below the call's rows, the composite's head projects the scored rows padded to
+    the quantum, a chunk at a time: the eager head's loss bit for bit and every parameter's gradient within 1% of it,
+    where a row given another row's gradient would land far off."""
+    model = copy.deepcopy(model)
+    model.lm_head.weight.requires_grad_(False)
+    vocab = model.config.text_config.vocab_size
+    tokens = torch.randint(vocab, (2, 96), generator=torch.Generator().manual_seed(4)).cuda()
+    labels = tokens.clone()
+    # 66 scored targets a row, 132 in all: 160 rows at a quantum of 32, in chunks of 64, 64 and 32.
+    labels[:, :30] = LABEL_IGNORE_INDEX
+    run = {}
+    for fused in ("1", "0"):
+        model.zero_grad(set_to_none=True)
+        torch.manual_seed(3)
+        with (
+            mock.patch.dict(os.environ, {"HALO_MUSE_GLIMMER_FUSED_HEAD": fused}),
+            mock.patch.object(cross_entropy, "_HEAD_ROW_QUANTUM", 32),
+            mock.patch.object(cross_entropy, "_HEAD_CHUNK_ROWS", 64),
+            mock.patch.object(cross_entropy, "_HEAD_MIN_CHUNK_ROWS", 48),
+            mock.patch.object(cross_entropy, "launch", wraps=cross_entropy.launch) as launches,
+        ):
+            out = model(input_ids=tokens, labels=labels, use_cache=False)
+        out.loss.backward()
+        grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+        run[fused] = (out.loss.detach(), grads, _fwd_launch_rows(launches))
+    (fused_loss, fused_grads, fused_rows), (eager_loss, eager_grads, _) = run["1"], run["0"]
+    assert fused_rows == [64, 64, 32], fused_rows
+    assert torch.equal(fused_loss, eager_loss), (fused_loss.item(), eager_loss.item())
+    assert fused_grads.keys() == eager_grads.keys()
+    off = {
+        name: ((grad.float() - eager_grads[name].float()).norm() / eager_grads[name].float().norm()).item()
+        for name, grad in fused_grads.items()
+    }
+    assert max(off.values()) < 0.01, sorted(off.items(), key=lambda item: -item[1])[:3]
+
+
 @gpu_test_main(exact_world_size=1, prefix="cross_entropy", partial_state=False)
 def run(ctx) -> dict:
     family.apply_muse_glimmer_patches()
@@ -327,12 +521,25 @@ def run(ctx) -> dict:
     ):
         name = f"softcapped_head_is_eager_{str(dtype).removeprefix('torch.')}{'_autocast' if autocast else ''}"
         record_check(checks, name, lambda d=dtype, a=autocast: test_softcapped_head_is_the_eager_head(d, a))
-    record_check(checks, "softcapped_head_holds_one_plane", test_softcapped_head_holds_one_plane)
-    record_check(checks, "softcapped_head_refuses_second_backward", test_softcapped_head_refuses_a_second_backward)
+    record_check(checks, "softcapped_head_holds_one_chunks_plane", test_softcapped_head_holds_one_chunks_plane)
+    record_check(checks, "head_warm_up_takes_trainable_weight", test_head_warm_up_takes_a_weight_that_requires_grad)
+    record_check(checks, "head_chunks_take_warmed_row_counts", test_head_chunks_take_the_warmed_row_counts)
+    record_check(checks, "softcapped_head_chunks_are_eager", test_softcapped_head_chunks_are_the_eager_head)
+    record_check(
+        checks, "softcapped_head_scales_its_gradient", test_softcapped_head_scales_its_gradient_in_the_backward
+    )
+    record_check(checks, "softcapped_head_projects_its_rows", test_softcapped_head_projects_only_its_rows)
+    record_check(checks, "zero_divisor_gives_zero_gradient", test_a_zero_divisor_gives_the_eager_heads_zero_gradient)
     torch.manual_seed(0)
     model = TINY_MUSE_GLIMMER_FAMILY.build({}).to("cuda", torch.bfloat16).train()
     record_check(checks, "glimmer_loss_is_transformers", lambda: test_glimmer_loss_is_transformers(model))
     record_check(checks, "glimmer_fused_head_is_eager", lambda: test_glimmer_fused_head_is_the_eager_head(model))
+    record_check(checks, "glimmer_fp16_head_stays_eager", lambda: test_an_fp16_head_stays_eager(model))
+    record_check(
+        checks,
+        "glimmer_fused_head_projects_scored_rows",
+        lambda: test_glimmer_fused_head_projects_its_scored_rows(model),
+    )
     return {"checks": checks}
 
 

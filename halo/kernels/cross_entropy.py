@@ -1,10 +1,12 @@
 """A Triton cross-entropy summed over a plane of logits in their own dtype, the value ``F.cross_entropy`` takes on their
 fp32 upcast with ``reduction="sum"``, alone or fused with a causal-LM head's projection, logit scale and tanh softcap.
 Each row's log-softmax is torch's, ``(x - max) - log(sum(exp(x - max)))`` in fp32, and the gradient rounds where the
-eager backward rounds. No fp32 plane is held, and the fused head holds one plane of its dtype, the softcap's tanh,
-which its backward overwrites with the head output's gradient."""
+eager backward rounds. No fp32 plane is held, and the fused head holds one chunk of rows of a plane of its dtype at a
+time, making the hidden states' gradient in its forward."""
 
 from __future__ import annotations
+
+import itertools
 
 import torch
 import triton
@@ -17,6 +19,16 @@ from halo.kernels.triton_launch import launch
 # Columns a program streams per iteration (forward) or writes (backward).
 _FORWARD_BLOCK = 4096
 _BACKWARD_BLOCK = 4096
+# The most rows the fused head projects at a time, so the most rows of the logits plane it holds.
+_HEAD_CHUNK_ROWS = 1536
+# The head splits its rows into chunks of whole multiples of this many, and resolve_head_rows pads the scored rows to
+# one, so a chunk takes one of the few row counts warm_softcapped_head_kernels loads the products' kernels for.
+_HEAD_ROW_QUANTUM = 256
+# The fewest rows resolve_head_rows asks for, and the fewest a chunk of a multiple of the quantum takes, since the
+# chunks split at most _HEAD_CHUNK_ROWS rows as evenly as whole quanta allow: at some counts under 640 rows at the
+# release's shapes, cuBLAS splits the vocabulary of the hidden states' gradient GEMM, which sums it in another order than
+# the whole plane's GEMM does.
+_HEAD_MIN_CHUNK_ROWS = 768
 # The smallest normal fp32: libdevice's tanh flushes an input below it to zero, where torch's returns the input.
 _SMALLEST_NORMAL = tl.constexpr(1.1754943508222875e-38)
 
@@ -223,78 +235,101 @@ class _CrossEntropySum(torch.autograd.Function):
         return grad, None, None
 
 
+def _head_chunks(rows: int) -> list[tuple[int, int]]:
+    """``(start, stop)`` spans over ``rows``: the fewest of at most ``_HEAD_CHUNK_ROWS`` rows, as even as whole
+    ``_HEAD_ROW_QUANTUM``s allow, with any rows past the last whole quantum in the last span."""
+    count = max(1, triton.cdiv(rows, _HEAD_CHUNK_ROWS))
+    quanta = rows // _HEAD_ROW_QUANTUM
+    sizes = [(quanta // count + (index < quanta % count)) * _HEAD_ROW_QUANTUM for index in range(count)]
+    sizes[-1] += rows - sum(sizes)
+    stops = list(itertools.accumulate(sizes))
+    return list(zip([0, *stops[:-1]], stops, strict=True))
+
+
 class _SoftcappedHeadCrossEntropySum(torch.autograd.Function):
-    """The head's projection, logit scale, softcap and cross-entropy. The projection's output plane is the only one
-    held: the forward writes the softcap's tanh over it and the backward the projection output's gradient."""
+    """The head's projection, logit scale, softcap and cross-entropy of ``rows`` of the hidden states, every row without
+    them, a chunk of rows at a time. The forward also makes the hidden states' gradient, for ``grad_scale``, the
+    gradient the caller's loss sends the sum, so it holds one chunk's plane and keeps none for the backward."""
 
     @staticmethod
-    def forward(ctx, hidden, weight, targets, ignore_index: int, logit_scale: float, softcap: float):
-        rows = targets.numel()
-        # F.linear's own product on a contiguous input: the same mm, so the same logits.
-        raw = torch.mm(hidden.reshape(rows, hidden.shape[-1]), weight.t())
-        row_max = torch.empty(rows, device=raw.device, dtype=torch.float32)
-        logsum = torch.empty_like(row_max)
-        losses = torch.empty_like(row_max)
-        hits = torch.empty(rows, device=raw.device, dtype=torch.int32)
-        launch(
-            _cross_entropy_fwd_kernel,
-            (rows,),
-            raw,
-            targets,
-            row_max,
-            logsum,
-            losses,
-            hits,
-            raw.stride(0),
-            raw.shape[1],
-            logit_scale,
-            1.0 / softcap,
-            softcap,
-            IGNORE_INDEX=ignore_index,
-            SOFTCAP=True,
-            BLOCK=_FORWARD_BLOCK,
-            num_warps=8,
-        )
-        ctx.save_for_backward(raw, targets, row_max, logsum)
-        ctx.weight, ctx.hidden_shape = weight, hidden.shape
-        ctx.scalars = (ignore_index, logit_scale, softcap)
-        ctx.overwritten = False
+    def forward(ctx, hidden, weight, targets, rows, grad_scale, ignore_index: int, logit_scale: float, softcap: float):
+        count = targets.numel()
+        flat = hidden.reshape(count, hidden.shape[-1])
+        chunks = _head_chunks(count if rows is None else rows.numel())
+        chunk, vocab = max(stop - start for start, stop in chunks), weight.shape[0]
+        plane = torch.empty(chunk, vocab, device=flat.device, dtype=flat.dtype)
+        row_max = torch.empty(chunk, device=flat.device, dtype=torch.float32)
+        logsum, chunk_losses = torch.empty_like(row_max), torch.empty_like(row_max)
+        chunk_hits = torch.empty(chunk, device=flat.device, dtype=torch.int32)
+        losses = torch.zeros(count, device=flat.device, dtype=torch.float32)
+        hits = torch.zeros(count, device=flat.device, dtype=torch.int32)
+        grad = torch.empty_like(flat) if rows is None else torch.zeros_like(flat)
+        for start, stop in chunks:
+            index = slice(start, stop) if rows is None else rows[start:stop]
+            chunk_targets = targets[index]
+            # F.linear's own product on a contiguous input: the same mm, so the same logits.
+            raw = torch.mm(flat[index], weight.t(), out=plane[: stop - start])
+            outputs = (row_max, logsum, chunk_losses, chunk_hits, raw.stride(0), vocab, logit_scale, 1.0 / softcap)
+            launch(
+                _cross_entropy_fwd_kernel,
+                (stop - start,),
+                raw,
+                chunk_targets,
+                *outputs,
+                softcap,
+                IGNORE_INDEX=ignore_index,
+                SOFTCAP=True,
+                BLOCK=_FORWARD_BLOCK,
+                num_warps=8,
+            )
+            # The gradient of the head's outputs over their plane, then the GEMM of the hidden states' gradient.
+            launch(
+                _cross_entropy_bwd_kernel,
+                (stop - start, triton.cdiv(vocab, _BACKWARD_BLOCK)),
+                raw,
+                chunk_targets,
+                row_max,
+                logsum,
+                grad_scale,
+                raw,
+                raw.stride(0),
+                vocab,
+                logit_scale,
+                1.0 / softcap,
+                softcap,
+                IGNORE_INDEX=ignore_index,
+                SOFTCAP=True,
+                BLOCK=_BACKWARD_BLOCK,
+                num_warps=8,
+            )
+            losses[index] = chunk_losses[: stop - start]
+            hits[index] = chunk_hits[: stop - start]
+            if rows is None:
+                torch.mm(raw, weight, out=grad[index])
+            else:
+                grad.index_copy_(0, index, torch.mm(raw, weight))
+        # Summed over every row in order, as the projection of every row sums.
+        total = losses.sum()
+        complete = None
+        if rows is not None:
+            # A scored row the index left out would drop its term unseen: the sum and the gradient turn NaN instead.
+            complete = (targets != ignore_index).sum() == (targets[rows] != ignore_index).sum()
+            total = torch.where(complete, total, float("nan"))
+        ctx.save_for_backward(grad, grad_scale, complete)
+        ctx.hidden_shape = hidden.shape
         ctx.mark_non_differentiable(hits)
-        return losses.sum(), hits
+        return total, hits
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_total, _grad_hits):
-        if ctx.overwritten:
-            raise RuntimeError(
-                "A second backward reached the fused softcapped head, whose first backward wrote its gradient over the "
-                "plane it saved. HALO_MUSE_GLIMMER_FUSED_HEAD=0 runs the head eagerly for a graph backpropagated twice."
-            )
-        raw, targets, row_max, logsum = ctx.saved_tensors
-        ctx.overwritten = True
-        rows, vocab = raw.shape
-        ignore_index, logit_scale, softcap = ctx.scalars
-        launch(
-            _cross_entropy_bwd_kernel,
-            (rows, triton.cdiv(vocab, _BACKWARD_BLOCK)),
-            raw,
-            targets,
-            row_max,
-            logsum,
-            grad_total.contiguous(),
-            raw,
-            raw.stride(0),
-            vocab,
-            logit_scale,
-            1.0 / softcap,
-            softcap,
-            IGNORE_INDEX=ignore_index,
-            SOFTCAP=True,
-            BLOCK=_BACKWARD_BLOCK,
-            num_warps=8,
-        )
-        # F.linear's backward of its input: the same mm.
-        return torch.mm(raw, ctx.weight).view(ctx.hidden_shape), None, None, None, None, None
+        grad, grad_scale, complete = ctx.saved_tensors
+        # The forward's gradient as it is where the sum receives the gradient it was made for: x * 1.0 is x. A divisor
+        # of 0 makes both infinite over a gradient of ignored rows only, which the eager head's backward leaves 0.
+        ratio = torch.where(grad_scale.isfinite(), grad_total / grad_scale, 0.0)
+        if complete is not None:
+            ratio = torch.where(complete, ratio, float("nan"))
+        return (grad * ratio).view(ctx.hidden_shape), None, None, None, None, None, None, None
 
 
 def fused_cross_entropy_sum(logits: torch.Tensor, targets: torch.Tensor, ignore_index: int) -> torch.Tensor:
@@ -311,6 +346,20 @@ def fused_cross_entropy_sum(logits: torch.Tensor, targets: torch.Tensor, ignore_
     return _CrossEntropySum.apply(logits, targets.contiguous(), ignore_index)
 
 
+def resolve_head_rows(targets: torch.Tensor, ignore_index: int) -> torch.Tensor | None:
+    """The rows of flat ``targets`` for :func:`softcapped_head_cross_entropy_sum` to project, as an int64 index: those
+    scored, in order, then the first unscored ones up to a multiple of ``_HEAD_ROW_QUANTUM`` rows and at least
+    ``_HEAD_MIN_CHUNK_ROWS``; ``None`` where that takes every row. Reads the count of scored rows on the host."""
+    unscored = targets == ignore_index
+    scored = targets.numel() - int(unscored.sum())
+    padded = max(triton.cdiv(scored, _HEAD_ROW_QUANTUM) * _HEAD_ROW_QUANTUM, _HEAD_MIN_CHUNK_ROWS)
+    rows = min(padded, targets.numel())
+    if rows == targets.numel():
+        return None
+    # A stable sort keeps the scored rows, and the unscored ones after them, in order.
+    return torch.sort(unscored.to(torch.uint8), stable=True).indices[:rows]
+
+
 def softcapped_head_cross_entropy_sum(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -318,13 +367,19 @@ def softcapped_head_cross_entropy_sum(
     ignore_index: int,
     logit_scale: float,
     softcap: float,
+    grad_scale: torch.Tensor,
+    rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`fused_cross_entropy_sum` of ``softcap * tanh(F.linear(hidden, weight) * logit_scale / softcap)``, each
-    elementwise op and its gradient rounded where torch's eager ops round, so the sum and ``hidden``'s gradient are
-    those of the eager head ahead of :func:`fused_cross_entropy_sum`, bit for bit; and, a row, whether the logits'
-    argmax is its target (``int32``, 0 for an ignored row). ``weight`` is a frozen ``[vocab, hidden]`` tensor in
-    ``hidden``'s dtype on its CUDA device, ``targets`` one int64 a row of ``hidden``, and the graph is backpropagated
-    once."""
+    elementwise op and its gradient rounded where torch's eager ops round, and, a row, whether the logits' argmax is its
+    target (``int32``, 0 for an ignored row). The forward makes ``hidden``'s gradient for ``grad_scale``, a 0-dim fp32
+    tensor holding the gradient the caller's loss sends the sum, and the backward scales it by the gradient that arrives
+    over ``grad_scale``. Where the two agree, the sum and the gradient are those of the eager head ahead of
+    :func:`fused_cross_entropy_sum`, bit for bit, the products running on the same kernels; an infinite ``grad_scale``,
+    which a divisor of 0 makes, gives a gradient of 0, as the eager head's does. ``rows``, an int64 index such as
+    :func:`resolve_head_rows` returns, limits the projection to those rows; a scored row left out of it makes the sum and
+    the gradient NaN. ``weight`` is a frozen ``[vocab, hidden]`` tensor in ``hidden``'s dtype on its CUDA device, and
+    ``targets`` one int64 a row of ``hidden``."""
     if (
         weight.dim() != 2
         or hidden.shape[-1] != weight.shape[1]
@@ -333,15 +388,22 @@ def softcapped_head_cross_entropy_sum(
         or targets.numel() * hidden.shape[-1] != hidden.numel()
         or targets.dtype != torch.long
         or not softcap > 0
+        or grad_scale.shape != ()
+        or grad_scale.dtype != torch.float32
+        or grad_scale.device != hidden.device
+        or (rows is not None and (rows.dim() != 1 or rows.dtype != torch.long or rows.device != hidden.device))
     ):
         raise ValueError(
             f"softcapped_head_cross_entropy_sum takes hidden states [..., hidden], a frozen [vocab, hidden] weight in "
-            f"their dtype, one int64 target a row and a positive softcap, got hidden {tuple(hidden.shape)} "
-            f"{hidden.dtype}, weight {tuple(weight.shape)} {weight.dtype} (requires_grad={weight.requires_grad}), "
-            f"targets {tuple(targets.shape)} {targets.dtype} and softcap {softcap}"
+            f"their dtype, one int64 target a row, a positive softcap, a 0-dim fp32 grad_scale on their device and "
+            f"rows as None or a 1-D int64 index there, got hidden {tuple(hidden.shape)} {hidden.dtype}, weight "
+            f"{tuple(weight.shape)} {weight.dtype} (requires_grad={weight.requires_grad}), targets "
+            f"{tuple(targets.shape)} {targets.dtype}, softcap {softcap}, grad_scale {tuple(grad_scale.shape)} "
+            f"{grad_scale.dtype} on {grad_scale.device} and rows "
+            f"{None if rows is None else (tuple(rows.shape), rows.dtype, rows.device)}"
         )
     return _SoftcappedHeadCrossEntropySum.apply(
-        hidden, weight, targets.reshape(-1).contiguous(), ignore_index, logit_scale, softcap
+        hidden, weight, targets.reshape(-1).contiguous(), rows, grad_scale, ignore_index, logit_scale, softcap
     )
 
 
@@ -353,5 +415,24 @@ def warm_fused_cross_entropy_kernels(device: torch.device, dtype: torch.dtype, v
     fused_cross_entropy_sum(logits, targets, ignore_index).backward()
     hidden = torch.zeros(2, 16, device=device, dtype=dtype, requires_grad=True)
     weight = torch.zeros(vocab, 16, device=device, dtype=dtype)
-    total, _ = softcapped_head_cross_entropy_sum(hidden, weight, targets, ignore_index, 1.0, 1.0)
+    one = torch.ones((), device=device, dtype=torch.float32)
+    total, _ = softcapped_head_cross_entropy_sum(hidden, weight, targets, ignore_index, 1.0, 1.0, one)
     total.backward()
+
+
+@torch.no_grad()
+def warm_softcapped_head_kernels(weight: torch.Tensor) -> None:
+    """Load the kernels of the fused head's two products over ``weight`` ``[vocab, hidden]`` at each row count a chunk
+    takes over a multiple of ``_HEAD_ROW_QUANTUM`` rows, since cuBLAS picks a kernel by the row count, and of
+    :func:`resolve_head_rows`'s sort over a short and a long batch. Without autograd: a weight still requires grad at
+    load, before training freezes it, and a product into ``out`` refuses one that does. Rank-local."""
+    vocab, width = weight.shape
+    counts = range(_HEAD_MIN_CHUNK_ROWS, _HEAD_CHUNK_ROWS + 1, _HEAD_ROW_QUANTUM)
+    plane = torch.zeros(counts[-1], vocab, device=weight.device, dtype=weight.dtype)
+    hidden = torch.zeros(counts[-1], width, device=weight.device, dtype=weight.dtype)
+    for rows in counts:
+        torch.mm(hidden[:rows], weight.t(), out=plane[:rows])
+        torch.mm(plane[:rows], weight)
+    # Every target ignored, so the index takes a sort: torch sorts a short row and a long one on different kernels.
+    for rows in (1024, 1 << 16):
+        resolve_head_rows(torch.full((rows,), -1, device=weight.device, dtype=torch.long), -1)
