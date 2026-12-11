@@ -870,17 +870,24 @@ def _takes_fused_head(model: nn.Module, labels: torch.Tensor | None, logits_to_k
     )
 
 
-def _flash_mask_mapping(text_config, attention_mask: torch.Tensor | None, cache) -> dict | None:
-    """With Halo's kernels on, the masks upstream's text model builds for a call handed no mask and no cache under a
-    flash backend: no mask for any layer type. Handed in, they spare it the check for packed rows each mask type runs,
-    a host read whose answer a flash backend's mask ignores. ``None`` for any other call."""
+def _flash_mask_mapping(
+    text_config, attention_mask: torch.Tensor | None, cache, tokens: torch.Size | None
+) -> dict | None:
+    """With Halo's kernels on, the masks upstream's text model builds for a call with no cache under a flash backend,
+    handed no mask or a mask of its ``tokens`` shape that hides none of them: no mask for any layer type. Handed in,
+    they spare the text model building each mask type, each a host read whose answer a flash backend's mask ignores:
+    without a mask the check for packed rows, with one whether it hides a token, which this call reads once. ``None``
+    for any other call."""
     if (
         not uses_muse_glimmer_kernels()
-        or attention_mask is not None
         or cache is not None
         or not getattr(text_config, "is_causal", True)
         or getattr(text_config, "sliding_window", None) is None
         or ALL_MASK_ATTENTION_FUNCTIONS.get(text_config._attn_implementation) is not flash_attention_mask
+    ):
+        return None
+    if attention_mask is not None and not (
+        type(attention_mask) is torch.Tensor and attention_mask.shape == tokens and bool(attention_mask.all())
     ):
         return None
     return dict.fromkeys(text_config.layer_types)
@@ -911,7 +918,8 @@ def _composite_forward(
     if pixel_values is None and pixel_values_videos is None and self.training and torch.is_grad_enabled():
         _fold_frozen_weights(self)
         _park_frozen_weights(self)
-    masks = _flash_mask_mapping(self.model.language_model.config, attention_mask, cache)
+    tokens = input_ids.shape if input_ids is not None else None if inputs_embeds is None else inputs_embeds.shape[:2]
+    masks = _flash_mask_mapping(self.model.language_model.config, attention_mask, cache, tokens)
     inputs = {
         "input_ids": input_ids,
         "pixel_values": pixel_values,

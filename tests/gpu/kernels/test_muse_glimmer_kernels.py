@@ -496,15 +496,18 @@ class _TextModelReached(Exception):
 
 
 def test_a_flash_composite_call_builds_no_masks():
-    """A composite call under a flash backend with no mask and no cache hands its text model no mask for any layer
-    type, which upstream's builders return there for a row of two documents too, so the text model builds none; with
-    the kernels off, under SDPA or given a mask, it hands on what it was given."""
+    """A composite call under a flash backend with no cache, handed no mask or one that hides no token, hands its text
+    model no mask for any layer type, which upstream's builders return there for a row of two documents too, so the
+    text model builds none; with the kernels off, under SDPA or given a mask that hides a token, it hands on what it
+    was given."""
     torch.manual_seed(0)
     model = TINY_MUSE_GLIMMER_FAMILY.build({}).to("cuda", torch.bfloat16).train()
     text_config = model.model.language_model.config
     tokens = torch.randint(text_config.vocab_size, (1, 64), generator=torch.Generator().manual_seed(4)).cuda()
     positions = torch.cat([torch.arange(40), torch.arange(24)])[None].cuda()
     mask = torch.ones_like(tokens)
+    padded = mask.clone()
+    padded[:, -8:] = 0
     handed = []
 
     def reached(self, *args, attention_mask=None, **kwargs):
@@ -518,6 +521,7 @@ def test_a_flash_composite_call_builds_no_masks():
             ("flash_attention_3", "0", None),
             ("sdpa", "1", None),
             ("flash_attention_3", "1", mask),
+            ("flash_attention_3", "1", padded),
         ):
             text_config._attn_implementation = backend
             with knob(kernels), mock.patch.object(glimmer.MuseGlimmerTextModel, "forward", reached):
@@ -530,16 +534,22 @@ def test_a_flash_composite_call_builds_no_masks():
         built = {
             "config": text_config,
             "inputs_embeds": model.model.get_input_embeddings()(tokens),
-            "attention_mask": None,
             "cache": None,
             "position_ids": positions,
         }
-        upstream = (create_causal_mask(**built), create_sliding_window_causal_mask(**built))
+        upstream = [
+            (
+                create_causal_mask(**built, attention_mask=given),
+                create_sliding_window_causal_mask(**built, attention_mask=given),
+            )
+            for given in (None, mask, padded)
+        ]
     finally:
         text_config._attn_implementation = implementation
-    assert handed[0] == dict.fromkeys(text_config.layer_types), handed[0]
-    assert handed[1] is None and handed[2] is None and handed[3] is mask, handed[1:]
-    assert upstream == (None, None), upstream
+    assert handed[0] == dict.fromkeys(text_config.layer_types) and handed[3] == handed[0], handed
+    assert handed[1] is None and handed[2] is None and handed[4] is padded, handed[1:]
+    assert upstream[0] == (None, None) and upstream[1] == (None, None), upstream[:2]
+    assert all(built_mask is not None for built_mask in upstream[2]), upstream[2]
 
 
 # (rows, in_features, the LoRA projections' out_features, rank) of folded projections, by the call that folds them:
