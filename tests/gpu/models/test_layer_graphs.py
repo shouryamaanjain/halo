@@ -649,7 +649,7 @@ def test_an_earlier_steps_peak_refuses_the_capture(model) -> None:
 
 def test_a_peak_near_the_device_refuses_the_capture(model) -> None:
     steps = _batches(CAPTURE_STEP + 1)
-    with mock.patch.object(recompute_stash, "HEADROOM_FRACTION", 1.0):
+    with mock.patch.object(layer_graphs, "HEADROOM_FRACTION", 1.0):
         graphed = _train(copy.deepcopy(model), steps, graphs=True)
     session = graphed[2]
     assert not session.captured and session.pool_bytes == 0 and "pool" in (session.closed or ""), session.closed
@@ -785,7 +785,7 @@ def test_the_eager_budget_leaves_each_later_layer_its_first_output(model) -> Non
         (whole - 1, len(STASH_SIZES) - 1 + LAYERS - 1),
         (2 * FIRST_STASH_BYTES, 2),
     ):
-        with mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, limit=limit: limit):
+        with mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, headroom, limit=limit: limit):
             stashed, counts = _stashed_per_step(copy.deepcopy(model), steps)
         assert counts == [0] * STASH_STEP + [known] * 2, (limit, counts)
         _same_run(eager, stashed)

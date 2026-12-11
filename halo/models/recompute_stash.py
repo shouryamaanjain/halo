@@ -27,9 +27,9 @@ logger = logging.getLogger(__name__)
 _STASH_ATTR = "_halo_recompute_stash"
 # Optimizer steps measured before the first stash: a checkpointing plan applied at the end of one changes the next.
 MEASURED_STEPS = 3
-# Share of the device the stashes and a layer graph's pool leave free beyond the reserved peak they are measured
-# against.
-HEADROOM_FRACTION = 0.04
+# Share of the device the stashes leave free beyond the reserved peak they are measured against, of steps that ran the
+# same calls without them.
+HEADROOM_FRACTION = 0.015
 
 
 def uses_recompute_stash() -> bool:
@@ -37,12 +37,13 @@ def uses_recompute_stash() -> bool:
     return env_flag("HALO_RECOMPUTE_STASH", True)
 
 
-def spare_bytes(reserved: int) -> int:
-    """Bytes of the device still free once torch's allocator reserves ``reserved`` bytes, beyond the headroom and what
-    the driver and other users of the device hold outside the allocator; negative where ``reserved`` does not fit."""
+def spare_bytes(reserved: int, headroom_fraction: float) -> int:
+    """Bytes of the device still free once torch's allocator reserves ``reserved`` bytes, beyond ``headroom_fraction``
+    of the device and what the driver and other users of the device hold outside the allocator; negative where
+    ``reserved`` does not fit."""
     free, total = torch.cuda.mem_get_info()
     outside = (total - free) - torch.cuda.memory_reserved()
-    return total - outside - int(total * HEADROOM_FRACTION) - reserved
+    return total - outside - int(total * headroom_fraction) - reserved
 
 
 def resolve_stash_count(sizes: Sequence[int], reserve: int, fits: Callable[[int], bool]) -> int:
@@ -109,7 +110,7 @@ class _Budget:
             self.calls_per_forward = max(self.calls_per_forward, self.forward_calls)
             return 0
         if self.limit is None:
-            self.limit = spare_bytes(self.peak)
+            self.limit = spare_bytes(self.peak, HEADROOM_FRACTION)
             if is_global_main_process():
                 logger.info(
                     f"Checkpointed layers may stash {max(self.limit, 0) / 2**30:.2f} GiB of outputs for their "

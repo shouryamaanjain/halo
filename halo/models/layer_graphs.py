@@ -22,7 +22,6 @@ from halo.env import env_flag
 from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.recompute_stash import (
-    HEADROOM_FRACTION,
     capturing_into_graph,
     checkpoints_on_device,
     held_bytes,
@@ -40,6 +39,9 @@ _GRAPHS_ATTR = "_halo_layer_graphs"
 # Optimizer steps in a row that made the same calls before a capture. A checkpointing plan applied at the end of a step
 # changes the calls of the next one, so its peak is among the steps a capture is budgeted against.
 STABLE_STEPS = 3
+# Share of the device the pool and the stashes leave free beyond the reserved peak of the eager steps the captures are
+# budgeted against, which a step replaying graphs can pass.
+HEADROOM_FRACTION = 0.04
 
 
 def uses_layer_graphs() -> bool:
@@ -201,7 +203,9 @@ class _Session:
     def fits(self, extra: int = 0) -> bool:
         """Whether ``extra`` bytes more fit beside the steady peak, the pool and the outputs stashed for an eager
         recompute, leaving the headroom free."""
-        return spare_bytes(self.peak + self.stream_bytes + self.pool_bytes + held_bytes() + extra) >= 0
+        return (
+            spare_bytes(self.peak + self.stream_bytes + self.pool_bytes + held_bytes() + extra, HEADROOM_FRACTION) >= 0
+        )
 
     def later_captures(self) -> int:
         """The captures the steady step's calls leave after the next one."""
