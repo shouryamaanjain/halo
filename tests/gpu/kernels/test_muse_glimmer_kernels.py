@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Muse Glimmer's decoder-layer kernels against what they replace: each LoRA projection against PEFT's eager linear
 and an fp64 one on the mask PEFT's dropout drew, linears on one input in one call against each alone, a gate and up
-pair with its LoRA B products folded into its GEMMs against it unfolded, the next norm written into a wider buffer
-against it written alone, the tiny text
+pair and a lone projection with their LoRA B products folded into their GEMMs against them unfolded, the next norm and
+the attention's sigmoid gate written into a wider buffer against each written alone, the tiny text
 model with the kernels on and off under LoRA dropout, both checkpointing modes and an adapted gate beside a dropping
 attention, a hooked module left to upstream's forward, nothing compiling after the warm-up, and the composite handing
 its text model under a flash backend the masks upstream would build, without building them."""
@@ -474,8 +474,8 @@ def test_no_compile_after_the_warm_up():
     for length in (1, 37, 512, 1000):
         _model_run(model, "1", _tokens(length))
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
-    # The gate and up pairs folded, laid out as a composite's first training forward lays them out.
-    assert family._fold_layers(model) == TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
+    # The gate and up pairs and o projections folded, laid out as a composite's first training forward lays them out.
+    assert family._fold_layers(model) == 3 * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
     for length in (1, 37, 512, 1000):
         _model_run(model, "1", _tokens(length))
     assert _compiled_binaries() == warm, (
@@ -542,15 +542,18 @@ def test_a_flash_composite_call_builds_no_masks():
     assert upstream == (None, None), upstream
 
 
-# (rows, in_features, out_features, rank) of a folded pair: the tiny model's widths, on cuBLAS, and the reference
-# row's, on the GEMM table's tiles.
-FOLD_SHAPES = ((96, 128, 256, 8), (1024, 6656, 19968, 64))
+# (rows, in_features, out_features, rank) of folded projections, by how many fold on one input: the tiny model's widths,
+# on cuBLAS, and the reference row's, on the GEMM table's tiles, of a gate and up pair and of the attention's o.
+FOLD_SHAPES = {
+    2: ((96, 128, 256, 8), (1024, 6656, 19968, 64)),
+    1: ((96, 128, 256, 8), (1024, 4096, 6656, 64)),
+}
 
 
-def _fold_pairs(rows: int, in_features: int, out_features: int, rank: int):
-    """A gate and up pair of bf16 LoRA linears at scale 2, the pair with its base weights laid out for the fold, both
-    on the same adapters, an input and the outputs' cotangents."""
-    generator = torch.Generator(device="cuda").manual_seed(rows + rank)
+def _fold_linears(count: int, rows: int, in_features: int, out_features: int, rank: int):
+    """``count`` bf16 LoRA linears at scale 2 on one input, a gate and up pair or a lone projection, and the same with
+    their base weights laid out for the fold, on the same adapters; an input and the outputs' cotangents."""
+    generator = torch.Generator(device="cuda").manual_seed(rows + rank + count)
 
     def randn(*shape, std: float = 1.0) -> torch.Tensor:
         return (torch.randn(*shape, generator=generator, device="cuda") * std).to(torch.bfloat16)
@@ -563,28 +566,37 @@ def _fold_pairs(rows: int, in_features: int, out_features: int, rank: int):
             2.0,
             DROPOUT,
         )
-        for _ in range(2)
+        for _ in range(count)
     ]
-    gate, up = (nn.Parameter(linear.weight.detach().clone(), requires_grad=False) for linear in unfolded)
-    assert lora_kernels.fold_base_weights(gate, up, rank)
-    folded = [dataclasses.replace(linear, weight=weight) for linear, weight in zip(unfolded, (gate, up), strict=True)]
-    return unfolded, folded, randn(rows, in_features), [randn(rows, out_features) for _ in range(2)]
+    weights = [nn.Parameter(linear.weight.detach().clone(), requires_grad=False) for linear in unfolded]
+    laid_out = (
+        lora_kernels.fold_base_weights(*weights, rank) if count == 2 else lora_kernels.fold_base_weight(*weights, rank)
+    )
+    assert laid_out, "the fold refused the base weights"
+    folded = [dataclasses.replace(linear, weight=weight) for linear, weight in zip(unfolded, weights, strict=True)]
+    return unfolded, folded, randn(rows, in_features), [randn(rows, out_features) for _ in range(count)]
 
 
-def _pair_run(linears, x, cotangents, fold: bool, known=None, known_low_ranks=None, knob_off: bool = False):
-    """Outputs, low-rank activations, the gradient of the norm's input, the adapters' gradients and the generator state
-    after, of the pair on the next norm of a sandwich residual on ``x``: written into a buffer laid out for the fold,
-    or alone; ``knob_off`` turns the fold off between the two."""
+def _fold_run(linears, x, cotangents, fold: bool, known=None, known_low_ranks=None, knob_off: bool = False):
+    """Outputs, low-rank activations, the gradient of the input of the call before, the adapters' gradients and the
+    generator state after, of ``linears`` on what that call writes, into a buffer laid out for the fold or alone: the
+    next norm of a sandwich residual on ``x`` before a pair, as before the MLP, and ``x`` times a sigmoid gate before
+    a lone projection, as before o. ``knob_off`` turns the fold off between the two calls."""
     for linear in linears:
         linear.lora_a.grad = linear.lora_b.grad = None
     x = x.detach().clone().requires_grad_()
-    weight = torch.zeros(x.shape[-1], device="cuda", dtype=x.dtype)
     into = lora_kernels.folded_input(x, linears)
-    assert (into is not None) == fold, "the fold took the pair where it should not, or refused it"
+    assert (into is not None) == fold, "the fold took the projections where it should not, or refused them"
     torch.cuda.manual_seed(5)
-    _, normed = sandwich_norm.sandwich_residual(x, torch.zeros_like(x), weight, 1e-6, weight, 1e-6, into)
+    if len(linears) == 2:
+        weight = torch.zeros(x.shape[-1], device="cuda", dtype=x.dtype)
+        _, written = sandwich_norm.sandwich_residual(x, torch.zeros_like(x), weight, 1e-6, weight, 1e-6, into)
+    else:
+        gate = torch.linspace(-3.0, 3.0, x.numel(), device="cuda").view_as(x).to(x.dtype)
+        written = gated_attention.sigmoid_gate(x, gate, into)
+    assert into is None or written.data_ptr() == into.data_ptr(), "the call before wrote elsewhere than the buffer"
     with mock.patch.dict(os.environ, {"HALO_LORA_FOLD": "0"} if knob_off else {}):
-        outs, low_ranks = shared_input_linears(normed, linears, known, known_low_ranks)
+        outs, low_ranks = shared_input_linears(written, linears, known, known_low_ranks)
     state = torch.cuda.get_rng_state()
     torch.autograd.backward(outs, cotangents)
     grads = [w.grad.clone() for linear in linears for w in (linear.lora_a, linear.lora_b)]
@@ -595,44 +607,45 @@ def _close(fold, plain, name: str) -> None:
     """One rounding of each folded sum against two of the unfolded one, within two of bf16's 8-bit significand."""
     for index, what in ((0, "output"), (3, "adapter gradient")):
         for got, want in zip(fold[index], plain[index], strict=True):
-            assert (error := fro_rel_err(got, want)) < 2**-7, f"{name}: {what} {error:.2e} from the unfolded pair"
+            assert (error := fro_rel_err(got, want)) < 2**-7, f"{name}: {what} {error:.2e} from the unfolded ones"
     assert (error := fro_rel_err(fold[2], plain[2])) < 2**-7, f"{name}: input gradient {error:.2e} from unfolded"
 
 
-def test_a_folded_pair_matches_it_unfolded(rows: int, in_features: int, out_features: int, rank: int):
-    """A gate and up pair whose LoRA B products fold into its base GEMMs draws the masks the unfolded pair draws, its
-    low-rank activations the unfolded ones times the scale bit for bit, leaves the generator where that one does, and
-    matches its outputs and gradients to bf16 rounding; only the folded call runs the folded pair."""
-    unfolded, folded, x, cotangents = _fold_pairs(rows, in_features, out_features, rank)
-    with mock.patch.object(lora_kernels._FoldedPair, "apply", wraps=lora_kernels._FoldedPair.apply) as fold_calls:
-        plain = _pair_run(unfolded, x, cotangents, fold=False)
-        assert not fold_calls.called, "the unfolded pair ran folded"
-        fold = _pair_run(folded, x, cotangents, fold=True)
-        assert fold_calls.call_count == 1, f"the folded pair ran folded {fold_calls.call_count} times"
+def test_folded_projections_match_them_unfolded(count: int, rows: int, in_features: int, out_features: int, rank: int):
+    """Projections whose LoRA B products fold into their base GEMMs, a gate and up pair or a lone one, draw the masks
+    the unfolded ones draw, their low-rank activations the unfolded ones times the scale bit for bit, leave the
+    generator where those do, and match their outputs and gradients to bf16 rounding; only the folded call runs
+    folded."""
+    unfolded, folded, x, cotangents = _fold_linears(count, rows, in_features, out_features, rank)
+    with mock.patch.object(lora_kernels._Folded, "apply", wraps=lora_kernels._Folded.apply) as fold_calls:
+        plain = _fold_run(unfolded, x, cotangents, fold=False)
+        assert not fold_calls.called, "the unfolded projections ran folded"
+        fold = _fold_run(folded, x, cotangents, fold=True)
+        assert fold_calls.call_count == 1, f"the folded projections ran folded {fold_calls.call_count} times"
     for got, want in zip(fold[1], plain[1], strict=True):
         assert torch.equal(got, want * 2.0), "a folded low-rank activation is not the unfolded one times the scale"
-    assert torch.equal(fold[4], plain[4]), "the folded pair left the generator elsewhere"
-    _close(fold, plain, f"{rows} rows")
+    assert torch.equal(fold[4], plain[4]), "the folded projections left the generator elsewhere"
+    _close(fold, plain, f"{count} on {rows} rows")
 
 
-def test_a_folded_pair_reads_b_after_an_update():
+def test_folded_projections_read_b_after_an_update(count: int):
     """B moves in place between calls, as the optimizer steps it: the next folded call reads it where it moved to."""
-    unfolded, folded, x, cotangents = _fold_pairs(*FOLD_SHAPES[0])
-    _pair_run(folded, x, cotangents, fold=True)
+    unfolded, folded, x, cotangents = _fold_linears(count, *FOLD_SHAPES[count][0])
+    _fold_run(folded, x, cotangents, fold=True)
     with torch.no_grad():
         for linear in unfolded:
             linear.lora_b.add_(0.5)
-    _close(_pair_run(folded, x, cotangents, fold=True), _pair_run(unfolded, x, cotangents, fold=False), "updated B")
+    _close(_fold_run(folded, x, cotangents, fold=True), _fold_run(unfolded, x, cotangents, fold=False), "updated B")
 
 
-def test_a_folded_pair_given_its_results_keeps_its_gradients():
-    """Given its outputs and low-rank activations, as a recompute after a full stash, or its low-rank activations
-    alone, as one after a stash of the first output, the folded pair returns the first call's outputs and gradients bit
-    for bit from the same generator state."""
-    _, folded, x, cotangents = _fold_pairs(*FOLD_SHAPES[0])
-    first = _pair_run(folded, x, cotangents, fold=True)
+def test_folded_projections_given_their_results_keep_their_gradients(count: int):
+    """Given their outputs and low-rank activations, as a recompute after a full stash, or their low-rank activations
+    alone, as one after a stash of the first output, folded projections return the first call's outputs and gradients
+    bit for bit from the same generator state."""
+    _, folded, x, cotangents = _fold_linears(count, *FOLD_SHAPES[count][0])
+    first = _fold_run(folded, x, cotangents, fold=True)
     for known in (first[0], None):
-        again = _pair_run(folded, x, cotangents, fold=True, known=known, known_low_ranks=first[1])
+        again = _fold_run(folded, x, cotangents, fold=True, known=known, known_low_ranks=first[1])
         label = "outputs and low-rank activations" if known is not None else "low-rank activations"
         assert all(torch.equal(a, b) for a, b in zip(again[0], first[0], strict=True)), f"given {label}: outputs"
         assert torch.equal(again[2], first[2]), f"given {label}: the input gradient differs"
@@ -640,17 +653,17 @@ def test_a_folded_pair_given_its_results_keeps_its_gradients():
         assert torch.equal(again[4], first[4]), f"given {label}: the generator was left elsewhere"
 
 
-def test_an_input_laid_out_for_a_refused_fold_draws_as_a_contiguous_one():
-    """An input written into the fold's buffer that reaches a pair the fold then refuses takes upstream's masks, those
-    of the contiguous input the buffer stands for, as the unfolded pair on a contiguous input draws them; given known
-    low-rank activations there, which a folded forward scaled, the call raises."""
-    unfolded, folded, x, cotangents = _fold_pairs(*FOLD_SHAPES[0])
-    refused = _pair_run(folded, x, cotangents, fold=True, knob_off=True)
-    plain = _pair_run(unfolded, x, cotangents, fold=False)
+def test_an_input_laid_out_for_a_refused_fold_draws_as_a_contiguous_one(count: int):
+    """An input written into the fold's buffer that reaches projections the fold then refuses takes upstream's masks,
+    those of the contiguous input the buffer stands for, as the unfolded ones on a contiguous input draw them; given
+    known low-rank activations there, which a folded forward scaled, the call raises."""
+    unfolded, folded, x, cotangents = _fold_linears(count, *FOLD_SHAPES[count][0])
+    refused = _fold_run(folded, x, cotangents, fold=True, knob_off=True)
+    plain = _fold_run(unfolded, x, cotangents, fold=False)
     assert all(torch.equal(a, b) for a, b in zip(refused[1], plain[1], strict=True)), "another mask"
     assert torch.equal(refused[4], plain[4]), "the refused fold left the generator elsewhere"
     _close(refused, plain, "refused fold")
-    # Known low-rank activations there may be a folded forward's, scale and all: the unfolded pair refuses them.
+    # Known low-rank activations there may be a folded forward's, scale and all: the unfolded projections refuse them.
     laid_out = lora_kernels.folded_input(x, folded)
     laid_out.copy_(x)
     with mock.patch.dict(os.environ, {"HALO_LORA_FOLD": "0"}):
@@ -659,7 +672,7 @@ def test_an_input_laid_out_for_a_refused_fold_draws_as_a_contiguous_one():
         except RuntimeError as e:
             assert "HALO_LORA_FOLD" in str(e), e
         else:
-            raise AssertionError("the unfolded pair took known low-rank activations on an input laid out for the fold")
+            raise AssertionError("unfolded projections took known low-rank activations on an input laid out to fold")
 
 
 def test_the_next_norm_writes_into_a_wider_buffer():
@@ -689,6 +702,36 @@ def test_the_next_norm_writes_into_a_wider_buffer():
         assert torch.equal(got, want), f"the {name} differs written into a wider buffer"
 
 
+def test_the_sigmoid_gate_writes_into_a_wider_buffer():
+    """The attention's sigmoid gate written into a view of a wider buffer equals it written alone bit for bit, and so
+    do its gradients, taken as laid out in a wider buffer too; a buffer of another shape or of rows out of line raises."""
+    generator = torch.Generator(device="cuda").manual_seed(4)
+    x, gate, cotangent = (
+        torch.randn(2, 48, 136, generator=generator, device="cuda").to(torch.bfloat16) for _ in range(3)
+    )
+    results = []
+    for wide in (False, True):
+        inputs = [t.detach().clone().requires_grad_() for t in (x, gate)]
+        into = torch.empty(2, 48, 136 + 24, device="cuda", dtype=torch.bfloat16)[..., :136] if wide else None
+        out = gated_attention.sigmoid_gate(*inputs, into)
+        assert not wide or out.data_ptr() == into.data_ptr(), "the gate wrote elsewhere than the buffer given"
+        grad = cotangent
+        if wide:
+            grad = torch.zeros(2, 48, 136 + 40, device="cuda", dtype=torch.bfloat16)[..., 16:152]
+            grad.copy_(cotangent)
+        out.backward(grad)
+        results.append((out.detach(), *(t.grad for t in inputs)))
+    for name, got, want in zip(("output", "input grad", "gate grad"), results[1], results[0], strict=True):
+        assert torch.equal(got, want), f"the gate's {name} differs written into a wider buffer"
+    wider = torch.empty(2, 48, 136 + 24, device="cuda", dtype=torch.bfloat16)
+    for bad in (wider[..., :128], wider[..., 1:137]):
+        try:
+            gated_attention.sigmoid_gate(x, gate, bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"the gate wrote into a buffer of shape {tuple(bad.shape)} at strides {bad.stride()}")
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
 def run(ctx) -> dict:
     torch.set_float32_matmul_precision("highest")
@@ -716,14 +759,26 @@ def run(ctx) -> dict:
             f"shared_input_linears[fused={fused}]",
             lambda: test_linears_on_one_input_match_each_alone(fused),
         )
-    for shape in FOLD_SHAPES:
-        record_check(checks, f"folded_pair{shape}", lambda: test_a_folded_pair_matches_it_unfolded(*shape))
-    record_check(checks, "folded_pair_reads_updated_b", test_a_folded_pair_reads_b_after_an_update)
-    record_check(checks, "folded_pair_given_results", test_a_folded_pair_given_its_results_keeps_its_gradients)
-    record_check(
-        checks, "refused_fold_draws_contiguous", test_an_input_laid_out_for_a_refused_fold_draws_as_a_contiguous_one
-    )
+    for count, shapes in FOLD_SHAPES.items():
+        for shape in shapes:
+            record_check(
+                checks, f"folded[{count}]{shape}", lambda: test_folded_projections_match_them_unfolded(count, *shape)
+            )
+        record_check(
+            checks, f"folded[{count}]_reads_updated_b", lambda: test_folded_projections_read_b_after_an_update(count)
+        )
+        record_check(
+            checks,
+            f"folded[{count}]_given_results",
+            lambda: test_folded_projections_given_their_results_keep_their_gradients(count),
+        )
+        record_check(
+            checks,
+            f"refused_fold[{count}]_draws_contiguous",
+            lambda: test_an_input_laid_out_for_a_refused_fold_draws_as_a_contiguous_one(count),
+        )
     record_check(checks, "next_norm_into_wider_buffer", test_the_next_norm_writes_into_a_wider_buffer)
+    record_check(checks, "sigmoid_gate_into_wider_buffer", test_the_sigmoid_gate_writes_into_a_wider_buffer)
     model = _tiny_model(torch.float32)
     record_check(checks, "model_fp32", lambda: test_model_matches_upstream_in_fp32(copy.deepcopy(model)))
     for reentrant in (True, False):

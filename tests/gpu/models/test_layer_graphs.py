@@ -148,10 +148,10 @@ def _train(
     """One optimizer step per entry of ``steps``: its batches' losses summed before one backward, or with
     ``accumulate`` a backward each. Returns the losses, the adapter weights after and the session; ``watch(step,
     session)`` runs after each step, and ``before_backward(step)`` between a summed loss's forwards and its backward.
-    ``host_weights`` lets the eager stash hold frozen weights on the host, and ``fold`` lays out ``model``'s gate and
-    up base weights for their fold first: a deepcopy lays them out contiguous again."""
+    ``host_weights`` lets the eager stash hold frozen weights on the host, and ``fold`` lays out ``model``'s gate, up
+    and o base weights for their fold first: a deepcopy lays them out contiguous again."""
     if fold:
-        assert family._fold_layers(model) == LAYERS, "the fold laid out fewer layers than the model has"
+        assert family._fold_layers(model) == 3 * LAYERS, "the fold laid out fewer than each layer's gate, up and o"
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
     losses = []
     with _session(graphs, host_weights) as session:
@@ -998,7 +998,7 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool
     their recompute, reading the pinned copies in place meanwhile, and the room they leave keeps the latest layers'
     outputs whole, where the budget alone keeps one layer's. The device holds the stash and gives up the weights' bytes,
     every weight is back on the device after each step, and the steps match the eager ones bit for bit; with the knob
-    off the budget keeps one layer's outputs whole. With ``fold`` the gate and up base weights sit in the buffers of
+    off the budget keeps one layer's outputs whole. With ``fold`` the gate, up and o base weights sit in the buffers of
     their fold, and the stash holds each buffer whole, its B columns too."""
     steps = _batches(STASH_STEP + 2)
     eager = _eager(model, steps, fold=fold)
@@ -1083,7 +1083,7 @@ def _step_grads(model, batch, seed: int = 1234, fold: bool = False) -> tuple[tor
     """One step's loss and adapter gradients from the generator at ``seed``, nothing stashed."""
     with _session(graphs=False), mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}):
         if fold:
-            assert family._fold_layers(model) == LAYERS, "the fold laid out fewer layers than the model has"
+            assert family._fold_layers(model) == 3 * LAYERS, "the fold laid out fewer than each layer's gate, up and o"
         torch.cuda.manual_seed(seed)
         loss = _loss(model, batch)
         loss.backward()
@@ -1097,15 +1097,16 @@ def _worst_step(candidate, reference) -> float:
 
 
 def test_folded_layers_give_the_unfolded_gradients(model) -> None:
-    """Every layer's gate and up pair runs folded in its forward and its recompute, and a step's loss and adapter
-    gradients sit from the unfolded layers' at most 1.5 times as far as upstream's layers (kernels off, the same masks)
-    do, and a quarter as far as a step on other masks. The tiny step carries bf16 rounding into its gradients at 10 to
-    20%, so rounding sets the bound."""
+    """Every layer's gate and up pair and its o projection run folded in its forward and its recompute, and a step's
+    loss and adapter gradients sit from the unfolded layers' at most 1.5 times as far as upstream's layers (kernels off,
+    the same masks) do, and a quarter as far as a step on other masks. The tiny step carries bf16 rounding into its
+    gradients at 10 to 20%, so rounding sets the bound."""
     batch = _batch(LENGTH, 0)
     plain = _step_grads(copy.deepcopy(model), batch)
-    with mock.patch.object(lora_linear._FoldedPair, "apply", wraps=lora_linear._FoldedPair.apply) as calls:
+    with mock.patch.object(lora_linear._Folded, "apply", wraps=lora_linear._Folded.apply) as calls:
         folded = _step_grads(copy.deepcopy(model), batch, fold=True)
-    assert calls.call_count == 2 * LAYERS, f"{calls.call_count} folded calls in a forward and recompute of each layer"
+    # The pair and o, in the forward and the recompute of each layer.
+    assert calls.call_count == 4 * LAYERS, f"{calls.call_count} folded calls in the forwards and recomputes"
     with mock.patch.dict(os.environ, {"HALO_MUSE_GLIMMER_KERNELS": "0"}):
         upstream = _step_grads(copy.deepcopy(model), batch)
     other = _step_grads(copy.deepcopy(model), batch, seed=99)

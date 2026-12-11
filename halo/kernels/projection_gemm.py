@@ -111,13 +111,30 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
         (1024, QuackTile(128, 224)),
         (8192, None),
     ),
+    # The forward of o with its LoRA B product folded in, 4,160 wide, and its input gradient into the padded gradient:
+    # the fastest of 10 kernels each, timed as above at 1,024, 2,048, 4,096 and 6,144 rows.
+    (6656, 4160, False): (
+        (1024, QuackTile(256, 208)),
+        (4096, QuackTile(128, 208, pingpong=True)),
+        (6144, QuackTile(128, 256)),
+        (8192, None),
+    ),
+    (4160, 6656, True): (
+        (6144, QuackTile(256, 192)),
+        (8192, None),
+    ),
 }
 
 
-# From each row count on, whether lora_linear folds the LoRA B products of a gate and up pair into their GEMMs: the
-# folded forward and backward of both, timed as the table above, ran 6.4%, 4.3% and 5.4% faster at 1,024, 2,048 and
-# 6,144 rows than the unfolded ones, and 0.1% at 4,096, which does not cover writing the input into the wider buffer.
-_FOLD_ROWS = ((1, True), (3072, False), (5120, True), (8192, False))
+# From each row count on, whether lora_linear folds the LoRA B products of the projections on one input into their
+# GEMMs, by how many it folds there. Two, a gate and up pair: their folded forward and backward, timed as the table
+# above, ran 6.4%, 4.3% and 5.4% faster at 1,024, 2,048 and 6,144 rows than the unfolded ones, and 0.1% at 4,096, which
+# does not cover writing the input into the wider buffer. One, the attention's o: its folded forward and backward ran
+# 11.9%, 8.9%, 8.4% and 6.2% faster at 1,024, 2,048, 4,096 and 6,144 rows.
+_FOLD_ROWS = {
+    2: ((1, True), (3072, False), (5120, True), (8192, False)),
+    1: ((1, True), (8192, False)),
+}
 
 
 def uses_projection_gemm() -> bool:
@@ -125,15 +142,17 @@ def uses_projection_gemm() -> bool:
     return env_flag("HALO_PROJECTION_GEMM", True)
 
 
-def folds_lora_at(rows: int, device: torch.device) -> bool:
-    """Whether the GEMMs of a gate and up pair run faster with their LoRA B products folded in at ``rows`` rows on
-    ``device``: on the GPU the table was measured on, with the table on, at the row counts of ``_FOLD_ROWS``."""
-    if device.type != "cuda" or not uses_projection_gemm():
+def folds_lora_at(rows: int, device: torch.device, count: int) -> bool:
+    """Whether the GEMMs of ``count`` LoRA projections on one input run faster with their B products folded in at
+    ``rows`` rows on ``device``: on the GPU the table was measured on, with the table on, at the row counts
+    ``_FOLD_ROWS`` names for that count."""
+    entries = _FOLD_ROWS.get(count)
+    if entries is None or device.type != "cuda" or not uses_projection_gemm():
         return False
     if not _on_table_gpu(device.index if device.index is not None else torch.cuda.current_device()):
         return False
-    index = bisect.bisect_right([first for first, _ in _FOLD_ROWS], rows) - 1
-    return index >= 0 and _FOLD_ROWS[index][1]
+    index = bisect.bisect_right([first for first, _ in entries], rows) - 1
+    return index >= 0 and entries[index][1]
 
 
 @functools.cache

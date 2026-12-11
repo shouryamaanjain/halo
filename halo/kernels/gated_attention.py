@@ -4,6 +4,8 @@ function whose roundings to the input's dtype are the eager form's, so its outpu
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 import triton
 import triton.language as tl
@@ -234,27 +236,33 @@ class _QKNormRope(torch.autograd.Function):
 def _gate_tile(n_rows, width, ROWS: tl.constexpr, BLOCK: tl.constexpr):
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    return rows[:, None].to(tl.int64) * width + cols[None, :], (rows < n_rows)[:, None] & (cols < width)[None, :]
+    return rows[:, None].to(tl.int64), cols[None, :], (rows < n_rows)[:, None] & (cols < width)[None, :]
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _sigmoid_gate_fwd_kernel(x_ptr, gate_ptr, out_ptr, n_rows, width, ROWS: tl.constexpr, BLOCK: tl.constexpr):
-    offsets, mask = _gate_tile(n_rows, width, ROWS, BLOCK)
+def _sigmoid_gate_fwd_kernel(
+    x_ptr, gate_ptr, out_ptr, n_rows, width, out_row, ROWS: tl.constexpr, BLOCK: tl.constexpr
+):
+    """``x * sigmoid(gate)`` over ``[n_rows, width]``, into rows ``out_row`` apart."""
+    rows, cols, mask = _gate_tile(n_rows, width, ROWS, BLOCK)
+    offsets = rows * width + cols
     dtype = out_ptr.dtype.element_ty
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     gate = _round(tl.sigmoid(tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(tl.float32)), dtype)
-    tl.store(out_ptr + offsets, (x * gate).to(dtype), mask=mask)
+    tl.store(out_ptr + rows * out_row + cols, (x * gate).to(dtype), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _sigmoid_gate_bwd_kernel(
-    x_ptr, gate_ptr, grad_ptr, dx_ptr, dgate_ptr, n_rows, width, ROWS: tl.constexpr, BLOCK: tl.constexpr
+    x_ptr, gate_ptr, grad_ptr, dx_ptr, dgate_ptr, n_rows, width, grad_row, ROWS: tl.constexpr, BLOCK: tl.constexpr
 ):
-    offsets, mask = _gate_tile(n_rows, width, ROWS, BLOCK)
+    """The gradients of ``x * sigmoid(gate)`` from ``grad``, its rows ``grad_row`` apart."""
+    rows, cols, mask = _gate_tile(n_rows, width, ROWS, BLOCK)
+    offsets = rows * width + cols
     dtype = dx_ptr.dtype.element_ty
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     gate = _round(tl.sigmoid(tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(tl.float32)), dtype)
-    grad = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    grad = tl.load(grad_ptr + rows * grad_row + cols, mask=mask, other=0.0).to(tl.float32)
     tl.store(dx_ptr + offsets, (grad * gate).to(dtype), mask=mask)
     # torch's sigmoid backward runs each of its three ops in the input's dtype.
     dgated = _round(grad * x, dtype)
@@ -270,14 +278,36 @@ def _gate_launch(x: torch.Tensor) -> tuple[tuple[int, int], dict]:
     }
 
 
+def _row_major(t: torch.Tensor, width: int) -> torch.Tensor | None:
+    """``t`` as ``[rows, width]`` rows in its own memory, possibly apart by more than ``width``, each 16-byte aligned;
+    ``None`` where its layout has no such view."""
+    if t.dim() < 2 or t.stride(-1) != 1:
+        return None
+    try:
+        rows = t.view(-1, width)
+    except RuntimeError:
+        return None
+    if rows.stride(0) < width or (rows.stride(0) * rows.element_size()) % 16 or rows.data_ptr() % 16:
+        return None
+    return rows
+
+
 class _SigmoidGate(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, gate: torch.Tensor, into: torch.Tensor | None) -> torch.Tensor:
         shape = x.shape
         x, gate = x.reshape(-1, shape[-1]).contiguous(), gate.reshape(-1, shape[-1]).contiguous()
-        out = torch.empty_like(x)
+        if into is None:
+            out = torch.empty_like(x)
+        else:
+            out = _row_major(into, shape[-1])
+            if into.shape != shape or into.dtype != x.dtype or into.device != x.device or out is None:
+                raise ValueError(
+                    f"sigmoid_gate writes into a buffer of its input's shape, dtype and device whose rows are row-major "
+                    f"and 16-byte aligned, not a {into.dtype} {tuple(into.shape)} one of strides {into.stride()}."
+                )
         grid, options = _gate_launch(x)
-        launch(_sigmoid_gate_fwd_kernel, grid, x, gate, out, *x.shape, **options)
+        launch(_sigmoid_gate_fwd_kernel, grid, x, gate, out, *x.shape, out.stride(0), **options)
         ctx.save_for_backward(x, gate)
         return out.view(shape)
 
@@ -287,9 +317,11 @@ class _SigmoidGate(torch.autograd.Function):
         x, gate = ctx.saved_tensors
         dx, dgate = torch.empty_like(x), torch.empty_like(gate)
         grid, options = _gate_launch(x)
-        grad = grad_out.reshape(x.shape).contiguous()
-        launch(_sigmoid_gate_bwd_kernel, grid, x, gate, grad, dx, dgate, *x.shape, **options)
-        return dx.view(grad_out.shape), dgate.view(grad_out.shape)
+        grad = _row_major(grad_out, x.shape[-1])
+        if grad is None:
+            grad = grad_out.reshape(x.shape).contiguous()
+        launch(_sigmoid_gate_bwd_kernel, grid, x, gate, grad, dx, dgate, *x.shape, grad.stride(0), **options)
+        return dx.view(grad_out.shape), dgate.view(grad_out.shape), None
 
 
 def qk_norm_rope(
@@ -307,21 +339,33 @@ def qk_norm_rope(
     return _QKNormRope.apply(q, k, cos, sin, eps, q_scale)
 
 
-def sigmoid_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """``x * sigmoid(gate)`` for two tensors of one shape."""
-    return _SigmoidGate.apply(x, gate)
+def sigmoid_gate(x: torch.Tensor, gate: torch.Tensor, into: torch.Tensor | None = None) -> torch.Tensor:
+    """``x * sigmoid(gate)`` for two tensors of one shape: written into ``into`` where given, a view of that shape
+    whose rows may sit apart in a wider buffer, which the backward then takes the gradient of as laid out."""
+    return _SigmoidGate.apply(x, gate, into)
 
 
 def warm_gated_attention_kernels(
-    device: torch.device, dtype: torch.dtype, q_heads: int, k_heads: int, head_dim: int
+    device: torch.device,
+    dtype: torch.dtype,
+    q_heads: int,
+    k_heads: int,
+    head_dim: int,
+    fold_ranks: Iterable[int] = (),
 ) -> None:
-    """Compile the forward and backward of both kernels, the q/k one with and without the rotary embedding.
-    Rank-local."""
+    """Compile the forward and backward of both kernels, the q/k one with and without the rotary embedding, and the
+    gate's into rows and from gradient rows each rank of ``fold_ranks`` wider, as the fold of the projection after it
+    lays them out. Rank-local."""
     options = {"device": device, "dtype": dtype}
     q = torch.zeros(1, 16, q_heads, head_dim, requires_grad=True, **options)
     k = torch.zeros(1, 16, k_heads, head_dim, requires_grad=True, **options)
     cos = torch.ones(1, 16, head_dim, **options)
-    gate = torch.zeros(1, 16, q_heads * head_dim, requires_grad=True, **options)
+    width = q_heads * head_dim
+    gate = torch.zeros(1, 16, width, requires_grad=True, **options)
     outputs = [*qk_norm_rope(q, k, cos, torch.zeros_like(cos), 1e-6, 2.0), *qk_norm_rope(q, k, None, None, 1e-6, 2.0)]
     outputs.append(sigmoid_gate(q.view(1, 16, -1), gate))
-    torch.autograd.backward(outputs, [torch.ones_like(o) for o in outputs])
+    grads = [torch.ones_like(o) for o in outputs]
+    for rank in fold_ranks:
+        outputs.append(sigmoid_gate(q.view(1, 16, -1), gate, torch.zeros(1, 16, width + rank, **options)[..., :width]))
+        grads.append(torch.ones(1, 16, width + rank, **options)[..., :width])
+    torch.autograd.backward(outputs, grads)
