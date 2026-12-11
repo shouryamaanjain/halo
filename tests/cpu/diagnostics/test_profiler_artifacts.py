@@ -169,15 +169,53 @@ def test_build_profiler_traces_cuda_when_available(tmp_path, monkeypatch, cpu_ac
     assert prof.activities == expected
 
 
-def _fake_cuda_counters(monkeypatch) -> None:
+def _nested_stats(counters: dict[str, int]) -> dict:
+    """``counters`` as ``torch.cuda.memory_stats_as_nested_dict`` nests them, beside the pools and keys the reader
+    must not take."""
+
+    def stat(current: int, peak: int) -> dict:
+        return {"current": current, "peak": peak, "allocated": 7 * 2**30, "freed": 6 * 2**30}
+
+    def pools(current: int, peak: int) -> dict:
+        return {"all": stat(current, peak), "large_pool": stat(1, 2), "small_pool": stat(3, 4)}
+
+    return {
+        "allocated_bytes": pools(counters["memory_allocated"], counters["max_memory_allocated"]),
+        "reserved_bytes": pools(counters["memory_reserved"], counters["max_memory_reserved"]),
+        "active_bytes": pools(11, 12),
+        "num_ooms": 0,
+    }
+
+
+def _fake_cuda_counters(monkeypatch, stats: dict | None = None) -> list[int]:
+    """Fake CUDA whose allocator statistics are ``stats`` (by default :data:`_CUDA_COUNTERS`'), read only as one nested
+    dict: the flat counters raise. Returns a list that grows by one each read."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    for name, count in _CUDA_COUNTERS.items():
-        monkeypatch.setattr(torch.cuda, name, lambda *args, count=count, **kwargs: count)
+    reads = []
+
+    def nested(*args, **kwargs):
+        reads.append(1)
+        return _nested_stats(_CUDA_COUNTERS) if stats is None else stats
+
+    def flat(*args, **kwargs):
+        raise AssertionError("each flat counter builds the whole statistics dict: read them as one nested dict")
+
+    monkeypatch.setattr(torch.cuda, "memory_stats_as_nested_dict", nested)
+    for name in (*_CUDA_COUNTERS, "memory_stats"):
+        monkeypatch.setattr(torch.cuda, name, flat)
+    return reads
 
 
 def test_read_cuda_memory_reports_each_counter_in_gib(monkeypatch):
-    _fake_cuda_counters(monkeypatch)
+    reads = _fake_cuda_counters(monkeypatch)
     assert read_cuda_memory() == CudaMemoryGiB(allocated=1.0, reserved=2.5, peak_allocated=3.0, peak_reserved=4.5)
+    assert len(reads) == 1
+
+
+def test_read_cuda_memory_before_cuda_initializes_reads_zero(monkeypatch):
+    # torch.cuda.memory_stats_as_nested_dict returns {} until CUDA initializes, and the flat counters then read 0.
+    _fake_cuda_counters(monkeypatch, stats={})
+    assert read_cuda_memory() == CudaMemoryGiB(allocated=0.0, reserved=0.0, peak_allocated=0.0, peak_reserved=0.0)
 
 
 def test_log_cuda_memory_logs_this_ranks_counters(monkeypatch, caplog):
