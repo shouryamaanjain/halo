@@ -35,7 +35,9 @@ class QuackTile:
 # (the forward): from each row count on, the kernel that ran fastest at 1,024, 2,048, 4,096 and 6,144 rows in a CUDA
 # graph of 20 calls on the H100 SXM with cuBLAS 13.8 and QuACK 0.6.4, or None where cuBLAS's own pick was within 1% of
 # the fastest. QuACK's tiles are 12 of the 32 timed, which lose under 0.05% of a layer's projection GEMM time at each
-# row count against all 32. From 8,192 rows, where QuACK went untimed, cuBLAS runs every product.
+# row count against all 32. From 8,192 rows, where QuACK went untimed, cuBLAS runs every product. A second sweep timed
+# each product of the default config sustained, the fastest few back to back in CUDA graphs of about 8 ms, 15 rounds in
+# rotating order; where a kernel's upper quartile sat more than 1% under the pick's lower quartile, it took the entry.
 _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None], ...]] = {
     # The forward of k and v.
     (256, 6656, False): (
@@ -61,8 +63,7 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
     ),
     # The forward of down.
     (6656, 19968, False): (
-        (1024, LtConfig(algo=66, tile=272, stages=35, custom=6, cluster=8)),
-        (2048, QuackTile(256, 208)),
+        (1024, QuackTile(256, 208)),
         (4096, QuackTile(256, 208, cluster_m=1, cluster_n=2)),
         (8192, None),
     ),
@@ -81,8 +82,8 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
     ),
     # The input gradient of q and the attention's gate.
     (6656, 4096, True): (
-        (1024, LtConfig(algo=66, tile=23, stages=35, custom=4, cluster=3)),
-        (2048, QuackTile(128, 192, pingpong=True)),
+        (1024, QuackTile(256, 208)),
+        (4096, QuackTile(128, 192, pingpong=True)),
         (8192, None),
     ),
     # The input gradient of gate and up.
@@ -94,6 +95,7 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
     ),
     # The input gradient of down.
     (19968, 6656, True): (
+        (1024, QuackTile(256, 208)),
         (2048, QuackTile(128, 192, pingpong=True)),
         (4096, None),
         (6144, QuackTile(256, 192, cluster_m=1, cluster_n=2)),
@@ -104,11 +106,13 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
     # as above at 1,024, 2,048 and 6,144 rows, the row counts the fold runs at.
     (19968, 6720, False): (
         (1024, QuackTile(256, 208)),
-        (6144, QuackTile(256, 208, cluster_m=1, cluster_n=2)),
+        (2048, QuackTile(128, 192, pingpong=True)),
+        (6144, QuackTile(256, 192)),
         (8192, None),
     ),
     (6720, 19968, True): (
-        (1024, QuackTile(128, 224)),
+        (1024, QuackTile(256, 208)),
+        (2048, QuackTile(128, 224)),
         (8192, None),
     ),
     # The forward of o with its LoRA B product folded in, 4,160 wide, and its input gradient into the padded gradient:
@@ -116,11 +120,27 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
     (6656, 4160, False): (
         (1024, QuackTile(256, 208)),
         (4096, QuackTile(128, 208, pingpong=True)),
-        (6144, QuackTile(128, 256)),
+        (6144, QuackTile(128, 192, pingpong=True)),
         (8192, None),
     ),
     (4160, 6656, True): (
         (6144, QuackTile(256, 192)),
+        (8192, None),
+    ),
+    # The input gradients of q, k and v with their LoRA B products folded in, 6,720, 6,784 and 6,848 wide, into the
+    # padded gradient. cuBLAS runs their forwards.
+    (6720, 4096, True): (
+        (1024, QuackTile(256, 208)),
+        (2048, None),
+        (4096, QuackTile(128, 192, pingpong=True)),
+        (8192, None),
+    ),
+    (6784, 256, True): (
+        (4096, QuackTile(128, 256)),
+        (8192, None),
+    ),
+    (6848, 256, True): (
+        (1024, QuackTile(128, 192, pingpong=True)),
         (8192, None),
     ),
 }
