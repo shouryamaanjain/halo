@@ -46,6 +46,18 @@ class _CountingTrain(nn.Linear):
         return super().train(mode)
 
 
+class _FlagOnTheClass(nn.Linear):
+    """A module that keeps its flag behind a class property, outside its own ``__dict__``."""
+
+    @property
+    def training(self) -> bool:
+        return self._flag
+
+    @training.setter
+    def training(self, value: bool) -> None:
+        self._flag = value
+
+
 def _bound_counting_train() -> nn.Module:
     """A plain module with a counting ``train`` bound on the instance."""
     probe = nn.Linear(4, 4)
@@ -126,6 +138,16 @@ def test_a_module_off_the_mode_is_reset(patched):
     model = _model()
     model.train()
     model.base_model.model.model.layers[1].self_attn.eval()
+    assert model.train() is model
+    assert all(_modes(model))
+
+
+def test_a_flag_off_the_module_dict_is_reset(patched):
+    model = _model()
+    probe = _FlagOnTheClass(4, 4)
+    model.base_model.model.model.layers[0].add_module("probe", probe)
+    model.train()
+    probe._flag = False
     assert model.train() is model
     assert all(_modes(model))
 
