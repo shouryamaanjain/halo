@@ -21,7 +21,7 @@ from torch.autograd.function import once_differentiable
 from torch.optim.optimizer import register_optimizer_step_post_hook
 
 from halo.env import env_flag
-from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws
+from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws, storing_dropout_bits
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.recompute_stash import (
     capturing_into_graph,
@@ -469,7 +469,16 @@ class _LayerGraphs:
         session.stream.wait_stream(torch.cuda.current_stream())
         # The non-reentrant checkpoint's own hooks would hold the saved tensors as recompute handles.
         hooks = torch.autograd.graph.saved_tensors_hooks(_detached, _unpacked)
-        with torch.cuda.stream(session.stream), torch.enable_grad(), hooks, _aliased(layer, self.params) as aliases:
+        # The backward graph reads the tensors the forward or recompute graph it was captured on saved, which no
+        # checkpoint recomputes: the fused dropouts store their masks as bits for it.
+        bits = storing_dropout_bits()
+        with (
+            torch.cuda.stream(session.stream),
+            torch.enable_grad(),
+            hooks,
+            bits,
+            _aliased(layer, self.params) as aliases,
+        ):
             # Leaves made on the capture stream: a live graph of an earlier step can hold a parameter's gradient
             # accumulator, bound to the stream it ran on, which a capture may not wait for.
             x = self.hidden.tensor.detach().requires_grad_()

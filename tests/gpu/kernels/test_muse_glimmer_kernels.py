@@ -24,6 +24,7 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlim
 
 from halo.kernels import gated_attention, sandwich_norm, triton_launch
 from halo.kernels import lora_linear as lora_kernels
+from halo.kernels.dropout_mask import storing_dropout_bits
 from halo.kernels.lora_linear import LinearWeights, shared_input_linears
 from halo.models.families import muse_glimmer as family
 from tests.common.harness import gpu_test_main, record_check
@@ -472,13 +473,18 @@ def test_no_compile_after_the_warm_up():
     cold = [kernel.fn.__name__ for kernel in _KERNELS if not kernel.device_caches[device][0]]
     assert not cold, f"the warm-up compiled nothing of {cold}"
     warm = _compiled_binaries()
+    # Each step also inside storing_dropout_bits, as a layer graph captures it, whose checkpoint recomputes inside it.
     for length in (1, 37, 512, 1000):
         _model_run(model, "1", _tokens(length))
+        with storing_dropout_bits():
+            _model_run(model, "1", _tokens(length))
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
     # The q, k, v, o, gate and up projections folded, laid out as a composite's first training forward lays them out.
     assert family._fold_layers(model) == 6 * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
     for length in (1, 37, 512, 1000):
         _model_run(model, "1", _tokens(length))
+        with storing_dropout_bits():
+            _model_run(model, "1", _tokens(length))
     assert _compiled_binaries() == warm, (
         f"{_compiled_binaries() - warm} binaries compiled for the fold after the warm-up"
     )
@@ -726,6 +732,44 @@ class _CopyReads(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
+def _bits_reads(run, store: bool, knob_value: str = "1"):
+    """``run()``, inside storing_dropout_bits with ``store``, under ``HALO_DROPOUT_BITS=knob_value``; and whether each
+    call of the fused dropout's backward read the masks as bits."""
+    grads = mock.patch.object(lora_kernels, "_dropout_grads", wraps=lora_kernels._dropout_grads)
+    with grads as calls, mock.patch.dict(os.environ, {"HALO_DROPOUT_BITS": knob_value}):
+        with storing_dropout_bits() if store else contextlib.nullcontext():
+            result = run()
+    reads = [
+        (call.args[6] if len(call.args) > 6 else call.kwargs.get("bits")) is not None for call in calls.call_args_list
+    ]
+    return result, reads
+
+
+def _equal(got, want) -> bool:
+    if isinstance(got, torch.Tensor) or got is None:
+        return (got is None and want is None) or (want is not None and torch.equal(got, want))
+    return len(got) == len(want) and all(_equal(a, b) for a, b in zip(got, want, strict=True))
+
+
+def test_masks_stored_as_bits_change_no_result(kind: str, shape: tuple):
+    """Inside storing_dropout_bits, folded projections and the same ones unfolded store their dropout masks as bits and
+    their backward reads them in place of drawing them again: outputs, low-rank activations, gradients and the
+    generator state after equal those of the calls that draw them, bit for bit. Outside it, or under
+    HALO_DROPOUT_BITS=0, no backward reads bits."""
+    unfolded, folded, x, cotangents = _fold_linears(kind, *shape)
+    for linears, fold in ((folded, True), (unfolded, False)):
+        name = f"{kind}{shape[:2]} {'folded' if fold else 'unfolded'}"
+        drawn, reads = _bits_reads(lambda: _fold_run(linears, x, cotangents, fold=fold), store=False)
+        assert reads and not any(reads), f"{name}: a backward outside the scope read bits"
+        _, reads = _bits_reads(lambda: _fold_run(linears, x, cotangents, fold=fold), store=True, knob_value="0")
+        assert reads and not any(reads), f"{name}: a backward under HALO_DROPOUT_BITS=0 read bits"
+        stored, reads = _bits_reads(lambda: _fold_run(linears, x, cotangents, fold=fold), store=True)
+        assert reads and all(reads), f"{name}: a backward inside the scope drew its masks again"
+        what = ("outputs", "low-rank activations", "input gradient", "adapter gradients", "generator state")
+        for index, label in enumerate(what):
+            assert _equal(stored[index], drawn[index]), f"{name}: the {label} differ from the drawn masks' run"
+
+
 def test_the_fold_relays_every_frozen_weight_in_address_order():
     """The fold lays out the q, k, v, o, gate and up weights and copies each other frozen weight past the size it
     leaves alone into a storage of its own, reading them in the order their memory lies, not the modules', each
@@ -917,6 +961,10 @@ def run(ctx) -> dict:
             f"refused_fold[{kind}]_draws_contiguous",
             lambda: test_an_input_laid_out_for_a_refused_fold_draws_as_a_contiguous_one(kind),
         )
+        for shape in shapes:
+            record_check(
+                checks, f"bits[{kind}]{shape[:2]}", lambda: test_masks_stored_as_bits_change_no_result(kind, shape)
+            )
     record_check(checks, "fold_relays_in_address_order", test_the_fold_relays_every_frozen_weight_in_address_order)
     record_check(checks, "relay_refusals", test_the_relay_refuses_a_weight_twice_or_a_trainable_one)
     record_check(checks, "fold_b_copies", test_the_fold_copies_each_b_beside_its_weight)

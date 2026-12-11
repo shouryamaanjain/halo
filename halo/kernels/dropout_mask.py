@@ -1,7 +1,9 @@
 """torch's CUDA dropout mask, rebuilt inside a kernel from the generator state ``torch.native_dropout`` draws it from,
 so a kernel makes the mask where it reads it instead of loading a stored one. :func:`draw_dropout` advances the
 generator as that call would and returns the state; a draw during a CUDA graph capture inside :func:`drawing_into_graph`
-reads the state from a buffer the graph's owner fills before each replay."""
+reads the state from a buffer the graph's owner fills before each replay. Inside :func:`storing_dropout_bits`, a forward
+whose saved tensors last to its backward stores the masks it rebuilds as bits, one per element, for its backward to
+read in place of drawing them again."""
 
 from __future__ import annotations
 
@@ -13,6 +15,8 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
+
+from halo.env import env_flag
 
 # torch's dropout launches blocks of this many threads, each taking 16 bytes of the input per pass: 8 elements of a
 # 2-byte dtype, the only vector the rebuild covers.
@@ -74,6 +78,8 @@ class _GraphDraws:
 class _Scope:
     def __init__(self):
         self.current: _GraphDraws | None = None
+        # Open storing_dropout_bits scopes.
+        self.storing = 0
 
 
 _scope = _Scope()
@@ -170,6 +176,26 @@ def drawing_into_graph(buffer: torch.Tensor):
         _scope.current = previous
 
 
+@contextlib.contextmanager
+def storing_dropout_bits():
+    """Inside, a fused dropout's forward also stores the masks it rebuilds as bits, an eighth of a byte per element, and
+    saves them for its backward, which reads them in place of drawing the masks again: for a forward whose saved
+    tensors last to its backward, as a layer graph captures it. A checkpoint's recompute of a forward run inside must
+    run inside too, drawing its own low-rank activations: one given them stores no bits, so it saves other tensors
+    than the forward did, and the checkpoint raises."""
+    _scope.storing += 1
+    try:
+        yield
+    finally:
+        _scope.storing -= 1
+
+
+def stores_dropout_bits() -> bool:
+    """Whether a fused dropout's forward stores its masks as bits: inside :func:`storing_dropout_bits`, the knob
+    ``HALO_DROPOUT_BITS`` on (default), read per call."""
+    return _scope.storing > 0 and env_flag("HALO_DROPOUT_BITS", True)
+
+
 def fill_draw_buffer(buffer: torch.Tensor) -> int:
     """Write the generator's seed and offset into ``buffer`` on the current stream and return the offset."""
     generator = torch.cuda.default_generators[buffer.device.index]
@@ -236,11 +262,12 @@ def dropout_row_origin(rows, width, threads):
 
 
 @triton.jit
-def dropout_keep_mask(thread0, passes, first_vector, threads, seed, counter, threshold, BLOCK_V: tl.constexpr):
-    """Where torch's vectorized dropout keeps the elements of 8-element vectors ``[first_vector, first_vector +
-    BLOCK_V)`` of the rows whose :func:`dropout_row_origin` is ``thread0, passes``, as ``[rows, BLOCK_V * 8]`` in
-    element order. Thread ``i`` of the launch takes vector ``i``, then ``i + threads`` and so on, and per pass draws two
-    Philox outputs, subsequence ``i``, from counters ``counter + 2 * pass`` and the one after."""
+def _keeps(thread0, passes, first_vector, threads, seed, counter, threshold, BLOCK_V: tl.constexpr):
+    """Whether torch's vectorized dropout keeps element ``j``, 0 to 7, of 8-element vectors ``[first_vector,
+    first_vector + BLOCK_V)`` of the rows whose :func:`dropout_row_origin` is ``thread0, passes``: eight ``[rows,
+    BLOCK_V]`` flags, by ``j``. Thread ``i`` of the launch takes vector ``i``, then ``i + threads`` and so on, and per
+    pass draws two Philox outputs, subsequence ``i``, from counters ``counter + 2 * pass`` and the one after, the first
+    for elements 0 to 3 and the second for 4 to 7."""
     thread = thread0[:, None] + (first_vector + tl.arange(0, BLOCK_V))[None, :]
     # A row is narrower than the launch, so its vectors wrap past the last thread at most once.
     wrapped = thread >= threads
@@ -255,9 +282,49 @@ def dropout_keep_mask(thread0, passes, first_vector, threads, seed, counter, thr
     limit = threshold.to(tl.uint32)
     r0, r1, r2, r3 = _philox(seed, c0, c1, thread, zero)
     r4, r5, r6, r7 = _philox(seed, d0, d1, thread, zero)
+    return r0 < limit, r1 < limit, r2 < limit, r3 < limit, r4 < limit, r5 < limit, r6 < limit, r7 < limit
+
+
+@triton.jit
+def _in_element_order(k0, k1, k2, k3, k4, k5, k6, k7):
+    """Eight ``[rows, vectors]`` flags of :func:`_keeps` as ``[rows, vectors * 8]`` in element order."""
     # Each join interleaves its halves, so these nest elements 0..7 of a vector in order along the last axis.
-    keep = tl.join(
-        tl.join(tl.join(r0 < limit, r4 < limit), tl.join(r2 < limit, r6 < limit)),
-        tl.join(tl.join(r1 < limit, r5 < limit), tl.join(r3 < limit, r7 < limit)),
+    keep = tl.join(tl.join(tl.join(k0, k4), tl.join(k2, k6)), tl.join(tl.join(k1, k5), tl.join(k3, k7)))
+    return tl.reshape(keep, (k0.shape[0], k0.shape[1] * 8))
+
+
+@triton.jit
+def dropout_keep_mask(thread0, passes, first_vector, threads, seed, counter, threshold, BLOCK_V: tl.constexpr):
+    """Where torch's vectorized dropout keeps the elements of 8-element vectors ``[first_vector, first_vector +
+    BLOCK_V)`` of the rows whose :func:`dropout_row_origin` is ``thread0, passes``, as ``[rows, BLOCK_V * 8]`` in
+    element order."""
+    k0, k1, k2, k3, k4, k5, k6, k7 = _keeps(thread0, passes, first_vector, threads, seed, counter, threshold, BLOCK_V)
+    return _in_element_order(k0, k1, k2, k3, k4, k5, k6, k7)
+
+
+@triton.jit
+def dropout_keep_bits(thread0, passes, first_vector, threads, seed, counter, threshold, BLOCK_V: tl.constexpr):
+    """:func:`dropout_keep_mask`, and the same flags as one byte a vector, bit ``j`` for element ``j``: ``[rows,
+    BLOCK_V]`` uint8, so a row's bytes in order are its mask as little-endian words, bit ``b`` for element ``b`` of the
+    word's span, which :func:`dropout_word_keep` reads back."""
+    k0, k1, k2, k3, k4, k5, k6, k7 = _keeps(thread0, passes, first_vector, threads, seed, counter, threshold, BLOCK_V)
+    packed = (
+        k0.to(tl.int32)
+        | (k1.to(tl.int32) << 1)
+        | (k2.to(tl.int32) << 2)
+        | (k3.to(tl.int32) << 3)
+        | (k4.to(tl.int32) << 4)
+        | (k5.to(tl.int32) << 5)
+        | (k6.to(tl.int32) << 6)
+        | (k7.to(tl.int32) << 7)
     )
-    return tl.reshape(keep, (thread0.shape[0], BLOCK_V * 8))
+    return _in_element_order(k0, k1, k2, k3, k4, k5, k6, k7), packed.to(tl.uint8)
+
+
+@triton.jit
+def dropout_word_keep(words_ptr, rows, row_ok, words_per_row, BLOCK_N: tl.constexpr):
+    """The keep flags of elements ``[program_id(0) * BLOCK_N, ...)`` of ``rows``, ``[rows, BLOCK_N]``, from the
+    bits :func:`dropout_keep_bits` stored: one 32- or 64-bit word a row, of ``words_per_row``, at ``words_ptr``,
+    whose element type is that word."""
+    word = tl.load(words_ptr + rows.to(tl.int64) * words_per_row + tl.program_id(0), mask=row_ok, other=0)
+    return ((word[:, None] >> tl.arange(0, BLOCK_N).to(word.dtype)[None, :]) & 1) != 0

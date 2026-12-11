@@ -18,9 +18,12 @@ from halo.env import env_flag
 from halo.kernels.dropout_mask import (
     DropoutDraw,
     draw_dropout,
+    dropout_keep_bits,
     dropout_keep_mask,
     dropout_row_origin,
     dropout_state,
+    dropout_word_keep,
+    stores_dropout_bits,
     supports_dropout_draw,
 )
 from halo.kernels.projection_gemm import folds_lora_at, projection_product
@@ -215,6 +218,9 @@ def _dropout_down_kernel(
     part_ptr,
     out_ptr,
     counter_ptr,
+    bits_ptr,
+    bits1_ptr,
+    bits2_ptr,
     m,
     k,
     rank,
@@ -240,6 +246,7 @@ def _dropout_down_kernel(
     RANK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    STORE_BITS: tl.constexpr,
 ):
     """``dropout(x) @ a.T`` for ``x [m, k]``, its rows ``x_row`` apart, and ``a [rank, k]``, times ``dropout_scale``,
     into ``[m, rank]`` at ``out_ptr + linear * out_linear``, its rows ``out_row`` apart, on the mask torch draws from
@@ -250,14 +257,15 @@ def _dropout_down_kernel(
     ``first_linear + program_id(2)``, the adapter ``a_ptr``, ``a1_ptr`` or ``a2_ptr`` on a draw at its own offset. The
     keep scale multiplies each split's sum of the kept elements, not each element, so an fp16 element the scale would
     take past the format's range does not overflow as in torch's dropout. The product runs as ``a @ dropped.T``, so
-    the masked tile is the operand read from shared memory."""
+    the masked tile is the operand read from shared memory. With ``STORE_BITS``, the adapter's mask also goes to
+    ``bits_ptr``, ``bits1_ptr`` or ``bits2_ptr``, ``[m, k // 8]`` bytes of :func:`dropout_keep_bits`."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     row_ok = rows < m
     split = tl.program_id(1)
     if tl.program_id(2) == 1:
-        a_ptr, offset_lo, offset_hi = a1_ptr, offset1_lo, offset1_hi
+        a_ptr, bits_ptr, offset_lo, offset_hi = a1_ptr, bits1_ptr, offset1_lo, offset1_hi
     elif tl.program_id(2) == 2:
-        a_ptr, offset_lo, offset_hi = a2_ptr, offset2_lo, offset2_hi
+        a_ptr, bits_ptr, offset_lo, offset_hi = a2_ptr, bits2_ptr, offset2_lo, offset2_hi
     seed, counter = dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, offset_hi)
     thread0, passes = dropout_row_origin(rows, k, threads)
     ranks = tl.arange(0, RANK)
@@ -271,9 +279,20 @@ def _dropout_down_kernel(
             mask=row_ok[:, None] & (cols < k)[None, :],
             other=0.0,
         )
-        keep = dropout_keep_mask(
-            thread0, passes, tile * (BLOCK_K // 8), threads, seed, counter, threshold, BLOCK_K // 8
-        )
+        if STORE_BITS:
+            keep, packed = dropout_keep_bits(
+                thread0, passes, tile * (BLOCK_K // 8), threads, seed, counter, threshold, BLOCK_K // 8
+            )
+            vectors = tile * (BLOCK_K // 8) + tl.arange(0, BLOCK_K // 8)
+            tl.store(
+                bits_ptr + rows[:, None].to(tl.int64) * (k // 8) + vectors[None, :],
+                packed,
+                mask=row_ok[:, None] & (vectors < k // 8)[None, :],
+            )
+        else:
+            keep = dropout_keep_mask(
+                thread0, passes, tile * (BLOCK_K // 8), threads, seed, counter, threshold, BLOCK_K // 8
+            )
         a = tl.load(a_ptr + ranks[:, None] * k + cols[None, :], mask=rank_ok[:, None] & (cols < k)[None, :], other=0.0)
         # x * 0 keeps a dropped inf or NaN's NaN, as torch's dropout multiplies it by a zero.
         acc = tl.dot(a, tl.trans(tl.where(keep, x, x * 0)), acc)
@@ -334,6 +353,9 @@ def _dropout_grad_kernel(
     part_ptr,
     da_ptr,
     counter_ptr,
+    words_ptr,
+    words1_ptr,
+    words2_ptr,
     m,
     k,
     rank,
@@ -360,6 +382,7 @@ def _dropout_grad_kernel(
     BLOCK_N: tl.constexpr,
     ACCUMULATE: tl.constexpr,
     ADAPTERS: tl.constexpr,
+    MASK_BITS: tl.constexpr,
 ):
     """Over column tile ``program_id(0)`` of the dropout's input ``x [m, k]``, whose rows, ``dx``'s and each ``g``'s
     sit ``x_row``, ``dx_row`` and ``g_row`` apart, and the row tiles
@@ -370,7 +393,9 @@ def _dropout_grad_kernel(
     ``low_rank_scale * g.T @ dropout(x)`` into ``da[adapter]``, ``[rank, k]`` of ``[ADAPTERS, rank, k]``, on the
     forward's mask drawn again from its state. Each split sums its rows into ``part[split, adapter]``, fp32 of
     ``[splits, ADAPTERS, rank, k]``, and the last split of a column tile to finish adds the splits' sums in split order
-    on the tile's counter in ``counter_ptr``; a single split writes its sum."""
+    on the tile's counter in ``counter_ptr``; a single split writes its sum. With ``MASK_BITS``, each adapter's mask is
+    read from the bits its forward stored, as ``[m, k // BLOCK_N]`` words at ``words_ptr``, ``words1_ptr`` and
+    ``words2_ptr``, in place of drawn again."""
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_ok = cols < k
     split = tl.program_id(1)
@@ -402,7 +427,10 @@ def _dropout_grad_kernel(
         offsets = rows[:, None].to(tl.int64) * dx_row + cols[None, :]
         thread0, passes = dropout_row_origin(rows, k, threads)
         g = tl.load(g_ptr + g_offsets, mask=g_mask, other=0.0)
-        keep = dropout_keep_mask(thread0, passes, group, threads, seed, counter, threshold, BLOCK_N // 8)
+        if MASK_BITS:
+            keep = dropout_word_keep(words_ptr, rows, row_ok, k // BLOCK_N, BLOCK_N)
+        else:
+            keep = dropout_keep_mask(thread0, passes, group, threads, seed, counter, threshold, BLOCK_N // 8)
         dropped, factor = _adapter_input_grad(g, a, keep, low_rank_scale, dropout_scale, dtype)
         if ACCUMULATE:
             # Rounded as torch adds the term's own gradient to the sum: each rounded first.
@@ -411,13 +439,19 @@ def _dropout_grad_kernel(
         acc = _adapter_a_grad(g, x, factor, acc, dtype)
         if ADAPTERS > 1:
             g1 = tl.load(g1_ptr + g_offsets, mask=g_mask, other=0.0)
-            keep1 = dropout_keep_mask(thread0, passes, group, threads, seed, counter1, threshold, BLOCK_N // 8)
+            if MASK_BITS:
+                keep1 = dropout_word_keep(words1_ptr, rows, row_ok, k // BLOCK_N, BLOCK_N)
+            else:
+                keep1 = dropout_keep_mask(thread0, passes, group, threads, seed, counter1, threshold, BLOCK_N // 8)
             term1, factor1 = _adapter_input_grad(g1, a1, keep1, low_rank_scale, dropout_scale, dtype)
             dropped = (dropped.to(tl.float32) + term1.to(tl.float32)).to(dtype)
             acc1 = _adapter_a_grad(g1, x, factor1, acc1, dtype)
         if ADAPTERS > 2:
             g2 = tl.load(g2_ptr + g_offsets, mask=g_mask, other=0.0)
-            keep2 = dropout_keep_mask(thread0, passes, group, threads, seed, counter2, threshold, BLOCK_N // 8)
+            if MASK_BITS:
+                keep2 = dropout_word_keep(words2_ptr, rows, row_ok, k // BLOCK_N, BLOCK_N)
+            else:
+                keep2 = dropout_keep_mask(thread0, passes, group, threads, seed, counter2, threshold, BLOCK_N // 8)
             term2, factor2 = _adapter_input_grad(g2, a2, keep2, low_rank_scale, dropout_scale, dtype)
             dropped = (dropped.to(tl.float32) + term2.to(tl.float32)).to(dtype)
             acc2 = _adapter_a_grad(g2, x, factor2, acc2, dtype)
@@ -465,6 +499,18 @@ def _launch_slots(items: Sequence, launched: range) -> list:
 
 # Rows of a B each program of _fold_b_copy_kernel copies.
 _COPY_ROWS = 64
+# Widths whose dropout masks a forward stores as bits: a row's bytes then fill whole 16-byte words, so each adapter's
+# bits start as aligned as the kernels specialize on.
+_BITS_ALIGN = 128
+
+
+def _mask_bits(rows: torch.Tensor, count: int) -> torch.Tensor | None:
+    """Bytes for ``count`` adapters' dropout masks on ``rows [m, k]``, ``[count, m, k // 8]``, where the forward stores
+    them (:func:`stores_dropout_bits`) and ``k`` is a multiple of 128; ``None`` otherwise."""
+    m, k = rows.shape
+    if k % _BITS_ALIGN or not stores_dropout_bits():
+        return None
+    return torch.empty(count, m, k // 8, device=rows.device, dtype=torch.uint8)
 
 
 @triton.jit(do_not_specialize=["rows0", "rows1", "rows2", "stride0", "stride1", "stride2", "rank"])
@@ -575,12 +621,15 @@ def _dropout_down(
     draws: Sequence[DropoutDraw],
     scale: float = 1.0,
     into: Sequence[torch.Tensor] | None = None,
+    bits: torch.Tensor | None = None,
 ) -> Sequence[torch.Tensor]:
     """``scale * dropout(rows) @ lora_a.T`` for each adapter of ``lora_as``, all of one rank, on its draw of ``draws``,
     all of one rate on ``rows``' generator state, the scale taken before the one rounding; as ``[adapters, rows,
     rank]``, or written into ``into``, one ``[rows, rank]`` view per adapter, row-major at one row stride and one
-    distance apart. ``rows`` is row-major, its rows possibly apart by more than its width. Up to three adapters a launch,
-    one each grid row. Raises ``ValueError`` on adapters of two ranks, or draws of two rates or generator states."""
+    distance apart. ``rows`` is row-major, its rows possibly apart by more than its width. With ``bits``, ``[adapters,
+    rows, width // 8]`` uint8 of :func:`_mask_bits`, also stores each adapter's mask there as
+    :func:`dropout_keep_bits` packs it. Up to three adapters a launch, one each grid row. Raises ``ValueError`` on
+    adapters of two ranks, or draws of two rates or generator states."""
     m, k = rows.shape
     count, rank = len(lora_as), lora_as[0].shape[0]
     _check_group(rank, lora_as, draws, "_dropout_down")
@@ -593,6 +642,8 @@ def _dropout_down(
     out_linear, out_row = _out_strides(down, m, rank)
     row_tiles = triton.cdiv(m, _DOWN_BLOCK_M)
     counters = _tile_counters(rows.device, row_tiles * min(count, _LAUNCH_ADAPTERS))
+    # Without bits the kernel reads none: the counters stand in, one buffer at one alignment.
+    planes = [counters] * count if bits is None else list(bits)
     for launched in _launches(count):
         first = launched[0]
         launch(
@@ -603,6 +654,7 @@ def _dropout_down(
             part,
             down[0],
             counters,
+            *_launch_slots(planes, launched),
             m,
             k,
             rank,
@@ -618,6 +670,7 @@ def _dropout_down(
             RANK=_rank_block(rank),
             BLOCK_M=_DOWN_BLOCK_M,
             BLOCK_K=_DOWN_BLOCK_K,
+            STORE_BITS=bits is not None,
             num_warps=8,
         )
     return down
@@ -673,13 +726,15 @@ def _dropout_grads(
     draws: Sequence[DropoutDraw],
     scale: float,
     into: torch.Tensor | None = None,
+    bits: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The low-rank terms' input gradient, ``dropout'(scale * g @ lora_a)`` of each adapter's ``g`` and ``lora_a`` on
     its draw of ``draws``, added in place to ``into`` where given, each term rounded and added in turn; and the A
-    gradients ``scale * g.T @ dropout(rows)`` as ``[adapters, rank, k]``, on each draw's mask drawn again. The adapters
-    share a rank, and the draws a rate and ``rows``' generator state; up to three adapters a launch. ``rows``, ``into``
-    and the ``gs`` are row-major, each tensor's rows possibly apart by more than its width, the ``gs`` all alike.
-    Raises ``ValueError`` on adapters of two ranks, draws of two rates or generator states, or ``gs`` laid out apart."""
+    gradients ``scale * g.T @ dropout(rows)`` as ``[adapters, rank, k]``, on each draw's mask drawn again, or read
+    from ``bits``, the ``[adapters, m, k // 8]`` its forward's :func:`_dropout_down` stored. The adapters share a rank,
+    and the draws a rate and ``rows``' generator state; up to three adapters a launch. ``rows``, ``into`` and the
+    ``gs`` are row-major, each tensor's rows possibly apart by more than its width, the ``gs`` all alike. Raises
+    ``ValueError`` on adapters of two ranks, draws of two rates or generator states, or ``gs`` laid out apart."""
     m, k = rows.shape
     count, rank = len(lora_as), lora_as[0].shape[0]
     _check_group(rank, lora_as, draws, "_dropout_grads")
@@ -695,6 +750,13 @@ def _dropout_grads(
         splits = triton.cdiv(row_tiles, span)
         part = torch.empty(splits, len(launched), rank, k, device=rows.device, dtype=torch.float32)
         col_tiles = triton.cdiv(k, block_n)
+        counters = _tile_counters(rows.device, col_tiles)
+        # One word of a row's bits a column tile; without bits the kernel reads none and the counters stand in.
+        words = (
+            [counters] * count
+            if bits is None
+            else [plane.view(torch.int32 if block_n == 32 else torch.int64) for plane in bits]
+        )
         launch(
             _dropout_grad_kernel,
             (col_tiles, splits),
@@ -704,7 +766,8 @@ def _dropout_grads(
             dx,
             part,
             da[first],
-            _tile_counters(rows.device, col_tiles),
+            counters,
+            *_launch_slots(words, launched),
             m,
             k,
             rank,
@@ -721,6 +784,7 @@ def _dropout_grads(
             BLOCK_N=block_n,
             ACCUMULATE=into is not None or first > 0,
             ADAPTERS=len(launched),
+            MASK_BITS=bits is not None,
             num_warps=warps,
         )
     return dx, da
@@ -771,10 +835,17 @@ class _SharedInputLinears(torch.autograd.Function):
                 pending.setdefault((lora_a.shape[0], dropout_p), []).append(index)
             else:
                 downs[index] = torch.nn.functional.linear(sources[index], lora_a)
+        # Each launch group's masks as bits, where the forward stores them, by the adapters that drew them.
+        stored = []
         for indices in pending.values():
-            made = _dropout_down(rows, [tensors[i * _PER_LINEAR + 1] for i in indices], [draws[i] for i in indices])
+            bits = _mask_bits(rows, len(indices))
+            made = _dropout_down(
+                rows, [tensors[i * _PER_LINEAR + 1] for i in indices], [draws[i] for i in indices], bits=bits
+            )
             for index, down in zip(indices, made, strict=True):
                 downs[index] = down
+            if bits is not None:
+                stored.append((tuple(indices), bits))
         outs = []
         for index, (scaling, _) in enumerate(rates):
             weight, lora_a, lora_b, known = tensors[index * _PER_LINEAR : index * _PER_LINEAR + 4]
@@ -787,8 +858,12 @@ class _SharedInputLinears(torch.autograd.Function):
                     )
                 known = known.view(*shape[:-1], weight.shape[0])
             outs.append(known)
-        # With a draw, the input alone; otherwise the dropped input and torch's mask.
-        ctx.save_for_backward(*(t for index in range(count) for t in (sources[index], masks[index], downs[index])))
+        # With a draw, the input alone; otherwise the dropped input and torch's mask. Then any stored bits.
+        ctx.save_for_backward(
+            *(t for index in range(count) for t in (sources[index], masks[index], downs[index])),
+            *(bits for _, bits in stored),
+        )
+        ctx.stored_bits = tuple(indices for indices, _ in stored)
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks.
         ctx.weights = [tensors[start : start + 3] for start in range(0, len(tensors), _PER_LINEAR)]
         ctx.shape, ctx.rates, ctx.draws = shape, rates, draws
@@ -803,6 +878,8 @@ class _SharedInputLinears(torch.autograd.Function):
         saved = ctx.saved_tensors
         needs_dx = ctx.needs_input_grad[0]
         count = len(ctx.rates)
+        # A group the backward launches as its forward did reads the masks the forward stored.
+        bits_of = dict(zip(ctx.stored_bits, saved[3 * count :], strict=True))
         dx = None
         flat, das, dbs = [None] * count, [None] * count, [None] * count
         # Adapters whose dropout's backward the fused kernel runs, by rank, rate and scale: one launch takes each group.
@@ -845,6 +922,7 @@ class _SharedInputLinears(torch.autograd.Function):
                 [ctx.draws[index] for index in indices],
                 scaling,
                 dx,
+                bits_of.get(tuple(indices)),
             )
             dx = low_rank_dx if needs_dx else None
             del low_rank_dx
@@ -1156,8 +1234,10 @@ class _Folded(torch.autograd.Function):
                 for buffer, (start, _), column in zip(buffers, layout.windows, layout.slots, strict=True)
             ],
         )
+        bits = None
         if given[0] is None:
-            _dropout_down(rows, [linears[index][1] for index in lora], draws, scaling, slots)
+            bits = _mask_bits(rows, len(lora))
+            _dropout_down(rows, [linears[index][1] for index in lora], draws, scaling, slots, bits)
             lows = tuple(slots)
         else:
             if any(linears[index][3] is None for index in lora):
@@ -1174,7 +1254,8 @@ class _Folded(torch.autograd.Function):
                 outs.append(projection_product(padded[:, start:stop], buffer.t()).view(*shape[:-1], -1))
             else:
                 outs.append(projection_product(rows, weight.t()).view(*shape[:-1], -1))
-        ctx.save_for_backward(rows, *lows)
+        ctx.save_for_backward(rows, *lows, *(() if bits is None else (bits,)))
+        ctx.stored_bits = bits is not None
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks, and the buffers
         # found again from the base weights, which the recompute stash may point elsewhere in between.
         ctx.weights = tuple((weight, a, b) for weight, a, b, _, _ in linears)
@@ -1187,6 +1268,7 @@ class _Folded(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, *grads):
         rows, *lows = ctx.saved_tensors
+        bits = lows.pop() if ctx.stored_bits else None
         layout, lora, rank = ctx.layout, ctx.lora, ctx.rank
         m, width = rows.shape
         flat = {}
@@ -1212,7 +1294,9 @@ class _Folded(torch.autograd.Function):
             if a is None and index in flat:
                 projection_product(flat[index], weight, into, beta=1.0)
         gs = [padded[:, column : column + rank] for column in layout.slots]
-        dx, das = _dropout_grads(gs, [ctx.weights[index][1] for index in lora], rows, ctx.draws, ctx.scaling, into)
+        dx, das = _dropout_grads(
+            gs, [ctx.weights[index][1] for index in lora], rows, ctx.draws, ctx.scaling, into, bits
+        )
         # The low-rank activations hold the scale already.
         needs = ctx.needs_input_grad
         out = []
@@ -1276,8 +1360,9 @@ def shared_input_linears(
 
 def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:
     """Compile the dropout's kernels for inputs ``in_features`` wide under an adapter of ``rank``: the backward on
-    torch's mask, and, where the call can rebuild the mask, the fused forward and backward, which make the device's
-    tile counters before any CUDA graph captures them. Rank-local, and draws nothing from a generator."""
+    torch's mask, and, where the call can rebuild the mask, the fused forward and backward, each also on the masks as
+    bits where the width stores them, which make the device's tile counters before any CUDA graph captures them.
+    Rank-local, and draws nothing from a generator."""
     options = {"device": device, "dtype": dtype}
     mask = torch.zeros(16, in_features, device=device, dtype=torch.bool)
     _masked_low_rank(torch.zeros(16, rank, **options), torch.zeros(rank, in_features, **options), mask, 0.5, 2.0)
@@ -1288,36 +1373,51 @@ def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_featur
     buffer = torch.zeros(2, dtype=torch.int64, device=device)
     draw = DropoutDraw(seed=0, offset=0, buffer=buffer, from_buffer=False, threads=4096, threshold=1 << 31, scale=2.0)
     lora_a = torch.zeros(rank, in_features, **options)
-    _dropout_down(rows, [lora_a], [draw])
-    # Adapters a launch takes together sit a row count's ranks apart, a distance the kernel specializes on: under a
-    # rank that is no multiple of 16, an odd row count runs another binary.
-    _dropout_down(torch.zeros(17, in_features, **options), [lora_a] * 2, [draw] * 2)
-    # The fold's layouts: the input beside its adapters' low-rank activations in one wider buffer, and their input
-    # gradients read from and added into another.
-    trailing = (_trailing_layout(in_features, rank, count) for count in range(1, _LAUNCH_ADAPTERS + 1))
-    for layout in (_pair_layout(in_features, rank), *trailing):
-        count = len(layout.slots)
-        padded, grads = torch.zeros(16, layout.total, **options), torch.zeros(16, layout.total, **options)
-        window = slice(layout.lead, layout.lead + in_features)
-        slots = [slice(column, column + rank) for column in layout.slots]
-        _dropout_down(padded[:, window], [lora_a] * count, [draw] * count, 2.0, [padded[:, slot] for slot in slots])
-        # Each B beside its base weight, as a folded call copies it, into a buffer as wide as the weight's window.
-        targets = [
-            torch.zeros(16, stop - start, **options)[:, column - start : column - start + rank]
-            for (start, stop), column in zip(layout.windows, layout.slots, strict=True)
-        ]
-        copy_into_folds([torch.zeros(16, rank, **options)] * count, targets)
-        _dropout_grads(
-            [grads[:, slot] for slot in slots],
-            [lora_a] * count,
-            padded[:, window],
-            [draw] * count,
-            2.0,
-            grads[:, window],
-        )
-    # Each count of adapters a launch takes, alone and adding into the input gradient of the linears before it.
-    for adapters in range(1, _LAUNCH_ADAPTERS + 1):
-        for into in (None, torch.zeros_like(rows)):
-            _dropout_grads(
-                [torch.zeros(16, rank, **options)] * adapters, [lora_a] * adapters, rows, [draw] * adapters, 2.0, into
+    for store in (False, True) if in_features % _BITS_ALIGN == 0 else (False,):
+
+        def bits(m: int, count: int, store: bool = store) -> torch.Tensor | None:
+            return torch.zeros(count, m, in_features // 8, device=device, dtype=torch.uint8) if store else None
+
+        _dropout_down(rows, [lora_a], [draw], bits=bits(16, 1))
+        # Adapters a launch takes together sit a row count's ranks apart, a distance the kernel specializes on: under a
+        # rank that is no multiple of 16, an odd row count runs another binary.
+        _dropout_down(torch.zeros(17, in_features, **options), [lora_a] * 2, [draw] * 2, bits=bits(17, 2))
+        # The fold's layouts: the input beside its adapters' low-rank activations in one wider buffer, and their input
+        # gradients read from and added into another.
+        trailing = (_trailing_layout(in_features, rank, count) for count in range(1, _LAUNCH_ADAPTERS + 1))
+        for layout in (_pair_layout(in_features, rank), *trailing):
+            count = len(layout.slots)
+            padded, grads = torch.zeros(16, layout.total, **options), torch.zeros(16, layout.total, **options)
+            window = slice(layout.lead, layout.lead + in_features)
+            slots = [slice(column, column + rank) for column in layout.slots]
+            stored = bits(16, count)
+            _dropout_down(
+                padded[:, window], [lora_a] * count, [draw] * count, 2.0, [padded[:, slot] for slot in slots], stored
             )
+            # Each B beside its base weight, as a folded call copies it, into a buffer as wide as the weight's window.
+            targets = [
+                torch.zeros(16, stop - start, **options)[:, column - start : column - start + rank]
+                for (start, stop), column in zip(layout.windows, layout.slots, strict=True)
+            ]
+            copy_into_folds([torch.zeros(16, rank, **options)] * count, targets)
+            _dropout_grads(
+                [grads[:, slot] for slot in slots],
+                [lora_a] * count,
+                padded[:, window],
+                [draw] * count,
+                2.0,
+                grads[:, window],
+                stored,
+            )
+        # Each count of adapters a launch takes, alone and adding into the input gradient of the linears before it.
+        for adapters in range(1, _LAUNCH_ADAPTERS + 1):
+            for into in (None, torch.zeros_like(rows)):
+                _dropout_grads(
+                    [torch.zeros(16, rank, **options)] * adapters,
+                    [lora_a] * adapters,
+                    rows,
+                    [draw] * adapters,
+                    2.0,
+                    into,
+                    bits(16, adapters),
+                )
