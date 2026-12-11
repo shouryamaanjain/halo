@@ -710,6 +710,60 @@ def test_an_input_laid_out_for_a_refused_fold_draws_as_a_contiguous_one(kind: st
             raise AssertionError("unfolded projections took known low-rank activations on an input laid out to fold")
 
 
+class _CopyReads(TorchDispatchMode):
+    """The address each copy or clone reads, in the order they run."""
+
+    def __init__(self):
+        super().__init__()
+        self.sources: list[int] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten.copy_.default:
+            self.sources.append(args[1].data_ptr())
+        elif func is torch.ops.aten.clone.default:
+            self.sources.append(args[0].data_ptr())
+        return func(*args, **(kwargs or {}))
+
+
+def test_the_fold_relays_every_frozen_weight_in_address_order():
+    """The fold lays out the q, k, v, o, gate and up weights and copies each other frozen weight past the size it
+    leaves alone into a storage of its own, reading them in the order their memory lies, not the modules', each
+    keeping its values; the adapters stay where they are."""
+    model = _tiny_model(torch.bfloat16)
+    frozen = [p for p in model.parameters() if not p.requires_grad]
+    # Copied last to first while the old copies stay, so their memory lies against the modules' order.
+    copies = [p.data.clone() for p in reversed(frozen)]
+    for p, moved in zip(reversed(frozen), copies, strict=True):
+        p.data = moved
+    del copies
+    values = [p.detach().clone() for p in frozen]
+    addresses = [p.data_ptr() for p in frozen]
+    assert addresses != sorted(addresses), "the weights' memory lies in the modules' order, which tells nothing"
+    adapters = {id(p): p.data_ptr() for p in model.parameters() if p.requires_grad}
+    with mock.patch.object(family, "_SMALL_POOL_BYTES", 0), _CopyReads() as reads:
+        assert family._fold_layers(model) == 6 * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
+    assert reads.sources == sorted(addresses), "the relay read the weights out of the order their memory lies"
+    for p, value, address in zip(frozen, values, addresses, strict=True):
+        assert p.data_ptr() != address and torch.equal(p, value), "the relay left a weight or changed its values"
+    assert all(p.data_ptr() == adapters[id(p)] for p in model.parameters() if p.requires_grad), "an adapter moved"
+    storages = [p.untyped_storage().data_ptr() for p in model.parameters()]
+    assert len(set(storages)) == len(storages), "two weights share a storage after the relay"
+
+
+def test_the_relay_refuses_a_weight_twice_or_a_trainable_one():
+    """Each refusal comes before the relay moves any weight."""
+    weight = nn.Parameter(torch.randn(64, 32, device="cuda"), requires_grad=False)
+    trainable = nn.Parameter(torch.randn(64, 32, device="cuda"))
+    address = weight.data_ptr()
+    for moves, others in (([(weight, 8, 0), (weight, 8, 0)], []), ([(weight, 8, 0)], [weight]), ([], [trainable])):
+        try:
+            lora_kernels.relay_weights(moves, others)
+        except ValueError:
+            continue
+        raise AssertionError(f"the relay took {len(moves)} moves and {len(others)} others it should refuse")
+    assert weight.data_ptr() == address, "a refused relay moved a weight"
+
+
 def test_the_norm_writes_into_a_wider_buffer():
     """A sandwich norm written into a view of a wider buffer equals it written alone bit for bit, and so does the input
     gradient, the norm's taken as laid out in a wider buffer too; a buffer of another shape or of rows out of line
@@ -842,6 +896,8 @@ def run(ctx) -> dict:
             f"refused_fold[{kind}]_draws_contiguous",
             lambda: test_an_input_laid_out_for_a_refused_fold_draws_as_a_contiguous_one(kind),
         )
+    record_check(checks, "fold_relays_in_address_order", test_the_fold_relays_every_frozen_weight_in_address_order)
+    record_check(checks, "relay_refusals", test_the_relay_refuses_a_weight_twice_or_a_trainable_one)
     record_check(checks, "norm_into_wider_buffer", test_the_norm_writes_into_a_wider_buffer)
     record_check(checks, "next_norm_into_wider_buffer", test_the_next_norm_writes_into_a_wider_buffer)
     record_check(checks, "sigmoid_gate_into_wider_buffer", test_the_sigmoid_gate_writes_into_a_wider_buffer)

@@ -7,6 +7,7 @@ cannot take runs upstream's forward, saved here as the reference."""
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import dataclass
 
 import torch
@@ -32,9 +33,11 @@ from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import (
     LinearWeights,
-    fold_base_weights,
-    fold_trailing_weights,
     folded_input,
+    plan_base_fold,
+    plan_trailing_fold,
+    relay_weights,
+    relayable,
     shared_input_linears,
     supports_fused_dropout,
     uses_fused_dropout,
@@ -79,6 +82,9 @@ _GLU_ATTR = "_halo_glu_combine"
 # A parked input embedding stays parked: every call reads it.
 _PARKED_ATTR = "_halo_vision_parked"
 _FOLDED_ATTR = "_halo_lora_folded"
+# The caching allocator serves requests of up to this many bytes from its small pool, apart from the memory of the
+# large weights the fold packs, so the fold leaves weights this small where they are.
+_SMALL_POOL_BYTES = 1 << 20
 # The reason of a call off CUDA or empty: expected, so never logged.
 _EXPECTED_FALLBACK = "input off CUDA or empty"
 # Where transformers' flash attention reads a row's document bounds; without them it infers them on the host.
@@ -759,9 +765,10 @@ def _input_embedding_weights(model: nn.Module) -> list[nn.Parameter]:
 def _fold_layers(model: nn.Module) -> int:
     """Lay out the frozen base weights of each decoder layer in ``model`` for the fold of its LoRA projections, the
     MLP's gate and up pair (see ``fold_base_weights``), the attention's q, k and v and its o projection (see
-    ``fold_trailing_weights``), each old copy's memory back to the device before the next; returns how many weights it
-    laid out."""
-    folded = 0
+    ``fold_trailing_weights``), and move them with each other frozen weight of ``model`` on the device that is past the
+    allocator's small pool and owns its storage alone, in the order their memory lies (see ``relay_weights``); returns
+    how many weights it laid out."""
+    moves = []
     for layer in model.modules():
         if not isinstance(layer, glimmer.MuseGlimmerTextDecoderLayer):
             continue
@@ -769,14 +776,8 @@ def _fold_layers(model: nn.Module) -> int:
         if type(mlp) is glimmer.MuseGlimmerTextMLP:
             gate, up = mlp.gate_proj, mlp.up_proj
             rank = _adapter_rank(gate)
-            if (
-                rank is not None
-                and rank == _adapter_rank(up)
-                and gate.active_adapters == up.active_adapters
-                and fold_base_weights(gate.base_layer.weight, up.base_layer.weight, rank)
-            ):
-                folded += 2
-                torch.cuda.empty_cache()
+            if rank is not None and rank == _adapter_rank(up) and gate.active_adapters == up.active_adapters:
+                moves += plan_base_fold(gate.base_layer.weight, up.base_layer.weight, rank) or ()
         if type(attn) is not glimmer.MuseGlimmerTextAttention:
             continue
         for group in ((attn.q_proj, attn.k_proj, attn.v_proj), (attn.o_proj,)):
@@ -784,10 +785,26 @@ def _fold_layers(model: nn.Module) -> int:
             names = {tuple(module.active_adapters) for module in group if _adapter_rank(module) is not None}
             if len(ranks) != 1 or None in ranks or len(names) != 1:
                 continue
-            if fold_trailing_weights([module.base_layer.weight for module in group], ranks.pop()):
-                folded += len(group)
-                torch.cuda.empty_cache()
-    return folded
+            moves += plan_trailing_fold([module.base_layer.weight for module in group], ranks.pop()) or ()
+    if not moves:
+        return 0
+    planned = {id(p) for p, _, _ in moves}
+    users = Counter(
+        t.untyped_storage().data_ptr()
+        for _, t in (*model.named_parameters(remove_duplicate=False), *model.named_buffers(remove_duplicate=False))
+    )
+    others = [
+        p
+        for p in model.parameters()
+        if id(p) not in planned
+        and p.nbytes > _SMALL_POOL_BYTES
+        and not is_parked(p)
+        and relayable(p)
+        and users[p.untyped_storage().data_ptr()] == 1
+    ]
+    relay_weights(moves, others)
+    torch.cuda.empty_cache()
+    return len(moves)
 
 
 def _adapter_rank(module: nn.Module) -> int | None:
@@ -804,7 +821,7 @@ def _fold_frozen_weights(composite: nn.Module) -> None:
     if _FOLDED_ATTR in model.__dict__ or not uses_lora_fold():
         return
     model.__dict__[_FOLDED_ATTR] = True
-    if folded := _fold_layers(model):
+    if folded := _fold_layers(composite):
         # The steps the stash and the layer graphs measure start from here.
         torch.cuda.reset_peak_memory_stats()
         if is_global_main_process():
@@ -916,8 +933,9 @@ def _composite_forward(
     :func:`_takes_fused_head` takes its loss on the fused head, returning no logits but their token accuracy, and the
     text model takes :func:`_flash_mask_mapping`'s masks where they apply."""
     if pixel_values is None and pixel_values_videos is None and self.training and torch.is_grad_enabled():
-        _fold_frozen_weights(self)
+        # Parked first, so the fold's relay packs the weights left on the device into the memory parking gave back.
         _park_frozen_weights(self)
+        _fold_frozen_weights(self)
     tokens = input_ids.shape if input_ids is not None else None if inputs_embeds is None else inputs_embeds.shape[:2]
     masks = _flash_mask_mapping(self.model.language_model.config, attention_mask, cache, tokens)
     inputs = {

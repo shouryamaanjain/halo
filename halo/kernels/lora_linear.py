@@ -805,16 +805,22 @@ def fold_window(weight: torch.Tensor) -> tuple[torch.Tensor, int] | None:
     return torch.as_strided(weight.data, (rows, width), (width, 1), 0), column
 
 
-def _foldable(p: torch.nn.Parameter) -> bool:
-    """A whole contiguous frozen CUDA weight with a storage of its own, which the fold can lay out."""
+def relayable(p: torch.nn.Parameter) -> bool:
+    """A whole contiguous frozen CUDA weight, a plain tensor with a storage of its own, which :func:`relay_weights` can
+    move."""
     return (
-        p.is_cuda
-        and p.dim() == 2
+        type(p.data) is torch.Tensor
+        and p.is_cuda
         and not p.requires_grad
         and p.is_contiguous()
         and p.storage_offset() == 0
         and p.untyped_storage().nbytes() == p.nbytes
     )
+
+
+def _foldable(p: torch.nn.Parameter) -> bool:
+    """A 2-D :func:`relayable` weight, which the fold can lay out."""
+    return p.dim() == 2 and relayable(p)
 
 
 def _lay_out(p: torch.nn.Parameter, extra: int, column: int) -> None:
@@ -836,17 +842,34 @@ def _distinct_foldable(weights: Sequence[torch.nn.Parameter]) -> bool:
     )
 
 
+# A weight's fold layout: the parameter, the columns its buffer adds, and the column the weight starts at.
+FoldMove = tuple[torch.nn.Parameter, int, int]
+
+
+def plan_base_fold(gate: torch.nn.Parameter, up: torch.nn.Parameter, rank: int) -> tuple[FoldMove, ...] | None:
+    """Where :func:`fold_base_weights` lays out a gate and up pair, without moving them; ``None`` where it would not."""
+    if up.shape != gate.shape or not _distinct_foldable((gate, up)):
+        return None
+    return ((gate, rank, rank), (up, rank, 0))
+
+
 def fold_base_weights(gate: torch.nn.Parameter, up: torch.nn.Parameter, rank: int) -> bool:
     """Lay out the frozen base weights of a gate and up pair, ``[out, in]`` each, for the fold: ``gate`` as the window
     past the first ``rank`` columns of an ``[out, in + rank]`` buffer and ``up`` as the window before its last
     ``rank``, the columns beside each left for its adapter's B, which each folded call copies in. Each keeps its shape
     and values. Returns whether it laid them out: both whole contiguous CUDA weights of one shape and dtype, each with
     a storage of its own."""
-    if up.shape != gate.shape or not _distinct_foldable((gate, up)):
-        return False
-    _lay_out(gate, rank, rank)
-    _lay_out(up, rank, 0)
-    return True
+    plan = plan_base_fold(gate, up, rank)
+    for p, extra, column in plan or ():
+        _lay_out(p, extra, column)
+    return plan is not None
+
+
+def plan_trailing_fold(weights: Sequence[torch.nn.Parameter], rank: int) -> tuple[FoldMove, ...] | None:
+    """Where :func:`fold_trailing_weights` lays out ``weights``, without moving them; ``None`` where it would not."""
+    if not 1 <= len(weights) <= _LAUNCH_ADAPTERS or not _distinct_foldable(weights):
+        return None
+    return tuple((p, (index + 1) * rank, 0) for index, p in enumerate(weights))
 
 
 def fold_trailing_weights(weights: Sequence[torch.nn.Parameter], rank: int) -> bool:
@@ -855,11 +878,27 @@ def fold_trailing_weights(weights: Sequence[torch.nn.Parameter], rank: int) -> b
     rank]`` buffer, its last ``rank`` columns left for its adapter's B, which each folded call copies in, and zeros
     between. Each keeps its shape and values. Returns whether it laid them out: whole contiguous CUDA weights of one
     input width and dtype, each with a storage of its own."""
-    if not 1 <= len(weights) <= _LAUNCH_ADAPTERS or not _distinct_foldable(weights):
-        return False
-    for index, p in enumerate(weights):
-        _lay_out(p, (index + 1) * rank, 0)
-    return True
+    plan = plan_trailing_fold(weights, rank)
+    for p, extra, column in plan or ():
+        _lay_out(p, extra, column)
+    return plan is not None
+
+
+def relay_weights(moves: Sequence[FoldMove], others: Sequence[torch.nn.Parameter]) -> None:
+    """Lay out each weight of ``moves`` for its fold and copy each of ``others``, :func:`relayable` weights, into a
+    storage of its own, one weight at a time in the order their memory lies on the device. The memory each weight
+    leaves then joins the free run behind the weights before it, which the caching allocator hands the next buffers
+    that fit, so the weights stay packed. Laid out in place, each wider buffer would leave its old weight's memory as a
+    gap between weights that stay where they are, which a step's tensors then fill in pieces, raising the memory the
+    allocator reserves above what they use."""
+    planned = {id(p) for p, _, _ in moves}
+    if len(planned) != len(moves) or any(id(p) in planned or not relayable(p) for p in others):
+        raise ValueError("relay_weights takes each weight once, and others only relayable weights.")
+    for p, extra, column in sorted([*moves, *((p, 0, 0) for p in others)], key=lambda move: move[0].data_ptr()):
+        if extra:
+            _lay_out(p, extra, column)
+        else:
+            p.data = p.data.clone()
 
 
 @dataclass(frozen=True)
