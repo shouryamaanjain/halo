@@ -17,7 +17,7 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.kernels import lora_linear
+from halo.kernels import lora_linear, weight_codec
 from halo.models import layer_graphs, recompute_stash
 from halo.models.attention.fa3_varlen import install_flash_attention_3_direct_varlen
 from halo.models.families import muse_glimmer as family
@@ -33,6 +33,9 @@ LENGTH = 96
 CAPTURE_STEP = layer_graphs.STABLE_STEPS
 # The optimizer step whose forward first stashes eagerly.
 STASH_STEP = recompute_stash.MEASURED_STEPS
+# Bytes a held copy back moves from pinned host memory on the side stream ahead of each weight's planes, about 18 ms over
+# the H100 host's link, so a decode that did not wait for its copy runs while the copy is under way.
+DELAY_BYTES = 256 * 2**20
 # FA3 has no kernel for the tiny config's head_dim of 32.
 HEAD_DIM = 64
 RANK = 8
@@ -117,7 +120,7 @@ def _layers(model) -> torch.nn.ModuleList:
 
 
 @contextlib.contextmanager
-def _session(graphs: bool, host_weights: bool = False):
+def _session(graphs: bool, host_weights: bool = False, codec: bool = True):
     """A fresh process-wide graph session and stash budget, the last ones' optimizer hooks removed, the knobs and FA3's
     deterministic backward."""
     for hook in (layer_graphs._session._hook, recompute_stash._budget._hook):
@@ -128,6 +131,7 @@ def _session(graphs: bool, host_weights: bool = False):
     env = {
         "HALO_LAYER_GRAPHS": "1" if graphs else "0",
         "HALO_HOST_WEIGHTS": "1" if host_weights else "0",
+        "HALO_HOST_WEIGHT_CODEC": "1" if codec else "0",
         "FLASH_ATTENTION_DETERMINISTIC": "1",
     }
     with mock.patch.dict(os.environ, env):
@@ -144,17 +148,19 @@ def _train(
     before_backward=None,
     host_weights: bool = False,
     fold: bool = False,
+    codec: bool = True,
 ):
     """One optimizer step per entry of ``steps``: its batches' losses summed before one backward, or with
     ``accumulate`` a backward each. Returns the losses, the adapter weights after and the session; ``watch(step,
     session)`` runs after each step, and ``before_backward(step)`` between a summed loss's forwards and its backward.
-    ``host_weights`` lets the eager stash hold frozen weights on the host, and ``fold`` lays out ``model``'s q, k, v,
-    o, gate and up base weights for their fold first: a deepcopy lays them out contiguous again."""
+    ``host_weights`` lets the eager stash hold frozen weights on the host, copied back as 12-bit planes with ``codec``,
+    and ``fold`` lays out ``model``'s q, k, v, o, gate and up base weights for their fold first: a deepcopy lays them
+    out contiguous again."""
     if fold:
         assert family._fold_layers(model) == 6 * LAYERS, "the fold laid out fewer than each layer's six projections"
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
     losses = []
-    with _session(graphs, host_weights) as session:
+    with _session(graphs, host_weights, codec) as session:
         torch.cuda.manual_seed(seed)
         for index, batches in enumerate(steps):
             optimizer.zero_grad(set_to_none=True)
@@ -958,20 +964,86 @@ def _held(layer) -> object | None:
     return layer.__dict__.get(recompute_stash._WEIGHTS_ATTR)
 
 
+def _codec_takes(weight: torch.Tensor) -> bool:
+    """Whether the codec keeps ``weight`` as planes, counted here on its own: no more than its share of the elements
+    fall outside the sixteen consecutive exponents that hold the most of them. A folded buffer's zero columns count."""
+    exponents = (weight.reshape(-1).view(torch.int16).to(torch.int32) >> 7) & 0xFF
+    counts = torch.bincount(exponents.cpu(), minlength=256)
+    best = max(int(counts[base : base + 16].sum()) for base in range(256 - 15))
+    return weight.numel() - best <= weight.numel() * weight_codec._MAX_OUTSIDE_SHARE
+
+
+@contextlib.contextmanager
+def _staged_late(stages: list, decodes: list):
+    """Each copy back's planes staged on the side stream behind a copy of ``DELAY_BYTES``, into a buffer the compute
+    stream first overwrites with other bits, so a decode that ran before its copy would rebuild those bits and not
+    planes an earlier encode or step left in that memory. Under the image's one hardware queue the copies queued ahead
+    of a decode hold it back whether or not it waits, so each decode also checks that its stream waited for the event
+    recorded on the side stream after its stage. Only copies run there: a kernel on the side stream ahead of the stage,
+    a sleep say, would hold back every later command until it ended, the decode too. The streams each stage and each
+    decode ran on are appended to ``stages`` and ``decodes``."""
+    stage, decode = recompute_stash.stage_planes, recompute_stash.decode_staged
+    record, wait_event = torch.cuda.Event.record, torch.cuda.Stream.wait_event
+    compute = torch.cuda.current_stream()
+    filler = torch.full((DELAY_BYTES,), 0xA5, dtype=torch.uint8).pin_memory()
+    sink = torch.empty(DELAY_BYTES, dtype=torch.uint8, device="cuda")
+    unrecorded, recorded_after, waited = [], {}, []
+
+    def late(encoded, buffer):
+        side = torch.cuda.current_stream()
+        stages.append(side)
+        with torch.cuda.stream(compute):
+            buffer.fill_(0x5A)
+        side.wait_stream(compute)
+        sink.copy_(filler, non_blocking=True)
+        stage(encoded, buffer)
+        unrecorded.append((buffer.data_ptr(), side))
+
+    def recorded(event, stream=None):
+        record(event, stream)
+        on = stream if stream is not None else torch.cuda.current_stream()
+        for ptr, side in [item for item in unrecorded if item[1] == on]:
+            recorded_after[ptr] = event
+            unrecorded.remove((ptr, side))
+
+    def waits(stream, event):
+        waited.append((stream, event))
+        return wait_event(stream, event)
+
+    def watched(buffer, encoded, target):
+        stream = torch.cuda.current_stream()
+        decodes.append(stream)
+        event = recorded_after.pop(buffer.data_ptr(), None)
+        assert event is not None and any(s == stream and e is event for s, e in waited), (
+            "a decode was queued without its stream waiting for the event after its stage"
+        )
+        decode(buffer, encoded, target)
+
+    with (
+        mock.patch.object(recompute_stash, "stage_planes", late),
+        mock.patch.object(recompute_stash, "decode_staged", watched),
+        mock.patch.object(torch.cuda.Event, "record", recorded),
+        mock.patch.object(torch.cuda.Stream, "wait_event", waits),
+    ):
+        yield
+
+
 @contextlib.contextmanager
 def _host_link(limit: int, held_layers: float, measured: list):
     """A stash budget of ``limit`` bytes, and a link that copies ``held_layers`` layers' frozen weights back in its
-    share of a backward of one second; the measured backward's own time is appended to ``measured``."""
+    share of a backward of one second, as the 12-bit planes the codec moves where it is on; the measured backward's own
+    time is appended to ``measured``."""
     seconds = recompute_stash._Budget._seconds
-    weight_bytes = []
+    link_bytes = []
 
     def one_second(budget, first, last):
         measured.append(seconds(budget, first, last))
-        weight_bytes.append(budget.weight_bytes)
+        codec = recompute_stash.uses_host_weight_codec() and 0 < budget.link_bytes < budget.weight_bytes
+        link_bytes.append(budget.link_bytes if codec else budget.weight_bytes)
         return 1.0
 
     def rate(device):
-        return held_layers * weight_bytes[-1] / recompute_stash.WEIGHT_COPY_SHARE
+        return held_layers * link_bytes[-1] / recompute_stash.WEIGHT_COPY_SHARE
 
     with (
         mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, headroom: limit),
@@ -998,14 +1070,19 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool
     their recompute, reading the pinned copies in place meanwhile, and the room they leave keeps the latest layers'
     outputs whole, where the budget alone keeps one layer's. The device holds the stash and gives up the weights' bytes,
     every weight is back on the device after each step, and the steps match the eager ones bit for bit; with the knob
-    off the budget keeps one layer's outputs whole. With ``fold`` the q, k, v, o, gate and up base weights sit in the
-    buffers of their fold, and the stash holds each buffer whole, its B columns too."""
+    off the budget keeps one layer's outputs whole. The codec copies back as 12-bit planes each held storage with few
+    enough elements outside its sixteen exponents, and the rest raw: only copies run on the side stream, each stage
+    behind a long copy there, and the layer's next call decodes the planes on its own stream once the copy is in, every
+    bit; with its knob off the weights come back raw. With ``fold`` the q, k, v, o, gate and up base weights sit in
+    the buffers of their fold, and the stash holds each buffer whole, its B columns too: the tiny k and v buffers' zero
+    columns come back raw."""
     steps = _batches(STASH_STEP + 2)
     eager = _eager(model, steps, fold=fold)
     probe = copy.deepcopy(model)
     if fold:
         family._fold_layers(probe)
-    weight_bytes = sum(p.untyped_storage().nbytes() for p in family._frozen_weights(_layers(probe)[0]))
+    storages = [p.untyped_storage().nbytes() for p in family._frozen_weights(_layers(probe)[0])]
+    weight_bytes = sum(storages)
     del probe
     limit = LAYERS * FIRST_STASH_BYTES + REST_STASH_BYTES
     known = _host_plan_known(weight_bytes, 2)
@@ -1013,23 +1090,31 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool
     originals = [p.detach().clone() for p in family._frozen_weights(_layers(model)[0])]
     memory = {}
 
-    def held_run(host_weights: bool) -> None:
+    def held_run(host_weights: bool, codec: bool = True) -> None:
         # In a function of its own, so nothing of one run, such as its trained weights, is alive in the next's memory.
         trained = copy.deepcopy(model)
         layers = _layers(trained)
         first = family._frozen_weights(layers[0])
 
-        def before_backward(step, host_weights=host_weights, layers=layers, first=first):
+        def before_backward(step, host_weights=host_weights, codec=codec, layers=layers, first=first):
             if step < STASH_STEP:
                 return
             budget = recompute_stash._budget
             away = budget.host.away if budget.host is not None else 0
-            memory[host_weights] = (torch.cuda.memory_allocated(), budget.held, away)
+            memory[host_weights, codec] = (torch.cuda.memory_allocated(), budget.held, away)
             for index, layer in enumerate(layers):
                 held = _held(layer)
                 assert (held is not None and held.away) == (host_weights and index < 2), (step, index)
             if host_weights:
                 held = _held(layers[0])
+                encoded = [planes is not None for planes in held.encoded]
+                assert encoded == [codec and _codec_takes(host) for host in held.host], (codec, encoded)
+                assert any(encoded) == codec, (codec, encoded)
+                raw = sum(host.nbytes for host, planes in zip(held.host, held.encoded, strict=True) if planes is None)
+                staged = [(n, host.nbytes) for n, host in zip(held.staged, held.host, strict=True) if n]
+                assert all(n < raw_bytes for n, raw_bytes in staged), staged
+                inbound = sum(held.staged) + raw
+                assert (inbound < held.nbytes) == codec, (codec, inbound, held.nbytes)
                 for p, host, original in zip(first, held.host, originals, strict=True):
                     at = host.data_ptr() + p.storage_offset() * p.element_size()
                     assert p.data_ptr() == at and torch.equal(p, original), step
@@ -1041,8 +1126,12 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool
             budget = recompute_stash._budget
             assert budget.host is None or (budget.host.away == 0 and not budget.host.pending), step
 
-        measured = []
-        with _host_link(limit, 2.5, measured), _counting_stashed_projections() as taken:
+        measured, stages, decodes = [], [], []
+        with (
+            _host_link(limit, 2.5, measured),
+            _staged_late(stages, decodes),
+            _counting_stashed_projections() as taken,
+        ):
             totals = [0]
 
             def watch(step, session, all_back=all_back):
@@ -1057,26 +1146,37 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool
                 before_backward=before_backward,
                 host_weights=host_weights,
                 fold=fold,
+                codec=codec,
             )
         counts = [after - before for before, after in zip(totals, totals[1:], strict=False)]
         whole_alone = len(STASH_SIZES) + LAYERS - 1
-        assert counts == [0] * STASH_STEP + [known if host_weights else whole_alone] * 2, (host_weights, counts)
+        expected = known if host_weights else whole_alone
+        assert counts == [0] * STASH_STEP + [expected] * 2, (host_weights, codec, counts)
+        if host_weights and codec:
+            side = recompute_stash._budget.host.stream
+            assert stages and all(stream == side for stream in stages), stages
+            assert len(decodes) >= len(stages) and all(stream != side for stream in decodes), decodes
+        else:
+            assert not stages and not decodes, (stages, decodes)
         assert not host_weights or (measured and all(seconds > 0 for seconds in measured)), measured
         held = _held(layers[0])
         for index, (p, original) in enumerate(zip(first, originals, strict=True)):
             assert torch.equal(p, original) and (held is None or p.data_ptr() != held.host[index].data_ptr()), index
         _same_run(eager, run)
 
-    for host_weights in (True, False):
-        held_run(host_weights)
-    (on, held_on, away_on), (off, held_off, _) = memory[True], memory[False]
-    assert away_on == 2 * weight_bytes and on - off == held_on - held_off - away_on, (
-        on,
-        off,
-        held_on,
-        held_off,
-        away_on,
-    )
+    for host_weights, codec in ((True, True), (True, False), (False, True)):
+        held_run(host_weights, codec)
+    off, held_off, _ = memory[False, True]
+    for codec in (True, False):
+        on, held_on, away_on = memory[True, codec]
+        assert away_on == 2 * weight_bytes and on - off == held_on - held_off - away_on, (
+            codec,
+            on,
+            off,
+            held_on,
+            held_off,
+            away_on,
+        )
 
 
 def _step_grads(model, batch, seed: int = 1234, fold: bool = False) -> tuple[torch.Tensor, dict]:
@@ -1215,6 +1315,37 @@ def test_only_whole_frozen_weights_are_held(model) -> None:
         assert recompute_stash._holdable(layer, [frozen]) == () and store.away == frozen.nbytes
         recompute_stash.weights_on_device(layer)
         assert [id(p) for p in recompute_stash._holdable(layer, [frozen])] == [id(frozen)] and store.away == 0
+
+
+def test_a_copy_back_waits_for_room_for_the_whole_weights(model) -> None:
+    """A copy back of planes starts only once the budget has room for the held weights' whole bytes, and takes them all
+    off the bytes away: the layer's next call decodes into the weights' whole size while the staging buffers still
+    hold the planes. Each stage is staged late on the side stream, and its decode queued on the compute stream right
+    after it, so the weights come back bit for bit only if each decode waits for its copy."""
+    layer = _layers(copy.deepcopy(model))[0]
+    weights = recompute_stash._holdable(layer, family._frozen_weights(layer))
+    originals = [p.detach().clone() for p in weights]
+    stages, decodes = [], []
+    with _session(graphs=False, host_weights=True), _staged_late(stages, decodes):
+        store = recompute_stash._HostWeights(weights[0].device, 1, 1.0, 1.0, codec=True)
+        store.hold(layer, weights)
+        held = _held(layer)
+        raw = sum(host.nbytes for host, planes in zip(held.host, held.encoded, strict=True) if planes is None)
+        moved = sum(held.staged) + raw
+        assert any(planes is not None for planes in held.encoded) and moved < held.nbytes - 1, (moved, held.nbytes)
+        budget = recompute_stash._Budget()
+        budget.held, budget.limit = 0, held.nbytes - 1 - store.away
+        store.copy_back_ahead(budget)
+        assert held.arrived is None and store.away == held.nbytes, (held.arrived, store.away, held.nbytes)
+        budget.limit += 1
+        store.copy_back_ahead(budget)
+        assert held.arrived is not None and store.away == 0, (held.arrived, store.away)
+        store.bring_back(held)
+        assert store.away == 0 and not store.pending and not held.away, (store.away, store.pending)
+        assert stages and all(stream == store.stream for stream in stages), stages
+        assert len(decodes) == len(stages) and all(stream != store.stream for stream in decodes), decodes
+        for p, host, original in zip(weights, held.host, originals, strict=True):
+            assert p.is_cuda and p.data_ptr() != host.data_ptr() and torch.equal(p, original)
 
 
 def test_a_restarted_measurement_brings_held_weights_back(model) -> None:
@@ -1370,6 +1501,9 @@ def run(ctx) -> dict:
         checks, "call_reads_held_weights", lambda: test_a_call_between_forward_and_recompute_reads_held_weights(model)
     )
     record_check(checks, "holds_whole_frozen_weights", lambda: test_only_whole_frozen_weights_are_held(model))
+    record_check(
+        checks, "copy_back_room_for_whole", lambda: test_a_copy_back_waits_for_room_for_the_whole_weights(model)
+    )
     record_check(
         checks, "restart_brings_weights_back", lambda: test_a_restarted_measurement_brings_held_weights_back(model)
     )

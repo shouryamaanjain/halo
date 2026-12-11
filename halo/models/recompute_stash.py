@@ -8,7 +8,9 @@ Where that memory leaves most calls of a forward only their first output, the ea
 their family names in pinned host memory from the end of their forward to their recompute, and the stash fills the
 device memory those leave. The latest calls then keep all their outputs, which the backward takes first, and the
 weights come back, latest call first, as it frees their room. A forward holds as many calls' weights as the link copies
-back in a share of the measured backward. ``HALO_HOST_WEIGHTS=0`` keeps every weight on the device."""
+back in a share of the measured backward. ``HALO_HOST_WEIGHTS=0`` keeps every weight on the device. The copies back move
+each bf16 weight as 12-bit planes (:mod:`halo.kernels.weight_codec`), so the link brings back 4/3 as many weights in that
+share, and the layer's next call decodes them on its own stream; ``HALO_HOST_WEIGHT_CODEC=0`` copies their raw bytes."""
 
 from __future__ import annotations
 
@@ -25,6 +27,15 @@ from torch.utils.checkpoint import checkpoint, noop_context_fn
 from torch.utils.weak import WeakIdKeyDictionary
 
 from halo.env import env_flag
+from halo.kernels.weight_codec import (
+    Bf16Planes,
+    decode_staged,
+    encodable,
+    encode_bf16,
+    planes_bytes,
+    stage_planes,
+    staged_bytes,
+)
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.runtime.ranks import is_global_main_process
 
@@ -57,6 +68,11 @@ def uses_recompute_stash() -> bool:
 def uses_host_weights() -> bool:
     """``HALO_HOST_WEIGHTS`` (default on), read where the budget is set."""
     return env_flag("HALO_HOST_WEIGHTS", True)
+
+
+def uses_host_weight_codec() -> bool:
+    """``HALO_HOST_WEIGHT_CODEC`` (default on), read where the budget is set."""
+    return env_flag("HALO_HOST_WEIGHT_CODEC", True)
 
 
 def spare_bytes(reserved: int, headroom_fraction: float) -> int:
@@ -97,10 +113,11 @@ def checkpoints_on_device(layer: torch.nn.Module) -> bool:
 
 class _Budget:
     """Process-wide: how many optimizer steps made a call that could stash, their largest reserved peak, the largest
-    call's input with the bytes of the outputs it offered and of the weights it named, the most calls one forward made,
-    the calls of the forward and the recomputes of the backward under way, the bytes the stashes may hold once those
-    steps ran, the bytes they hold, and why stashing stopped, once it has; the marks timing those steps' forward and
-    backward on the device, and the plan and host weights of a budget that holds some calls' weights on the host."""
+    call's input with the bytes of the outputs it offered, of the weights it named and of their copy back, the most
+    calls one forward made, the calls of the forward and the recomputes of the backward under way, the bytes the stashes
+    may hold once those steps ran, the bytes they hold, and why stashing stopped, once it has; the marks timing those
+    steps' forward and backward on the device, and the plan and host weights of a budget that holds some calls' weights
+    on the host."""
 
     def __init__(self):
         self.steps = 0
@@ -109,6 +126,7 @@ class _Budget:
         self.largest = 0
         self.sizes: tuple[int, ...] = ()
         self.weight_bytes = 0
+        self.link_bytes = 0
         self.calls_per_forward = 0
         self.forward_calls = 0
         self.recomputes = 0
@@ -127,17 +145,20 @@ class _Budget:
             self._hook = register_optimizer_step_post_hook(self._on_optimizer_step)
         self.owners.add(layer)
 
-    def stash_count(self, key: torch.Tensor, sizes: Sequence[int], weight_bytes: int) -> tuple[int, bool]:
+    def stash_count(
+        self, key: torch.Tensor, sizes: Sequence[int], weight_bytes: int, link_bytes: int
+    ) -> tuple[int, bool]:
         """How many leading outputs of ``sizes`` bytes a call on ``key`` stashes, and whether it holds its frozen
-        weights of ``weight_bytes`` on the host until its recompute: the plan's for the call's place in the forward,
-        its outputs where they fit, otherwise the most that fit, leaving each later call of the forward room for its
-        first. The weights away from the device add to the room. While the first steps run, none, and the call is
-        recorded."""
+        weights of ``weight_bytes`` on the host until its recompute, whose copy back moves ``link_bytes`` with the
+        codec: the plan's for the call's place in the forward, its outputs where they fit, otherwise the most that fit, leaving each later call of the
+        forward room for its first. The weights away from the device add to the room. While the first steps run, none,
+        and the call is recorded."""
         self.forward_calls += 1
         if self.steps < MEASURED_STEPS:
             self.seen = True
             if key.numel() >= self.largest:
-                self.largest, self.sizes, self.weight_bytes = key.numel(), tuple(sizes), weight_bytes
+                self.largest, self.sizes = key.numel(), tuple(sizes)
+                self.weight_bytes, self.link_bytes = weight_bytes, link_bytes
             self.calls_per_forward = max(self.calls_per_forward, self.forward_calls)
             if self.forward_calls == 1:
                 self.recomputes = 0
@@ -153,11 +174,16 @@ class _Budget:
                 )
                 if self.host is not None:
                     host = self.host
+                    moved = (
+                        f", each call's copy back moving {self.link_bytes / 2**30:.2f} GiB of 12-bit planes"
+                        if host.codec
+                        else ""
+                    )
                     logger.info(
                         f"The first {host.calls} of a forward's {self.calls_per_forward} checkpointed calls hold their "
                         f"{self.weight_bytes / 2**30:.2f} GiB of frozen weights each in pinned host memory from their "
                         f"forward to their recompute, and the stash may hold that much more: the link copied "
-                        f"{host.rate / 1e9:.1f} GB/s in, beside a {host.backward * 1e3:.0f} ms backward."
+                        f"{host.rate / 1e9:.1f} GB/s in, beside a {host.backward * 1e3:.0f} ms backward{moved}."
                     )
         # A larger call than any measured would raise the peak past the one the limit was taken from.
         if key.numel() > self.largest:
@@ -198,9 +224,11 @@ class _Budget:
         """For each call of a forward, how many leading outputs it stashes and whether it holds its weights on the host.
         Every call stashes its first output and the latest calls all of theirs, since the backward takes those back
         first, and one call before them what is left. The earliest calls hold their weights: as many as the link copies
-        back in ``WEIGHT_COPY_SHARE`` of the last measured backward, and no more than leave every call but one its
-        whole stash. ``None`` where all but one call keep their whole stash without, the measured steps timed no
-        backward, or no call would hold its weights; the budget then stashes what fits."""
+        back in ``WEIGHT_COPY_SHARE`` of the last measured backward, as 12-bit planes where the codec is on and some of
+        the weights are bf16, and no more than leave every call but one its whole stash. ``None`` where all but one call keep their whole stash without, the measured
+        steps timed no backward, or no call would hold its weights; the budget then stashes what fits. A weight whose
+        planes would keep too many elements apart copies its raw bytes, more than the plan counted, and its recompute
+        may wait for it."""
         calls, sizes, weights, limit = self.calls_per_forward, self.sizes, self.weight_bytes, self.limit
         if calls < 2 or len(sizes) < 2 or not weights or limit < calls * sizes[0]:
             return None
@@ -210,12 +238,14 @@ class _Budget:
         if whole >= calls - 1 or backward is None:
             return None
         rate = _copy_in_rate(device)
+        codec = uses_host_weight_codec() and 0 < self.link_bytes < weights
+        link = self.link_bytes if codec else weights
         held = min(
-            int(WEIGHT_COPY_SHARE * rate * backward // weights), -(-(calls - 1 - whole) * rest // weights), calls - 1
+            int(WEIGHT_COPY_SHARE * rate * backward // link), -(-(calls - 1 - whole) * rest // weights), calls - 1
         )
         if held < 1:
             return None
-        self.host = _HostWeights(device, held, rate, backward)
+        self.host = _HostWeights(device, held, rate, backward, codec)
         room = limit + held * weights - calls * sizes[0]
         whole = min(room // rest, calls)
         counts = [1] * (calls - whole) + [len(sizes)] * whole
@@ -289,8 +319,12 @@ def _window(extent: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
 
 class _LayerWeights:
     """A layer's frozen ``weights``, each with the whole storage it sits in, copied once into pinned host memory that
-    the device reads in place while they are away from it, which ``store`` copies back. ``back`` holds their copies on
-    the device once ``arrived`` completes."""
+    the device reads in place while they are away from it, which ``store`` copies back. Where ``store`` uses the codec,
+    each bf16 storage is also encoded once, its planes and kept-apart elements in pinned host memory, which the copy
+    back moves in place of its bytes into a staging buffer of its own on the device: a buffer no larger than the
+    storage fits where the stash freed memory, as one buffer of the layer's planes would not. Once ``arrived``
+    completes, ``back`` holds the copies of the raw storages, and ``staging`` the planes of the rest, which the layer's
+    next call decodes into new memory."""
 
     def __init__(self, store: _HostWeights, weights: tuple[torch.nn.Parameter, ...]):
         self.store = store
@@ -309,20 +343,25 @@ class _LayerWeights:
             torch.as_tensor(_HostArray(view), device=e.device).view(e.dtype).view(e.shape)
             for view, e in zip(host, extents, strict=True)
         )
+        self.encoded: tuple[Bf16Planes | None, ...] = tuple(
+            encode_bf16(extent) if store.codec and encodable(extent) else None for extent in extents
+        )
+        self.staged = tuple(0 if planes is None else staged_bytes(planes) for planes in self.encoded)
         self.nbytes = sum(extent.nbytes for extent in extents)
         self.away = False
-        self.back: tuple[torch.Tensor, ...] | None = None
+        self.back: tuple[torch.Tensor | None, ...] | None = None
+        self.staging: tuple[torch.Tensor | None, ...] | None = None
         self.arrived: torch.cuda.Event | None = None
 
 
 class _HostWeights:
     """The frozen weights a forward's earliest ``calls`` calls hold in pinned host memory from their forward to their
     recompute: the side stream that copies them back, the layers whose weights are away in the order they left, and
-    those weights' bytes. ``rate`` and ``backward`` are what the plan measured: the link's bytes a second in and the
-    backward's seconds."""
+    the device bytes those weights left free. ``rate`` and ``backward`` are what the plan measured: the link's bytes a
+    second in and the backward's seconds. With ``codec``, each bf16 storage the codec takes moves as 12-bit planes."""
 
-    def __init__(self, device: torch.device, calls: int, rate: float, backward: float):
-        self.calls, self.rate, self.backward = calls, rate, backward
+    def __init__(self, device: torch.device, calls: int, rate: float, backward: float, codec: bool = False):
+        self.calls, self.rate, self.backward, self.codec = calls, rate, backward, codec
         self.stream = torch.cuda.Stream(device)
         self.pending: list[_LayerWeights] = []
         self.away = 0
@@ -343,37 +382,60 @@ class _HostWeights:
         self.pending.append(held)
 
     def copy_back(self, held: _LayerWeights) -> None:
-        """Start copying ``held``'s weights into new device memory on the side stream, after the device ran the work
-        queued before."""
+        """Start copying ``held``'s weights back on the side stream, after the device ran the work queued before: each
+        raw storage into new device memory, and the planes of each other one into a staging buffer, which
+        :meth:`bring_back` decodes. Only copies run on the side stream: with the image's one hardware queue, a kernel
+        there that waited for a copy would hold back every kernel queued after it."""
         device = held.weights[0].device
         # Allocated on the compute stream, whose queued work may still use the memory they reuse.
-        held.back = tuple(torch.empty(host.shape, dtype=host.dtype, device=device) for host in held.host)
+        held.back = tuple(
+            torch.empty(host.shape, dtype=host.dtype, device=device) if planes is None else None
+            for host, planes in zip(held.host, held.encoded, strict=True)
+        )
+        held.staging = tuple(
+            torch.empty(staged, dtype=torch.uint8, device=device) if staged else None for staged in held.staged
+        )
         self.stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(self.stream):
-            for back, host in zip(held.back, held.host, strict=True):
-                back.copy_(host, non_blocking=True)
+            for back, host, planes, staging in zip(held.back, held.host, held.encoded, held.staging, strict=True):
+                if planes is None:
+                    back.copy_(host, non_blocking=True)
+                else:
+                    stage_planes(planes, staging)
             held.arrived = torch.cuda.Event()
             held.arrived.record()
+        # The decode allocates the rest while the staging buffers live, so the copy counts the weights' whole bytes.
         self.away -= held.nbytes
 
     def copy_back_ahead(self, budget: _Budget) -> None:
         """Copy back the weights that left latest and are not on their way back yet, which the backward reads next,
-        while their bytes fit the budget beside what the stash holds."""
+        while their bytes fit the budget beside what the stash holds: all of them, as the decode of staged planes
+        allocates the weights whole."""
         for held in reversed(self.pending):
-            if held.back is not None:
+            if held.arrived is not None:
                 continue
             if budget.held + held.nbytes > budget.limit + self.away:
                 return
             self.copy_back(held)
 
     def bring_back(self, held: _LayerWeights) -> None:
-        """Point ``held``'s weights at their copies on the device, copying them back first if no copy started; the
-        compute stream waits for the copy."""
-        if held.back is None:
+        """Point ``held``'s weights at their copies on the device, copying them back first if no copy started: the
+        compute stream waits for the copy and decodes the planes it staged into new device memory, the largest weight
+        first, freeing each staging buffer as its decode is queued."""
+        if held.arrived is None:
             self.copy_back(held)
-        torch.cuda.current_stream(held.weights[0].device).wait_event(held.arrived)
-        for p, back in zip(held.weights, held.back, strict=True):
-            p.data = _window(back, p)
+        device = held.weights[0].device
+        torch.cuda.current_stream(device).wait_event(held.arrived)
+        back, staging = list(held.back), list(held.staging)
+        held.staging = None
+        # The largest first, each staging buffer freed once decoded, where the smaller weights after it may land.
+        for i in sorted(range(len(back)), key=lambda i: -held.host[i].nbytes):
+            if held.encoded[i] is not None:
+                back[i] = torch.empty(held.host[i].shape, dtype=held.host[i].dtype, device=device)
+                decode_staged(staging[i], held.encoded[i], back[i])
+                staging[i] = None
+        for p, copy in zip(held.weights, back, strict=True):
+            p.data = _window(copy, p)
         held.back, held.arrived, held.away = None, None, False
         self.pending = [other for other in self.pending if other is not held]
 
@@ -480,7 +542,16 @@ def plan_stash(
     count, holds, holdable = 0, False, ()
     if sizes and _budget.stopped is None and key.is_cuda:
         holdable = _holdable(layer, weights)
-        count, holds = _budget.stash_count(key, sizes, sum(p.untyped_storage().nbytes() for p in holdable))
+        weight_bytes = [p.untyped_storage().nbytes() for p in holdable]
+        # A copy back with the codec moves the planes of each bf16 storage of an even size and the raw bytes of the rest.
+        encoded = [
+            nbytes // 2 if p.dtype == torch.bfloat16 and nbytes % 4 == 0 else 0
+            for p, nbytes in zip(holdable, weight_bytes, strict=True)
+        ]
+        link_bytes = sum(
+            planes_bytes(numel) if numel else nbytes for numel, nbytes in zip(encoded, weight_bytes, strict=True)
+        )
+        count, holds = _budget.stash_count(key, sizes, sum(weight_bytes), link_bytes)
     # Planned or not, a later forward on the same input must find this one.
     stashes[key] = _Planned(sum(sizes[:count]), holdable if holds else ()) if count else None
     _budget.held += sum(sizes[:count])

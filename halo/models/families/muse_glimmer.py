@@ -51,6 +51,7 @@ from halo.kernels.sandwich_norm import (
     sandwich_residual,
     warm_sandwich_norm_kernels,
 )
+from halo.kernels.weight_codec import warm_weight_codec_kernels
 from halo.log import warn_once
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -58,7 +59,15 @@ from halo.models.head_transform import MuseHeadTransform
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.layer_graphs import build_graphed_forward
 from halo.models.parked_weights import is_parked, lookup_rows, park_weights, restore_weights, uses_weight_parking
-from halo.models.recompute_stash import plan_stash, stash_output, take_stashed_output, weights_on_device
+from halo.models.recompute_stash import (
+    plan_stash,
+    stash_output,
+    take_stashed_output,
+    uses_host_weight_codec,
+    uses_host_weights,
+    uses_recompute_stash,
+    weights_on_device,
+)
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
@@ -665,6 +674,12 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 for tokens in (16, 1 << 16):
                     torch.unique(torch.arange(tokens, device=weight.device), return_inverse=True)
     layouts = _glimmer_layouts(model)
+    # The recompute stash encodes a layer's bf16 weights at their first hold and decodes them at each copy back.
+    if uses_recompute_stash() and uses_host_weights() and uses_host_weight_codec():
+        for device in sorted(
+            {entry[0] for entry in layouts if entry[0].type == "cuda" and entry[1] == torch.bfloat16}, key=str
+        ):
+            warm_weight_codec_kernels(device)
     for device, dtype, *layout in sorted(layouts, key=str):
         if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
             continue
