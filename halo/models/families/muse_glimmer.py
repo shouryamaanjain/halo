@@ -51,7 +51,7 @@ from halo.models.head_transform import MuseHeadTransform
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.layer_graphs import build_graphed_forward
 from halo.models.parked_weights import is_parked, lookup_rows, park_weights, restore_weights, uses_weight_parking
-from halo.models.recompute_stash import plan_stash, stash_output, take_stashed_output
+from halo.models.recompute_stash import plan_stash, stash_output, take_stashed_output, weights_on_device
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
@@ -409,6 +409,23 @@ def _stash_sizes(modules: list[nn.Module], x: torch.Tensor) -> tuple[int, ...]:
     return tuple(sizes)
 
 
+def _frozen_weights(layer: nn.Module) -> list[torch.Tensor]:
+    """The frozen weights of ``layer``'s attention and MLP projections, a LoRA projection's base weight, which only the
+    layer's own calls read."""
+    attn, mlp = layer.self_attn, layer.mlp
+    modules = (
+        attn.q_proj,
+        attn.k_proj,
+        attn.v_proj,
+        attn.gate_proj,
+        attn.o_proj,
+        mlp.gate_proj,
+        mlp.up_proj,
+        mlp.down_proj,
+    )
+    return [module.base_layer.weight if type(module) is lora_layer.Linear else module.weight for module in modules]
+
+
 def _mlp_parts(mlp: nn.Module, x: torch.Tensor, project: _Projections) -> torch.Tensor:
     """``mlp``'s output on ``x``, its down, gate and up projections at places 0, 1 and 2 of ``project``, the gate and
     up projections in one call."""
@@ -430,6 +447,8 @@ def _decoder_layer_forward(
     cache=None,
     **kwargs,
 ) -> torch.Tensor:
+    # Weights the recompute stash held on the host since the layer's last forward come back before any call reads them.
+    weights_on_device(self)
     if not (uses_muse_glimmer_kernels() and _is_fusable(_layer_reason(self, hidden_states, kwargs))):
         return UPSTREAM_DECODER_LAYER_FORWARD(
             self, hidden_states, position_embeddings, attention_mask, position_ids, cache, **kwargs
@@ -448,7 +467,7 @@ def _decoder_layer_forward(
     modules = _stash_modules(self, normed, position_embeddings, attention_kwargs)
     count = 0
     if not known and cache is None:
-        count = plan_stash(self, layer_input, _stash_sizes(modules, normed))
+        count = plan_stash(self, layer_input, _stash_sizes(modules, normed), _frozen_weights(self))
     # The stash holds the outputs, the MLP's three projections before the attention's five, then the low-rank
     # activations of every LoRA projection among the modules.
     outputs, stashed_low_ranks = (known[:-1], known[-1]) if known else ((), None)

@@ -2,7 +2,13 @@
 that made them. A family's layer forward plans a stash under the call's input, the tensor its checkpoint saves, from the
 sizes of its outputs ordered by the recompute each saves per byte, stashes the leading ones the plan allows, and the
 recompute takes them back. Stashing starts after three optimizer steps and fills the memory the largest of their reserved
-peaks leaves free beyond a headroom. ``HALO_RECOMPUTE_STASH=0`` turns it off."""
+peaks leaves free beyond a headroom. ``HALO_RECOMPUTE_STASH=0`` turns it off.
+
+Where that memory leaves most calls of a forward only their first output, the earliest calls also hold the frozen weights
+their family names in pinned host memory from the end of their forward to their recompute, and the stash fills the
+device memory those leave. The latest calls then keep all their outputs, which the backward takes first, and the
+weights come back, latest call first, as it frees their room. A forward holds as many calls' weights as the link copies
+back in a share of the measured backward. ``HALO_HOST_WEIGHTS=0`` keeps every weight on the device."""
 
 from __future__ import annotations
 
@@ -25,16 +31,30 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _STASH_ATTR = "_halo_recompute_stash"
+# On a layer whose frozen weights the stash held on the host: their pinned copies, made once.
+_WEIGHTS_ATTR = "_halo_stash_host_weights"
 # Optimizer steps measured before the first stash: a checkpointing plan applied at the end of one changes the next.
 MEASURED_STEPS = 3
 # Share of the device the stashes leave free beyond the reserved peak they are measured against, of steps that ran the
 # same calls without them.
 HEADROOM_FRACTION = 0.015
+# Share of a measured backward's time on the device that copying back the weights a forward held on the host may take,
+# at the link's measured rate: the first copies wait for the stash to free room, and the backward of a forward that
+# stashes more recomputes less than the measured one did.
+WEIGHT_COPY_SHARE = 0.6
+# Bytes the link's rate is timed over, and the alignment of each weight in pinned host memory.
+_PROBE_BYTES = 64 << 20
+_HOST_ALIGN = 4096
 
 
 def uses_recompute_stash() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_RECOMPUTE_STASH", True)
+
+
+def uses_host_weights() -> bool:
+    """``HALO_HOST_WEIGHTS`` (default on), read where the budget is set."""
+    return env_flag("HALO_HOST_WEIGHTS", True)
 
 
 def spare_bytes(reserved: int, headroom_fraction: float) -> int:
@@ -75,9 +95,10 @@ def checkpoints_on_device(layer: torch.nn.Module) -> bool:
 
 class _Budget:
     """Process-wide: how many optimizer steps made a call that could stash, their largest reserved peak, the largest
-    call's input and the bytes of the outputs it offered, the most calls one forward made, the calls of the forward
-    under way, the bytes the stashes may hold once those steps ran, the bytes they hold, and why stashing stopped, once
-    it has."""
+    call's input with the bytes of the outputs it offered and of the weights it named, the most calls one forward made,
+    the calls of the forward and the recomputes of the backward under way, the bytes the stashes may hold once those
+    steps ran, the bytes they hold, and why stashing stopped, once it has; the marks timing those steps' forward and
+    backward on the device, and the plan and host weights of a budget that holds some calls' weights on the host."""
 
     def __init__(self):
         self.steps = 0
@@ -85,12 +106,17 @@ class _Budget:
         self.peak = 0
         self.largest = 0
         self.sizes: tuple[int, ...] = ()
+        self.weight_bytes = 0
         self.calls_per_forward = 0
         self.forward_calls = 0
+        self.recomputes = 0
         self.limit: int | None = None
         self.held = 0
         self.stopped: str | None = None
         self.owners: weakref.WeakSet = weakref.WeakSet()
+        self.marks: list[torch.cuda.Event | None] = [None] * 4
+        self.plan: tuple[tuple[int, bool], ...] | None = None
+        self.host: _HostWeights | None = None
         self._hook = None
 
     def track(self, layer: torch.nn.Module) -> None:
@@ -99,29 +125,102 @@ class _Budget:
             self._hook = register_optimizer_step_post_hook(self._on_optimizer_step)
         self.owners.add(layer)
 
-    def stash_count(self, key: torch.Tensor, sizes: Sequence[int]) -> int:
-        """How many leading outputs of ``sizes`` bytes a call on ``key`` stashes: the most that fit, leaving each later
-        call of the forward room for its first; while the first steps run, none, and the call is recorded."""
+    def stash_count(self, key: torch.Tensor, sizes: Sequence[int], weight_bytes: int) -> tuple[int, bool]:
+        """How many leading outputs of ``sizes`` bytes a call on ``key`` stashes, and whether it holds its frozen
+        weights of ``weight_bytes`` on the host until its recompute: the plan's for the call's place in the forward,
+        its outputs where they fit, otherwise the most that fit, leaving each later call of the forward room for its
+        first. The weights away from the device add to the room. While the first steps run, none, and the call is
+        recorded."""
         self.forward_calls += 1
         if self.steps < MEASURED_STEPS:
             self.seen = True
             if key.numel() >= self.largest:
-                self.largest, self.sizes = key.numel(), tuple(sizes)
+                self.largest, self.sizes, self.weight_bytes = key.numel(), tuple(sizes), weight_bytes
             self.calls_per_forward = max(self.calls_per_forward, self.forward_calls)
-            return 0
+            if self.forward_calls == 1:
+                self.recomputes = 0
+            self._mark(0 if self.forward_calls == 1 else 1)
+            return 0, False
         if self.limit is None:
             self.limit = spare_bytes(self.peak, HEADROOM_FRACTION)
+            self.plan = self._weight_plan(key.device) if uses_host_weights() else None
             if is_global_main_process():
                 logger.info(
                     f"Checkpointed layers may stash {max(self.limit, 0) / 2**30:.2f} GiB of outputs for their "
                     f"recompute beside a {self.peak / 2**30:.2f} GiB reserved peak."
                 )
+                if self.host is not None:
+                    host = self.host
+                    logger.info(
+                        f"The first {host.calls} of a forward's {self.calls_per_forward} checkpointed calls hold their "
+                        f"{self.weight_bytes / 2**30:.2f} GiB of frozen weights each in pinned host memory from their "
+                        f"forward to their recompute, and the stash may hold that much more: the link copied "
+                        f"{host.rate / 1e9:.1f} GB/s in, beside a {host.backward * 1e3:.0f} ms backward."
+                    )
         # A larger call than any measured would raise the peak past the one the limit was taken from.
         if key.numel() > self.largest:
-            return 0
+            return 0, False
+        room = self.limit + (self.host.away if self.host is not None else 0)
+        index = self.forward_calls - 1
+        count, holds = self.plan[index] if self.plan is not None and index < len(self.plan) else (0, False)
+        holds = holds and weight_bytes > 0
+        if count and self.held + sum(sizes[: min(count, len(sizes))]) <= room:
+            return min(count, len(sizes)), holds
         # Each later call of the forward stashes its first output.
         reserve = max(self.calls_per_forward - self.forward_calls, 0) * sizes[0]
-        return resolve_stash_count(sizes, reserve, lambda nbytes: self.held + nbytes <= self.limit)
+        return resolve_stash_count(sizes, reserve, lambda nbytes: self.held + nbytes <= room), holds
+
+    def mark_recompute(self) -> None:
+        """Mark a measured backward's recompute of a checkpointed call on the device's stream."""
+        if self.seen and self.steps < MEASURED_STEPS:
+            self.recomputes += 1
+            self._mark(2 if self.recomputes == 1 else 3)
+
+    def _mark(self, index: int) -> None:
+        """Record mark ``index``: the forward's first call and its latest at 0 and 1, the backward's first recompute and
+        its latest at 2 and 3."""
+        if self.marks[index] is None:
+            self.marks[index] = torch.cuda.Event(enable_timing=True)
+        self.marks[index].record()
+
+    def _seconds(self, first: int, last: int) -> float | None:
+        """The time on the device between marks ``first`` and ``last`` of the last measured pass, its first call and
+        its latest, scaled to all the calls of a forward; ``None`` where a measured pass left either unmarked."""
+        start, end = self.marks[first], self.marks[last]
+        if start is None or end is None:
+            return None
+        end.synchronize()
+        return start.elapsed_time(end) / 1e3 * self.calls_per_forward / (self.calls_per_forward - 1)
+
+    def _weight_plan(self, device: torch.device) -> tuple[tuple[int, bool], ...] | None:
+        """For each call of a forward, how many leading outputs it stashes and whether it holds its weights on the host.
+        Every call stashes its first output and the latest calls all of theirs, since the backward takes those back
+        first, and one call before them what is left. The earliest calls hold their weights: as many as the link copies
+        back in ``WEIGHT_COPY_SHARE`` of the last measured backward, and no more than leave every call but one its
+        whole stash. ``None`` where all but one call keep their whole stash without, the measured steps timed no
+        backward, or no call would hold its weights; the budget then stashes what fits."""
+        calls, sizes, weights, limit = self.calls_per_forward, self.sizes, self.weight_bytes, self.limit
+        if calls < 2 or len(sizes) < 2 or not weights or limit < calls * sizes[0]:
+            return None
+        rest = sum(sizes[1:])
+        whole = (limit - calls * sizes[0]) // rest
+        backward = self._seconds(2, 3)
+        if whole >= calls - 1 or backward is None:
+            return None
+        rate = _copy_in_rate(device)
+        held = min(
+            int(WEIGHT_COPY_SHARE * rate * backward // weights), -(-(calls - 1 - whole) * rest // weights), calls - 1
+        )
+        if held < 1:
+            return None
+        self.host = _HostWeights(device, held, rate, backward)
+        room = limit + held * weights - calls * sizes[0]
+        whole = min(room // rest, calls)
+        counts = [1] * (calls - whole) + [len(sizes)] * whole
+        if whole < calls:
+            spare = room - whole * rest
+            counts[calls - whole - 1] += resolve_stash_count(sizes[1:], 0, lambda nbytes: nbytes <= spare)
+        return tuple((count, index < held) for index, count in enumerate(counts))
 
     def _on_optimizer_step(self, optimizer, args, kwargs) -> None:
         if self.seen and self.steps < MEASURED_STEPS:
@@ -129,10 +228,134 @@ class _Budget:
             self.steps += 1
         self.seen = False
         self.forward_calls = 0
-        # What a forward stashed and no backward took back.
+        # What a forward stashed and no backward took back; weights a forward held stay away until the next call that
+        # reads them.
         for owner in list(self.owners):
             owner.__dict__.pop(_STASH_ATTR, None)
         self.held = 0
+
+
+def _copy_in_rate(device: torch.device) -> float:
+    """Bytes a second pinned host memory copies to ``device``, timed over one copy of ``_PROBE_BYTES`` after
+    another."""
+    source = torch.empty(_PROBE_BYTES, dtype=torch.uint8, pin_memory=True)
+    target = torch.empty(_PROBE_BYTES, dtype=torch.uint8, device=device)
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    target.copy_(source, non_blocking=True)
+    start.record()
+    target.copy_(source, non_blocking=True)
+    end.record()
+    end.synchronize()
+    return _PROBE_BYTES / (start.elapsed_time(end) / 1e3)
+
+
+class _HostArray:
+    """A pinned host tensor's bytes as a CUDA array: under unified addressing a pinned host pointer is valid on the
+    device, and torch wraps an object with ``__cuda_array_interface__`` as a CUDA tensor without a copy, holding the
+    object, and so the host tensor, for the tensor's life."""
+
+    def __init__(self, host: torch.Tensor):
+        self.host = host
+        self.__cuda_array_interface__ = {
+            "shape": (host.nbytes,),
+            "typestr": "|u1",
+            "data": (host.data_ptr(), False),
+            "version": 3,
+            "strides": None,
+        }
+
+
+class _LayerWeights:
+    """A layer's frozen ``weights``, copied once into pinned host memory that the device reads in place while they are
+    away from it, which ``store`` copies back. ``back`` holds their copies on the device once ``arrived`` completes."""
+
+    def __init__(self, store: _HostWeights, weights: tuple[torch.nn.Parameter, ...]):
+        self.store = store
+        self.weights = weights
+        slots = [-(-p.nbytes // _HOST_ALIGN) * _HOST_ALIGN for p in weights]
+        buffer = torch.empty(sum(slots), dtype=torch.uint8, pin_memory=True)
+        host, offset = [], 0
+        for p, slot in zip(weights, slots, strict=True):
+            view = buffer[offset : offset + p.nbytes]
+            view.view(p.dtype).view(p.shape).copy_(p.detach())
+            host.append(view)
+            offset += slot
+        self.host = tuple(view.view(p.dtype).view(p.shape) for view, p in zip(host, weights, strict=True))
+        self.mapped = tuple(
+            torch.as_tensor(_HostArray(view), device=p.device).view(p.dtype).view(p.shape)
+            for view, p in zip(host, weights, strict=True)
+        )
+        self.nbytes = sum(p.nbytes for p in weights)
+        self.away = False
+        self.back: tuple[torch.Tensor, ...] | None = None
+        self.arrived: torch.cuda.Event | None = None
+
+
+class _HostWeights:
+    """The frozen weights a forward's earliest ``calls`` calls hold in pinned host memory from their forward to their
+    recompute: the side stream that copies them back, the layers whose weights are away in the order they left, and
+    those weights' bytes. ``rate`` and ``backward`` are what the plan measured: the link's bytes a second in and the
+    backward's seconds."""
+
+    def __init__(self, device: torch.device, calls: int, rate: float, backward: float):
+        self.calls, self.rate, self.backward = calls, rate, backward
+        self.stream = torch.cuda.Stream(device)
+        self.pending: list[_LayerWeights] = []
+        self.away = 0
+
+    def hold(self, layer: torch.nn.Module, weights: tuple[torch.nn.Parameter, ...]) -> None:
+        """Point ``weights`` at their pinned host copies, made at the layer's first hold, and give the device back
+        their memory: the calls queued on the device's stream that read them run before any later use of it."""
+        held = layer.__dict__.get(_WEIGHTS_ATTR)
+        if held is None or held.store is not self or tuple(map(id, held.weights)) != tuple(map(id, weights)):
+            held = _LayerWeights(self, weights)
+            layer.__dict__[_WEIGHTS_ATTR] = held
+        if held.away:
+            return
+        for p, mapped in zip(held.weights, held.mapped, strict=True):
+            p.data = mapped
+        held.away = True
+        self.away += held.nbytes
+        self.pending.append(held)
+
+    def copy_back(self, held: _LayerWeights) -> None:
+        """Start copying ``held``'s weights into new device memory on the side stream, after the device ran the work
+        queued before."""
+        device = held.weights[0].device
+        # Allocated on the compute stream, whose queued work may still use the memory they reuse.
+        held.back = tuple(torch.empty(p.shape, dtype=p.dtype, device=device) for p in held.weights)
+        self.stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(self.stream):
+            for back, host in zip(held.back, held.host, strict=True):
+                back.copy_(host, non_blocking=True)
+            held.arrived = torch.cuda.Event()
+            held.arrived.record()
+        self.away -= held.nbytes
+
+    def copy_back_ahead(self, budget: _Budget) -> None:
+        """Copy back the weights that left latest and are not on their way back yet, which the backward reads next,
+        while their bytes fit the budget beside what the stash holds."""
+        for held in reversed(self.pending):
+            if held.back is not None:
+                continue
+            if budget.held + held.nbytes > budget.limit + self.away:
+                return
+            self.copy_back(held)
+
+    def bring_back(self, held: _LayerWeights) -> None:
+        """Point ``held``'s weights at their copies on the device, copying them back first if no copy started; the
+        compute stream waits for the copy."""
+        if held.back is None:
+            self.copy_back(held)
+        torch.cuda.current_stream(held.weights[0].device).wait_event(held.arrived)
+        for p, back in zip(held.weights, held.back, strict=True):
+            p.data = back
+        held.back, held.arrived, held.away = None, None, False
+        self.pending = [other for other in self.pending if other is not held]
+
+    def bring_all_back(self) -> None:
+        for held in list(self.pending):
+            self.bring_back(held)
 
 
 _budget = _Budget()
@@ -173,22 +396,49 @@ def _stashes_for(layer: torch.nn.Module) -> bool:
 
 
 class _Planned:
-    """A stash a forward under way planned, of ``nbytes``, which its outputs take the place of once made."""
+    """A stash a forward under way planned, of ``nbytes``, which its outputs take the place of once made, and the
+    frozen ``weights`` its call holds on the host once it stashed them."""
 
-    def __init__(self, nbytes: int):
+    def __init__(self, nbytes: int, weights: tuple[torch.nn.Parameter, ...] = ()):
         self.nbytes = nbytes
+        self.weights = weights
+
+
+def _holdable(layer: torch.nn.Module, weights: Sequence[torch.nn.Parameter]) -> tuple[torch.nn.Parameter, ...]:
+    """The frozen whole CUDA parameters among ``weights`` that own their storage, each once, which the stash may hold
+    on the host; none where any of ``layer``'s held weights is still away."""
+    held = layer.__dict__.get(_WEIGHTS_ATTR)
+    if held is not None and held.away:
+        return ()
+    chosen: dict[int, torch.nn.Parameter] = {}
+    for p in weights:
+        if (
+            type(p) is torch.nn.Parameter
+            and p.is_cuda
+            and p.numel() > 0
+            and not p.requires_grad
+            and p.is_contiguous()
+            and p.storage_offset() == 0
+            and p.untyped_storage().nbytes() == p.nbytes
+        ):
+            chosen[id(p)] = p
+    return tuple(chosen.values())
 
 
 def _nbytes(entry: _Planned | tuple[torch.Tensor, ...]) -> int:
     return entry.nbytes if isinstance(entry, _Planned) else sum(t.nbytes for t in entry)
 
 
-def plan_stash(layer: torch.nn.Module, key: torch.Tensor, sizes: Sequence[int]) -> int:
+def plan_stash(
+    layer: torch.nn.Module, key: torch.Tensor, sizes: Sequence[int], weights: Sequence[torch.nn.Parameter] = ()
+) -> int:
     """How many leading outputs of ``sizes`` bytes the forward of ``layer``'s call on ``key`` (the input its checkpoint
     saves) stashes, the family ordering them by the recompute each saves per byte: as many as the budget or a layer
     graph's capture fits, where the forward runs under a checkpoint on the device, and none inside a recompute. The
-    forward hands :func:`stash_output` tensors of those bytes in all once it made them. A family calls it for every
-    such forward, one offering nothing included, so a second forward on ``key`` drops the first one's stash."""
+    forward hands :func:`stash_output` tensors of those bytes in all once it made them. ``weights`` are frozen
+    parameters only the call's forward and its recompute read, which the budget may hold on the host between them; the
+    family calls :func:`weights_on_device` before any forward of ``layer`` reads them. A family calls it for every such
+    forward, one offering nothing included, so a second forward on ``key`` drops the first one's stash."""
     if (capture := _captures.current) is not None:
         if capture.recompute:
             return 0
@@ -204,16 +454,19 @@ def plan_stash(layer: torch.nn.Module, key: torch.Tensor, sizes: Sequence[int]) 
             _budget.held -= _nbytes(previous)
         stashes[key] = None
         return 0
-    count = _budget.stash_count(key, sizes) if sizes and _budget.stopped is None and key.is_cuda else 0
+    count, holds, holdable = 0, False, ()
+    if sizes and _budget.stopped is None and key.is_cuda:
+        holdable = _holdable(layer, weights)
+        count, holds = _budget.stash_count(key, sizes, sum(p.nbytes for p in holdable))
     # Planned or not, a later forward on the same input must find this one.
-    stashes[key] = _Planned(sum(sizes[:count])) if count else None
+    stashes[key] = _Planned(sum(sizes[:count]), holdable if holds else ()) if count else None
     _budget.held += sum(sizes[:count])
     return count
 
 
 def stash_output(layer: torch.nn.Module, key: torch.Tensor, outputs: Sequence[torch.Tensor]) -> None:
     """Keep ``outputs``, the bytes :func:`plan_stash` planned for ``layer``'s call on ``key``, for the recompute of that
-    call."""
+    call, and hold on the host the weights the plan holds, which the forward read before."""
     if (capture := _captures.current) is not None:
         capture.held = tuple(t.detach() for t in outputs)
         return
@@ -225,17 +478,29 @@ def stash_output(layer: torch.nn.Module, key: torch.Tensor, outputs: Sequence[to
             f"plan_stash of the same call planned them: the forward must stash exactly the outputs its plan counted."
         )
     stashes[key] = tuple(t.detach() for t in outputs)
+    if planned.weights and _budget.host is not None:
+        _budget.host.hold(layer, planned.weights)
+
+
+def weights_on_device(layer: torch.nn.Module) -> None:
+    """Bring back to the device the weights the stash held on the host since ``layer``'s last forward, before any call
+    of ``layer`` reads them; the compute stream waits for their copy back."""
+    held = layer.__dict__.get(_WEIGHTS_ATTR)
+    if held is not None and held.away:
+        held.store.bring_back(held)
 
 
 def take_stashed_output(layer: torch.nn.Module, key: torch.Tensor) -> tuple[torch.Tensor, ...] | None:
     """Inside the recompute of ``layer``'s call on ``key``, the leading outputs its forward stashed, removed from the
-    stash; ``None`` elsewhere and for a call nothing was stashed for."""
+    stash; ``None`` elsewhere and for a call nothing was stashed for. Starts copying back the weights the backward
+    reads next, as the stash frees room for them."""
     if (capture := _captures.current) is not None:
         return capture.held
     if not in_backward_pass():
         return None
     # A recompute: the forward that stashed has ended.
     _budget.forward_calls = 0
+    _budget.mark_recompute()
     stashes = layer.__dict__.get(_STASH_ATTR)
     if stashes is None:
         return None
@@ -243,6 +508,8 @@ def take_stashed_output(layer: torch.nn.Module, key: torch.Tensor) -> tuple[torc
     if entry is None:
         return None
     _budget.held -= _nbytes(entry)
+    if _budget.host is not None:
+        _budget.host.copy_back_ahead(_budget)
     # A plan whose forward never stashed leaves nothing to take.
     return None if isinstance(entry, _Planned) else entry
 
@@ -261,7 +528,10 @@ def restart_peak_measurement() -> None:
     """Measure the reserved peak again over the next ``MEASURED_STEPS`` optimizer steps, stashing nothing meanwhile:
     memory the measured steps had free was taken since, as by weights that came back to the device."""
     if _budget.steps >= MEASURED_STEPS:
-        _budget.steps, _budget.limit = 0, None
+        _budget.steps, _budget.limit, _budget.plan = 0, None, None
+        if _budget.host is not None:
+            _budget.host.bring_all_back()
+            _budget.host = None
 
 
 def stop_stashing(reason: str) -> None:

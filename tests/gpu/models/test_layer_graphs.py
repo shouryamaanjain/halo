@@ -3,7 +3,7 @@
 optimizer steps run eagerly under FA3's deterministic backward, losses and adapter weights bit for bit: captures after
 three steps alike, kept activations, recompute graphs, the replay clock, each replay reading the last one's result in
 place, gradient accumulation and two forwards before a backward; what closes or refuses captures; and the eager stash's
-budget, keys and stand-down."""
+budget, keys and stand-down, and the frozen weights it holds on the host from a layer's forward to its recompute."""
 
 import contextlib
 import copy
@@ -52,6 +52,7 @@ STASH_SIZES = tuple(
     LENGTH * width * torch.bfloat16.itemsize + _LOW_RANK_BYTES * (i == 0) for i, width in enumerate(_WIDTHS)
 )
 FIRST_STASH_BYTES, FULL_STASH_BYTES = STASH_SIZES[0], sum(STASH_SIZES)
+REST_STASH_BYTES = FULL_STASH_BYTES - FIRST_STASH_BYTES
 
 
 def _model(rank_pattern: dict | None = None) -> torch.nn.Module:
@@ -115,15 +116,19 @@ def _layers(model) -> torch.nn.ModuleList:
 
 
 @contextlib.contextmanager
-def _session(graphs: bool):
-    """A fresh process-wide graph session and stash budget, the last ones' optimizer hooks removed, the knob and FA3's
+def _session(graphs: bool, host_weights: bool = False):
+    """A fresh process-wide graph session and stash budget, the last ones' optimizer hooks removed, the knobs and FA3's
     deterministic backward."""
     for hook in (layer_graphs._session._hook, recompute_stash._budget._hook):
         if hook is not None:
             hook.remove()
     layer_graphs._session = layer_graphs._Session()
     recompute_stash._budget = recompute_stash._Budget()
-    env = {"HALO_LAYER_GRAPHS": "1" if graphs else "0", "FLASH_ATTENTION_DETERMINISTIC": "1"}
+    env = {
+        "HALO_LAYER_GRAPHS": "1" if graphs else "0",
+        "HALO_HOST_WEIGHTS": "1" if host_weights else "0",
+        "FLASH_ATTENTION_DETERMINISTIC": "1",
+    }
     with mock.patch.dict(os.environ, env):
         yield layer_graphs._session
 
@@ -136,13 +141,15 @@ def _train(
     watch=None,
     accumulate: bool = False,
     before_backward=None,
+    host_weights: bool = False,
 ):
     """One optimizer step per entry of ``steps``: its batches' losses summed before one backward, or with
     ``accumulate`` a backward each. Returns the losses, the adapter weights after and the session; ``watch(step,
-    session)`` runs after each step, and ``before_backward(step)`` between a summed loss's forwards and its backward."""
+    session)`` runs after each step, and ``before_backward(step)`` between a summed loss's forwards and its backward.
+    ``host_weights`` lets the eager stash hold frozen weights on the host."""
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
     losses = []
-    with _session(graphs) as session:
+    with _session(graphs, host_weights) as session:
         torch.cuda.manual_seed(seed)
         for index, batches in enumerate(steps):
             optimizer.zero_grad(set_to_none=True)
@@ -939,6 +946,248 @@ def test_a_stash_off_its_plan_raises(model) -> None:
         assert budget.held == 0, budget.held
 
 
+def _held(layer) -> object | None:
+    """The host copies of ``layer``'s weights the stash made, if it held them."""
+    return layer.__dict__.get(recompute_stash._WEIGHTS_ATTR)
+
+
+@contextlib.contextmanager
+def _host_link(limit: int, held_layers: float, measured: list):
+    """A stash budget of ``limit`` bytes, and a link that copies ``held_layers`` layers' frozen weights back in its
+    share of a backward of one second; the measured backward's own time is appended to ``measured``."""
+    seconds = recompute_stash._Budget._seconds
+    weight_bytes = []
+
+    def one_second(budget, first, last):
+        measured.append(seconds(budget, first, last))
+        weight_bytes.append(budget.weight_bytes)
+        return 1.0
+
+    def rate(device):
+        return held_layers * weight_bytes[-1] / recompute_stash.WEIGHT_COPY_SHARE
+
+    with (
+        mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, headroom: limit),
+        mock.patch.object(recompute_stash, "_copy_in_rate", rate),
+        mock.patch.object(recompute_stash._Budget, "_seconds", one_second),
+    ):
+        yield
+
+
+def _host_plan_known(weight_bytes: int, held_layers: int) -> int:
+    """The projections a step's recomputes take stashed outputs for, under a budget of every layer's first output and
+    one layer's other seven, with ``held_layers`` layers' weights away: the room they leave keeps the latest layers'
+    outputs whole, and one layer before them what is left."""
+    room = REST_STASH_BYTES + held_layers * weight_bytes
+    whole = room // REST_STASH_BYTES
+    spare = room - whole * REST_STASH_BYTES
+    partial = max(n for n in range(len(STASH_SIZES)) if sum(STASH_SIZES[1 : 1 + n]) <= spare)
+    return LAYERS - whole - 1 + 1 + partial + whole * len(STASH_SIZES)
+
+
+def test_held_weights_let_the_latest_layers_keep_their_outputs(model) -> None:
+    """A budget of every layer's first output and one layer's other seven, and a link that copies two layers' weights
+    back in its share of the backward: the first two layers hold their frozen weights on the host from their forward to
+    their recompute, reading the pinned copies in place meanwhile, and the room they leave keeps the latest layers'
+    outputs whole, where the budget alone keeps one layer's. The device holds the stash and gives up the weights' bytes,
+    every weight is back on the device after each step, and the steps match the eager ones bit for bit; with the knob
+    off the budget keeps one layer's outputs whole."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps)
+    weight_bytes = sum(p.nbytes for p in family._frozen_weights(_layers(model)[0]))
+    limit = LAYERS * FIRST_STASH_BYTES + REST_STASH_BYTES
+    known = _host_plan_known(weight_bytes, 2)
+    assert LAYERS - 1 > known // len(STASH_SIZES) > 1, known
+    originals = [p.detach().clone() for p in family._frozen_weights(_layers(model)[0])]
+    memory = {}
+
+    def held_run(host_weights: bool) -> None:
+        # In a function of its own, so nothing of one run, such as its trained weights, is alive in the next's memory.
+        trained = copy.deepcopy(model)
+        layers = _layers(trained)
+        first = family._frozen_weights(layers[0])
+
+        def before_backward(step, host_weights=host_weights, layers=layers, first=first):
+            if step < STASH_STEP:
+                return
+            budget = recompute_stash._budget
+            away = budget.host.away if budget.host is not None else 0
+            memory[host_weights] = (torch.cuda.memory_allocated(), budget.held, away)
+            for index, layer in enumerate(layers):
+                held = _held(layer)
+                assert (held is not None and held.away) == (host_weights and index < 2), (step, index)
+            if host_weights:
+                held = _held(layers[0])
+                for p, host, original in zip(first, held.host, originals, strict=True):
+                    assert p.data_ptr() == host.data_ptr() and torch.equal(p, original), step
+
+        def all_back(step, session, layers=layers):
+            for layer in layers:
+                held = _held(layer)
+                assert held is None or not held.away, step
+            budget = recompute_stash._budget
+            assert budget.host is None or (budget.host.away == 0 and not budget.host.pending), step
+
+        measured = []
+        with _host_link(limit, 2.5, measured), _counting_stashed_projections() as taken:
+            totals = [0]
+
+            def watch(step, session, all_back=all_back):
+                all_back(step, session)
+                totals.append(len(taken))
+
+            run = _train(
+                trained, steps, graphs=False, watch=watch, before_backward=before_backward, host_weights=host_weights
+            )
+        counts = [after - before for before, after in zip(totals, totals[1:], strict=False)]
+        whole_alone = len(STASH_SIZES) + LAYERS - 1
+        assert counts == [0] * STASH_STEP + [known if host_weights else whole_alone] * 2, (host_weights, counts)
+        assert not host_weights or (measured and all(seconds > 0 for seconds in measured)), measured
+        held = _held(layers[0])
+        for index, (p, original) in enumerate(zip(first, originals, strict=True)):
+            assert torch.equal(p, original) and (held is None or p.data_ptr() != held.host[index].data_ptr()), index
+        _same_run(eager, run)
+
+    for host_weights in (True, False):
+        held_run(host_weights)
+    (on, held_on, away_on), (off, held_off, _) = memory[True], memory[False]
+    assert away_on == 2 * weight_bytes and on - off == held_on - held_off - away_on, (
+        on,
+        off,
+        held_on,
+        held_off,
+        away_on,
+    )
+
+
+def test_held_weights_come_back_ahead_or_at_their_recompute(model) -> None:
+    """A layer's recompute starts copying back the held weights the backward reads next once the stash freed their
+    room, so both held layers' copies start ahead of their recompute; copied back only at their recompute, the steps
+    are the same bit for bit."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps)
+    limit = LAYERS * FIRST_STASH_BYTES + REST_STASH_BYTES
+    copy_back, copy_back_ahead = recompute_stash._HostWeights.copy_back, recompute_stash._HostWeights.copy_back_ahead
+    for ahead in (True, False):
+        started, inside = [], []
+
+        def counted_ahead(store, budget, ahead=ahead, inside=inside):
+            if ahead:
+                inside.append(True)
+                try:
+                    copy_back_ahead(store, budget)
+                finally:
+                    inside.pop()
+
+        def counted_copy_back(store, held, started=started, inside=inside):
+            started.append(bool(inside))
+            copy_back(store, held)
+
+        with (
+            _host_link(limit, 2.5, []),
+            mock.patch.object(recompute_stash._HostWeights, "copy_back_ahead", counted_ahead),
+            mock.patch.object(recompute_stash._HostWeights, "copy_back", counted_copy_back),
+        ):
+            run = _train(copy.deepcopy(model), steps, graphs=False, host_weights=True)
+        assert started == [ahead] * 4, (ahead, started)
+        _same_run(eager, run)
+
+
+def test_held_weights_through_accumulation_and_two_forwards(model) -> None:
+    """A backward after each forward brings back what its forward held. Of two forwards before one backward, the
+    second brings back what the first held before its own calls read it. Bit for bit, with every weight back after each
+    step."""
+    steps = [[_batch(LENGTH, 2 * seed), _batch(LENGTH, 2 * seed + 1)] for seed in range(STASH_STEP + 2)]
+    for accumulate in (True, False):
+        calls = LAYERS if accumulate else 2 * LAYERS
+        trained = copy.deepcopy(model)
+        layers, copies = _layers(trained), []
+
+        def watch(step, session, layers=layers, copies=copies):
+            assert all(_held(layer) is None or not _held(layer).away for layer in layers), step
+            copies.append(sum(_held(layer) is not None for layer in layers))
+
+        with _host_link(calls * FIRST_STASH_BYTES + REST_STASH_BYTES, 2.5, []):
+            run = _train(trained, steps, graphs=False, accumulate=accumulate, watch=watch, host_weights=True)
+        assert copies == [0] * STASH_STEP + [2] * 2, (accumulate, copies)
+        _same_run(_eager(model, steps, accumulate=accumulate), run)
+
+
+def test_a_call_between_forward_and_recompute_reads_held_weights(model) -> None:
+    """A forward without grad between a step's forward and its backward brings the first layers' held weights back
+    before reading them, and gives what the eager steps' model gives there, bit for bit, as do the steps."""
+    steps = _batches(STASH_STEP + 2)
+    tokens, kwargs, _ = _batch(LENGTH, 99)
+    limit = LAYERS * FIRST_STASH_BYTES + REST_STASH_BYTES
+    runs, outputs = [], {}
+    for host_weights in (False, True):
+        trained = copy.deepcopy(model)
+        layers, got = _layers(trained), outputs.setdefault(host_weights, [])
+
+        def before_backward(step, host_weights=host_weights, layers=layers, trained=trained, got=got):
+            held = _held(layers[0])
+            assert (held is not None and held.away) == (host_weights and step >= STASH_STEP), step
+            with torch.no_grad():
+                got.append(trained(input_ids=tokens, use_cache=False, **kwargs).last_hidden_state)
+            assert held is None or not held.away, step
+
+        stash = {"HALO_RECOMPUTE_STASH": "1" if host_weights else "0"}
+        with _host_link(limit, 2.5, []), mock.patch.dict(os.environ, stash):
+            runs.append(
+                _train(trained, steps, graphs=False, before_backward=before_backward, host_weights=host_weights)
+            )
+    assert all(torch.equal(a, b) for a, b in zip(outputs[False], outputs[True], strict=True))
+    _same_run(*runs)
+
+
+def test_only_whole_frozen_weights_are_held(model) -> None:
+    """The stash holds a frozen CUDA parameter that owns its storage, once however often it is named, and no trainable
+    one, view into another's storage or strided one; none of a layer whose held weights are away."""
+    layer = _layers(copy.deepcopy(model))[0]
+    frozen = layer.mlp.down_proj.base_layer.weight
+    trainable = layer.mlp.down_proj.lora_A.default.weight
+    view = torch.nn.Parameter(frozen.detach()[:4], requires_grad=False)
+    strided = torch.nn.Parameter(frozen.detach().t(), requires_grad=False)
+    chosen = recompute_stash._holdable(layer, [frozen, trainable, view, strided, frozen])
+    assert [id(p) for p in chosen] == [id(frozen)], [tuple(p.shape) for p in chosen]
+    with _session(graphs=False, host_weights=True):
+        store = recompute_stash._HostWeights(frozen.device, 1, 1.0, 1.0)
+        store.hold(layer, chosen)
+        assert recompute_stash._holdable(layer, [frozen]) == () and store.away == frozen.nbytes
+        recompute_stash.weights_on_device(layer)
+        assert [id(p) for p in recompute_stash._holdable(layer, [frozen])] == [id(frozen)] and store.away == 0
+
+
+def test_a_restarted_measurement_brings_held_weights_back(model) -> None:
+    """Weights the stash holds come back when its measurement restarts, as when parked weights return; the backward
+    then takes what the forward stashed, the next steps measure again, and all match the eager steps bit for bit."""
+    steps = _batches(STASH_STEP + 2)
+    limit = LAYERS * FIRST_STASH_BYTES + REST_STASH_BYTES
+    trained = copy.deepcopy(model)
+    layers = _layers(trained)
+
+    def before_backward(step):
+        if step == STASH_STEP:
+            assert _held(layers[0]).away
+            recompute_stash.restart_peak_measurement()
+            assert not _held(layers[0]).away and recompute_stash._budget.host is None
+
+    with _host_link(limit, 2.5, []), _counting_stashed_projections() as taken:
+        totals = [0]
+        run = _train(
+            trained,
+            steps,
+            graphs=False,
+            watch=lambda *_: totals.append(len(taken)),
+            before_backward=before_backward,
+            host_weights=True,
+        )
+    counts = [after - before for before, after in zip(totals, totals[1:], strict=False)]
+    weight_bytes = sum(p.nbytes for p in family._frozen_weights(_layers(model)[0]))
+    assert counts == [0] * STASH_STEP + [_host_plan_known(weight_bytes, 2), 0], counts
+    _same_run(_eager(model, steps), run)
+
+
 @gpu_test_main(exact_world_size=1, prefix="layer_graphs", partial_state=False)
 def run(ctx) -> dict:
     family.apply_muse_glimmer_patches()
@@ -1014,6 +1263,22 @@ def run(ctx) -> dict:
         lambda: test_a_refused_second_forward_on_one_input_drops_the_stash(model),
     )
     record_check(checks, "stash_off_its_plan_raises", lambda: test_a_stash_off_its_plan_raises(model))
+    record_check(
+        checks, "held_weights_keep_outputs", lambda: test_held_weights_let_the_latest_layers_keep_their_outputs(model)
+    )
+    record_check(
+        checks, "held_weights_come_back", lambda: test_held_weights_come_back_ahead_or_at_their_recompute(model)
+    )
+    record_check(
+        checks, "held_weights_two_forwards", lambda: test_held_weights_through_accumulation_and_two_forwards(model)
+    )
+    record_check(
+        checks, "call_reads_held_weights", lambda: test_a_call_between_forward_and_recompute_reads_held_weights(model)
+    )
+    record_check(checks, "holds_whole_frozen_weights", lambda: test_only_whole_frozen_weights_are_held(model))
+    record_check(
+        checks, "restart_brings_weights_back", lambda: test_a_restarted_measurement_brings_held_weights_back(model)
+    )
     return {"checks": checks}
 
 
