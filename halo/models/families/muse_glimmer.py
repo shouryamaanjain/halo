@@ -929,5 +929,5 @@ def apply_muse_glimmer_patches() -> None:
     glimmer.MuseGlimmerForConditionalGeneration._loss_function = staticmethod(_causal_lm_loss)
     patch_layer_forward(glimmer.MuseGlimmerForConditionalGeneration, _composite_forward)
     glimmer.MuseGlimmerModel.get_image_features = _get_image_features
-    glimmer.MuseGlimmerTextNormedEmbedding.forward = _normed_embedding_forward
+    patch_layer_forward(glimmer.MuseGlimmerTextNormedEmbedding, _normed_embedding_forward)
     register_kernel_warmup(warm_muse_glimmer_kernels)
