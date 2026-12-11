@@ -788,8 +788,7 @@ class _SharedInputLinears(torch.autograd.Function):
 
 
 def uses_lora_fold() -> bool:
-    """Read per call: ``HALO_LORA_FOLD=0`` keeps the LoRA B products of a gate and up pair and of a lone projection
-    apart from their base GEMMs."""
+    """Read per call: ``HALO_LORA_FOLD=0`` keeps every LoRA B product apart from its base GEMM."""
     return env_flag("HALO_LORA_FOLD", True)
 
 
@@ -818,11 +817,23 @@ def _foldable(p: torch.nn.Parameter) -> bool:
     )
 
 
-def _lay_out(p: torch.nn.Parameter, rank: int, column: int) -> None:
+def _lay_out(p: torch.nn.Parameter, extra: int, column: int) -> None:
+    """``p`` moved into a zeroed buffer ``extra`` columns wider than it, as the window at ``column``."""
     out, width = p.shape
-    buffer = torch.zeros(out, width + rank, device=p.device, dtype=p.dtype)
+    buffer = torch.zeros(out, width + extra, device=p.device, dtype=p.dtype)
     buffer[:, column : column + width].copy_(p.data)
     p.data = buffer[:, column : column + width]
+
+
+def _distinct_foldable(weights: Sequence[torch.nn.Parameter]) -> bool:
+    """Weights the fold can lay out together: each :func:`_foldable` with a storage of its own, of one input width and
+    dtype."""
+    first = weights[0]
+    return (
+        all(_foldable(p) for p in weights)
+        and len({p.untyped_storage().data_ptr() for p in weights}) == len(weights)
+        and all(p.shape[1] == first.shape[1] and p.dtype == first.dtype for p in weights)
+    )
 
 
 def fold_base_weights(gate: torch.nn.Parameter, up: torch.nn.Parameter, rank: int) -> bool:
@@ -831,162 +842,228 @@ def fold_base_weights(gate: torch.nn.Parameter, up: torch.nn.Parameter, rank: in
     ``rank``, the columns beside each left for its adapter's B, which each folded call copies in. Each keeps its shape
     and values. Returns whether it laid them out: both whole contiguous CUDA weights of one shape and dtype, each with
     a storage of its own."""
-    if (
-        gate.untyped_storage().data_ptr() == up.untyped_storage().data_ptr()
-        or not (_foldable(gate) and _foldable(up))
-        or up.shape != gate.shape
-        or up.dtype != gate.dtype
-    ):
+    if up.shape != gate.shape or not _distinct_foldable((gate, up)):
         return False
     _lay_out(gate, rank, rank)
     _lay_out(up, rank, 0)
     return True
 
 
-def fold_base_weight(weight: torch.nn.Parameter, rank: int) -> bool:
-    """Lay out the frozen base weight of a lone LoRA projection, ``[out, in]``, for the fold: the window before the last
-    ``rank`` columns of an ``[out, in + rank]`` buffer, the columns after it left for the adapter's B. It keeps its
-    shape and values. Returns whether it laid it out: a whole contiguous CUDA weight with a storage of its own."""
-    if not _foldable(weight):
+def fold_trailing_weights(weights: Sequence[torch.nn.Parameter], rank: int) -> bool:
+    """Lay out the frozen base weights of one to three LoRA projections on one input, ``[out_i, in]`` each, for the
+    fold of their B products after the input: weight ``i`` as the window at the start of an ``[out_i, in + (i + 1) *
+    rank]`` buffer, its last ``rank`` columns left for its adapter's B, which each folded call copies in, and zeros
+    between. Each keeps its shape and values. Returns whether it laid them out: whole contiguous CUDA weights of one
+    input width and dtype, each with a storage of its own."""
+    if not 1 <= len(weights) <= _LAUNCH_ADAPTERS or not _distinct_foldable(weights):
         return False
-    _lay_out(weight, rank, 0)
+    for index, p in enumerate(weights):
+        _lay_out(p, (index + 1) * rank, 0)
     return True
 
 
-def _fold_rank(like: torch.Tensor, linears: Sequence[LinearWeights]) -> int | None:
-    """The adapters' rank where the fold takes ``linears`` on an input shaped as ``like``: a gate and up pair laid out by
-    :func:`fold_base_weights` or a lone projection laid out by :func:`fold_base_weight`, LoRA linears of one shape,
-    rank, scale and rate in (0, 1), at a row count the fold runs faster at, on the fused dropout's kernels; ``None``
-    otherwise."""
-    count = len(linears)
-    if count not in (1, 2) or not (uses_lora_fold() and uses_fused_dropout()) or like.dim() < 2:
+@dataclass(frozen=True)
+class _FoldLayout:
+    """Where a fold lays out an input ``width`` wide beside the low-rank activations of its LoRA projections: the input
+    ``lead`` columns into a buffer ``total`` wide; for each LoRA projection in order, the buffer's columns its GEMM
+    reads, ``[start, stop)``, its base weight's buffer being as wide with the base weight at ``lead - start``, and the
+    column its low-rank activation starts at, which its B faces in that GEMM; and the order of the backward's products
+    into a gradient buffer of the same layout. ``key`` names the layout for the row counts it folds at."""
+
+    key: tuple[str, int]
+    lead: int
+    total: int
+    windows: tuple[tuple[int, int], ...]
+    slots: tuple[int, ...]
+    backward: tuple[int, ...]
+
+
+def _pair_layout(width: int, rank: int) -> _FoldLayout:
+    """A gate and up pair: ``[low_gate | x | low_up]``, gate over the first ``width + rank`` columns and up over the
+    last, gate's product first in the backward."""
+    return _FoldLayout(
+        ("pair", 2), rank, width + 2 * rank, ((0, width + rank), (rank, width + 2 * rank)), (0, width + rank), (0, 1)
+    )
+
+
+def _trailing_layout(width: int, rank: int, count: int) -> _FoldLayout:
+    """``count`` projections: ``[x | low_0 | low_1 | ...]``, projection ``i`` over the first ``width + (i + 1) * rank``
+    columns, the zeros of its base weight's buffer facing the low-rank activations before its own; the widest's product
+    first in the backward."""
+    return _FoldLayout(
+        ("trailing", count),
+        0,
+        width + count * rank,
+        tuple((0, width + (index + 1) * rank) for index in range(count)),
+        tuple(width + index * rank for index in range(count)),
+        tuple(reversed(range(count))),
+    )
+
+
+def _lies_in(weight: torch.Tensor, layout: _FoldLayout, index: int) -> bool:
+    """Whether ``weight`` sits where ``layout`` puts the base weight of its LoRA projection ``index``."""
+    found = fold_window(weight)
+    if found is None:
+        return False
+    buffer, column = found
+    start, stop = layout.windows[index]
+    return buffer.shape[1] == stop - start and column == layout.lead - start
+
+
+def _layout_of(linears: Sequence[LinearWeights], width: int) -> tuple[int, _FoldLayout] | None:
+    """The adapters' rank and the layout the base weights of ``linears``' LoRA projections lie in, by
+    :func:`fold_base_weights` or :func:`fold_trailing_weights`, for an input ``width`` wide: one to three LoRA linears of
+    one rank, scale and rate, frozen linears only beside a trailing layout's; ``None`` for weights in no fold's
+    layout."""
+    lora = [linear for linear in linears if linear.lora_a is not None]
+    if not 1 <= len(lora) <= _LAUNCH_ADAPTERS:
         return None
-    if any(linear.lora_a is None for linear in linears):
-        return None
-    first = linears[0]
+    first = lora[0]
     rank = first.lora_a.shape[0]
-    out, width = first.weight.shape
-    rows = like.numel() // width if width else 0
-    windows = [fold_window(linear.weight) for linear in linears]
-    if (
-        like.shape[-1] != width
-        or any(
-            linear.weight.shape != first.weight.shape
-            or linear.lora_a.shape[0] != rank
-            or (linear.scaling, linear.dropout_p) != (first.scaling, first.dropout_p)
-            or linear.lora_b.shape != (out, rank)
-            or any(
-                t.dtype != like.dtype or t.device != like.device for t in (linear.weight, linear.lora_a, linear.lora_b)
-            )
-            for linear in linears
-        )
-        or not 0.0 < first.dropout_p < 1.0
-        or any(window is None or window[0].shape != (out, width + rank) for window in windows)
-        or tuple(window[1] for window in windows) != _FOLD_COLUMNS[count](rank)
-        or not supports_fused_dropout(rows, width, rank, like.dtype, like.device)
-        or not folds_lora_at(rows, like.device, count)
+    if any(
+        linear.lora_a.shape[0] != rank or (linear.scaling, linear.dropout_p) != (first.scaling, first.dropout_p)
+        for linear in lora
     ):
         return None
-    return rank
+    layouts = [_trailing_layout(width, rank, len(lora))]
+    if len(lora) == 2 == len(linears):
+        layouts.insert(0, _pair_layout(width, rank))
+    for layout in layouts:
+        if all(_lies_in(linear.weight, layout, index) for index, linear in enumerate(lora)):
+            return rank, layout
+    return None
 
 
-# Where each folded projection's base weight starts in its buffer: a pair's gate after its B and up before its own, a
-# lone projection's before its B.
-_FOLD_COLUMNS = {2: lambda rank: (rank, 0), 1: lambda rank: (0,)}
+def _on_fold_layout(x: torch.Tensor, linears: Sequence[LinearWeights]) -> bool:
+    """Whether ``x`` sits in a buffer :func:`folded_input` laid out for ``linears``, whose weights lie in a fold's
+    layout."""
+    laid_out = _layout_of(linears, x.shape[-1]) if x.dim() >= 2 else None
+    return laid_out is not None and _fold_rows(x, laid_out[1]) is not None
+
+
+def _fold_layout(like: torch.Tensor, linears: Sequence[LinearWeights]) -> tuple[int, _FoldLayout] | None:
+    """The adapters' rank and the layout where the fold takes ``linears`` on an input shaped as ``like``: LoRA
+    projections laid out for it (see :func:`_layout_of`) at a rate in (0, 1), every weight and adapter of ``like``'s
+    width, dtype and device, at a row count the fold runs faster at in that layout, on the fused dropout's kernels;
+    ``None`` otherwise."""
+    if not (uses_lora_fold() and uses_fused_dropout()) or like.dim() < 2:
+        return None
+    width = like.shape[-1]
+    found = _layout_of(linears, width)
+    if found is None:
+        return None
+    rank, layout = found
+    rows = like.numel() // width if width else 0
+    lora = [linear for linear in linears if linear.lora_a is not None]
+    if (
+        any(linear.weight.dim() != 2 or linear.weight.shape[1] != width for linear in linears)
+        or any(
+            linear.lora_a.shape != (rank, width) or linear.lora_b.shape != (linear.weight.shape[0], rank)
+            for linear in lora
+        )
+        or any(
+            t.dtype != like.dtype or t.device != like.device
+            for linear in linears
+            for t in (linear.weight, linear.lora_a, linear.lora_b)
+            if t is not None
+        )
+        or not 0.0 < lora[0].dropout_p < 1.0
+        or not supports_fused_dropout(rows, width, rank, like.dtype, like.device)
+        or not folds_lora_at(rows, like.device, layout.key)
+    ):
+        return None
+    return rank, layout
 
 
 def folded_input(like: torch.Tensor, linears: Sequence[LinearWeights]) -> torch.Tensor | None:
     """Where :func:`shared_input_linears` folds ``linears`` on an input shaped as ``like``, an empty input of that shape
-    laid out beside the columns the adapters' low-rank activations take, for the call before to write its output into:
-    a pair's rows between them in an ``[rows, in + 2 * rank]`` buffer, a lone projection's before them in an
-    ``[rows, in + rank]`` one; ``None`` where the fold does not take them."""
-    rank = _fold_rank(like, linears)
-    if rank is None:
+    laid out beside the columns the adapters' low-rank activations take, as the fold's layout puts it, for the call
+    before to write its output into; ``None`` where the fold does not take them."""
+    found = _fold_layout(like, linears)
+    if found is None:
         return None
-    width, count = like.shape[-1], len(linears)
-    buffer = torch.empty(*like.shape[:-1], width + count * rank, device=like.device, dtype=like.dtype)
-    lead = rank if count == 2 else 0
-    return buffer[..., lead : lead + width]
+    _, layout = found
+    width = like.shape[-1]
+    buffer = torch.empty(*like.shape[:-1], layout.total, device=like.device, dtype=like.dtype)
+    return buffer[..., layout.lead : layout.lead + width]
 
 
-def _fold_rows(x: torch.Tensor, rank: int, count: int) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """``x`` as ``[rows, in]`` and the buffer :func:`folded_input` laid it out in for ``count`` projections; ``None``
-    where it sits any other way."""
-    width = x.shape[-1] + count * rank
-    lead = rank if count == 2 else 0
+def _fold_rows(x: torch.Tensor, layout: _FoldLayout) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``x`` as ``[rows, in]`` and the buffer :func:`folded_input` laid it out in for ``layout``; ``None`` where it sits
+    any other way."""
     try:
         rows = x.view(-1, x.shape[-1])
     except RuntimeError:
         return None
-    start = rows.storage_offset() - lead
-    nbytes = (start + rows.shape[0] * width) * x.element_size()
+    start = rows.storage_offset() - layout.lead
+    nbytes = (start + rows.shape[0] * layout.total) * x.element_size()
     if (
-        rows.stride() != (width, 1)
+        rows.stride() != (layout.total, 1)
         or start < 0
         or x.untyped_storage().nbytes() < nbytes
-        or (rows.data_ptr() - lead * x.element_size()) % 16
+        or (rows.data_ptr() - layout.lead * x.element_size()) % 16
     ):
         return None
-    return rows, torch.as_strided(rows, (rows.shape[0], width), (width, 1), start)
+    return rows, torch.as_strided(rows, (rows.shape[0], layout.total), (layout.total, 1), start)
 
 
 class _Folded(torch.autograd.Function):
-    """LoRA projections of :func:`shared_input_linears` with each B product folded into its base GEMM along the inner
-    dimension: a gate and up pair on an input laid out as ``[s * low_gate | x | s * low_up]`` and weights as
-    ``[B_gate | W_gate]`` and ``[W_up | B_up]``, or a lone projection on ``[x | s * low]`` and ``[W | B]``. Each output
-    is one GEMM, with no product of the low-rank activation stored and read back: 6,720 inner columns for gate and up
-    at the reference row's widths. The backward writes each product's input gradient into one buffer of the input's
-    layout, a pair's ``grad_gate @ [B_gate | W_gate]`` over its first columns and ``grad_up @ [W_up | B_up]`` added
-    over its last, which leaves each adapter's ``grad @ B`` in its low-rank columns and the base weights' input
-    gradient beside them."""
+    """The linears of :func:`shared_input_linears` with each LoRA B product folded into its base GEMM along the inner
+    dimension, on an input :func:`folded_input` laid out: a gate and up pair on ``[s * low_gate | x | s * low_up]``
+    over weights ``[B_gate | W_gate]`` and ``[W_up | B_up]``, or one to three projections on ``[x | s * low_0 | ...]``
+    over ``[W_i | 0 | B_i]``, frozen linears beside them reading ``x`` alone. Each LoRA output is one GEMM, with no
+    product of the low-rank activation stored and read back. The backward writes every product's input gradient into
+    one buffer of the input's layout, the first product over all of it and the rest added over their own columns, which
+    leaves each adapter's ``grad @ B`` in its low-rank columns and the input gradient beside them."""
 
     @staticmethod
-    def forward(ctx, x, rank, rate, *tensors):
+    def forward(ctx, x, rank, layout, rate, *tensors):
         scaling, dropout_p = rate
-        count = len(tensors) // _PER_LINEAR
+        linears = [tensors[start : start + _PER_LINEAR] for start in range(0, len(tensors), _PER_LINEAR)]
+        lora = [index for index, (_, a, *_) in enumerate(linears) if a is not None]
         shape = x.shape
-        width = shape[-1]
-        rows, padded = _fold_rows(x, rank, count)
-        linears = [tensors[i * _PER_LINEAR : (i + 1) * _PER_LINEAR] for i in range(count)]
+        rows, padded = _fold_rows(x, layout)
         for weight, _, _, known, low in linears:
             _check_known("output", known, (*shape[:-1], weight.shape[0]), x)
             _check_known("low-rank activation", low, (rows.shape[0], rank), x)
-        given = [low for *_, low in linears]
+        given = [linears[index][4] for index in lora]
         if any(low is None for low in given) and any(low is not None for low in given):
             raise ValueError("Folded LoRA projections take known low-rank activations for all of them or none.")
         # Upstream's order, on the contiguous input upstream's dropout takes.
-        draws = [draw_dropout(rows, dropout_p, strided=True) for _ in range(count)]
+        draws = [draw_dropout(rows, dropout_p, strided=True) for _ in lora]
         if any(draw is None for draw in draws):
             raise RuntimeError(
                 "Folded LoRA projections could not draw their dropout, as during a CUDA graph capture outside "
                 "drawing_into_graph. HALO_LORA_FOLD=0 keeps them unfolded."
             )
-        if count == 2:
-            slots = (padded[:, :rank], padded[:, width + rank :])
-            inputs = (padded[:, : width + rank], padded[:, rank:])
-        else:
-            slots, inputs = (padded[:, width:],), (padded,)
-        buffers = [fold_window(weight)[0] for weight, *_ in linears]
+        slots = [padded[:, column : column + rank] for column in layout.slots]
+        buffers = [fold_window(linears[index][0])[0] for index in lora]
         # The optimizer steps B in place between calls: each call copies it beside the base weight its GEMM reads.
-        for (_, _, b, _, _), buffer, column in zip(linears, buffers, _B_COLUMNS[count](width), strict=True):
-            buffer[:, column : column + rank].copy_(b)
+        for index, buffer, (start, _), column in zip(lora, buffers, layout.windows, layout.slots, strict=True):
+            buffer[:, column - start : column - start + rank].copy_(linears[index][2])
         if given[0] is None:
-            _dropout_down(rows, [a for _, a, *_ in linears], draws, scaling, slots)
-            lows = slots
+            _dropout_down(rows, [linears[index][1] for index in lora], draws, scaling, slots)
+            lows = tuple(slots)
         else:
-            if any(known is None for *_, known, _ in linears):
+            if any(linears[index][3] is None for index in lora):
                 for slot, low in zip(slots, given, strict=True):
                     slot.copy_(low)
             lows = tuple(given)
-        outs = [
-            known if known is not None else projection_product(inputs_, buffer.t()).view(*shape[:-1], -1)
-            for (_, _, _, known, _), inputs_, buffer in zip(linears, inputs, buffers, strict=True)
-        ]
+        folded = dict(zip(lora, zip(buffers, layout.windows, strict=True), strict=True))
+        outs = []
+        for index, (weight, _, _, known, _) in enumerate(linears):
+            if known is not None:
+                outs.append(known)
+            elif index in folded:
+                buffer, (start, stop) = folded[index]
+                outs.append(projection_product(padded[:, start:stop], buffer.t()).view(*shape[:-1], -1))
+            else:
+                outs.append(projection_product(rows, weight.t()).view(*shape[:-1], -1))
         ctx.save_for_backward(rows, *lows)
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks, and the buffers
         # found again from the base weights, which the recompute stash may point elsewhere in between.
         ctx.weights = tuple((weight, a, b) for weight, a, b, _, _ in linears)
-        ctx.shape, ctx.rank, ctx.scaling, ctx.draws = shape, rank, scaling, draws
+        ctx.lora, ctx.layout, ctx.shape, ctx.rank, ctx.scaling, ctx.draws = lora, layout, shape, rank, scaling, draws
         ctx.mark_non_differentiable(*lows)
         ctx.set_materialize_grads(False)
         return (*outs, *lows)
@@ -995,40 +1072,44 @@ class _Folded(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, *grads):
         rows, *lows = ctx.saved_tensors
-        count, rank, scaling = len(ctx.weights), ctx.rank, ctx.scaling
+        layout, lora, rank = ctx.layout, ctx.lora, ctx.rank
         m, width = rows.shape
-        flat = []
-        for grad, (weight, _, _) in zip(grads[:count], ctx.weights, strict=True):
+        flat = {}
+        for index, (grad, (weight, a, _)) in enumerate(zip(grads[: len(ctx.weights)], ctx.weights, strict=True)):
             if grad is None:
+                if a is None:
+                    continue
                 grad = torch.zeros(m, weight.shape[0], device=rows.device, dtype=rows.dtype)
             grad = grad.reshape(-1, grad.shape[-1])
-            flat.append(grad if grad.stride(-1) == 1 else grad.contiguous())
-        buffers = [fold_window(weight)[0] for weight, _, _ in ctx.weights]
-        padded = torch.empty(m, width + count * rank, device=rows.device, dtype=rows.dtype)
-        if count == 2:
-            # Gate's product writes the first width + rank columns, up's adds over the last, the rank past gate's
-            # zeroed.
-            padded[:, width + rank :].zero_()
-            projection_product(flat[0], buffers[0], padded[:, : width + rank], beta=0.0)
-            projection_product(flat[1], buffers[1], padded[:, rank:], beta=1.0)
-            gs, into = [padded[:, :rank], padded[:, width + rank :]], padded[:, rank : width + rank]
-        else:
-            projection_product(flat[0], buffers[0], padded, beta=0.0)
-            gs, into = [padded[:, width:]], padded[:, :width]
-        dx, das = _dropout_grads(gs, [a for _, a, _ in ctx.weights], rows, ctx.draws, scaling, into)
+            flat[index] = grad if grad.stride(-1) == 1 else grad.contiguous()
+        padded = torch.empty(m, layout.total, device=rows.device, dtype=rows.dtype)
+        for order, position in enumerate(layout.backward):
+            index = lora[position]
+            start, stop = layout.windows[position]
+            if order == 0:
+                # Columns the first product does not write start at zero.
+                padded[:, :start].zero_()
+                padded[:, stop:].zero_()
+            buffer = fold_window(ctx.weights[index][0])[0]
+            projection_product(flat[index], buffer, padded[:, start:stop], beta=1.0 if order else 0.0)
+        into = padded[:, layout.lead : layout.lead + width]
+        for index, (weight, a, _) in enumerate(ctx.weights):
+            if a is None and index in flat:
+                projection_product(flat[index], weight, into, beta=1.0)
+        gs = [padded[:, column : column + rank] for column in layout.slots]
+        dx, das = _dropout_grads(gs, [ctx.weights[index][1] for index in lora], rows, ctx.draws, ctx.scaling, into)
         # The low-rank activations hold the scale already.
         needs = ctx.needs_input_grad
         out = []
-        for index, ((_, _, b), grad, low) in enumerate(zip(ctx.weights, flat, lows, strict=True)):
-            first = 3 + index * _PER_LINEAR
-            db = torch.addmm(b, grad.t(), low, beta=0) if needs[first + 2] else None
-            out += [None, das[index] if needs[first + 1] else None, db, None, None]
-        return dx.view(ctx.shape) if needs[0] else None, None, None, *out
-
-
-# The column of each folded projection's buffer its B takes, for an input ``width`` wide: a pair's gate B first and up
-# B after its weight, a lone projection's B after its weight.
-_B_COLUMNS = {2: lambda width: (0, width), 1: lambda width: (width,)}
+        for index, (_, _, b) in enumerate(ctx.weights):
+            first = 4 + index * _PER_LINEAR
+            if index not in lora:
+                out += [None] * _PER_LINEAR
+                continue
+            position = lora.index(index)
+            db = torch.addmm(b, flat[index].t(), lows[position], beta=0) if needs[first + 2] else None
+            out += [None, das[position] if needs[first + 1] else None, db, None, None]
+        return dx.view(ctx.shape) if needs[0] else None, None, None, None, *out
 
 
 def shared_input_linears(
@@ -1039,8 +1120,8 @@ def shared_input_linears(
 ) -> tuple[list[torch.Tensor], list[torch.Tensor | None]]:
     """Each of ``linears`` on ``x``, ``x @ weight.T + scaling * (dropout(x) @ lora_a.T) @ lora_b.T`` or, without an
     adapter, ``x @ weight.T``, in ``x``'s dtype, which every weight shares; and each LoRA linear's low-rank activation
-    ``dropout(x) @ lora_a.T`` as ``[tokens, rank]``, ``None`` for a frozen one; a gate and up pair or a lone LoRA
-    projection on an input :func:`folded_input` laid out runs folded, its low-rank activations times the scale. The
+    ``dropout(x) @ lora_a.T`` as ``[tokens, rank]``, ``None`` for a frozen one; LoRA projections on an input
+    :func:`folded_input` laid out run folded, frozen linears beside them, their low-rank activations times the scale. The
     dropouts draw in the order of ``linears``, and the input gradients of all of them sum in one buffer. ``known`` and
     ``known_low_ranks``, by linear, are those results of an earlier call on the same input at the same generator state,
     as a checkpoint's recompute makes: a linear given them returns them and computes only what its backward reads.
@@ -1055,28 +1136,25 @@ def shared_input_linears(
             raise ValueError("shared_input_linears was given a known low-rank activation for a frozen linear.")
         tensors += (linear.weight, linear.lora_a, linear.lora_b, given, given_low_rank)
     rates = tuple((linear.scaling, linear.dropout_p) for linear in linears)
-    rank = _fold_rank(x, linears)
-    if (
-        rank is not None
-        and _fold_rows(x, rank, count) is not None
-        and len({low_rank is None for low_rank in known_low_ranks}) == 1
-    ):
-        results = _Folded.apply(x, rank, rates[0], *tensors)
-        return list(results[:count]), list(results[count:])
-    if (
-        count in (1, 2)
-        and linears[0].lora_a is not None
-        and _fold_rows(x, linears[0].lora_a.shape[0], count) is not None
-    ):
-        if any(low_rank is not None for low_rank in known_low_ranks):
-            raise RuntimeError(
-                "A recompute was given low-rank activations for LoRA projections whose input is laid out for a fold "
-                "that does not take them: its forward may have folded them, scale and all. Something changed between "
-                "the forward and its backward. HALO_LORA_FOLD=0 lays out nothing."
-            )
-        # Laid out for a fold that does not run: upstream's dropout takes the contiguous input the buffer stands for.
-        x = x.contiguous()
-    results = _SharedInputLinears.apply(x, rates, *tensors)
+    on_layout = _on_fold_layout(x, linears)
+    found = _fold_layout(x, linears) if on_layout else None
+    lora = [index for index, linear in enumerate(linears) if linear.lora_a is not None]
+    if found is not None and len({known_low_ranks[index] is None for index in lora}) == 1:
+        rank, layout = found
+        first = linears[lora[0]]
+        results = _Folded.apply(x, rank, layout, (first.scaling, first.dropout_p), *tensors)
+    else:
+        if on_layout:
+            if any(low_rank is not None for low_rank in known_low_ranks):
+                raise RuntimeError(
+                    "A recompute was given low-rank activations for LoRA projections whose input is laid out for a "
+                    "fold that does not take them: its forward may have folded them, scale and all. Something changed "
+                    "between the forward and its backward. HALO_LORA_FOLD=0 lays out nothing."
+                )
+            # Laid out for a fold that does not run: upstream's dropout takes the contiguous input the buffer stands
+            # for.
+            x = x.contiguous()
+        results = _SharedInputLinears.apply(x, rates, *tensors)
     made = iter(results[count:])
     return list(results[:count]), [None if linear.lora_a is None else next(made) for linear in linears]
 
@@ -1099,21 +1177,22 @@ def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_featur
     # Adapters a launch takes together sit a row count's ranks apart, a distance the kernel specializes on: under a
     # rank that is no multiple of 16, an odd row count runs another binary.
     _dropout_down(torch.zeros(17, in_features, **options), [lora_a] * 2, [draw] * 2)
-    # The fold's layouts: the input between a pair's low-rank activations or before a lone projection's, in one wider
-    # buffer, and the adapters' input gradients read from and added into another.
-    for count, lead in ((2, rank), (1, 0)):
-        width = in_features + count * rank
-        padded, grads = torch.zeros(16, width, **options), torch.zeros(16, width, **options)
-        window = padded[:, lead : lead + in_features]
-        edges = [slice(0, rank), slice(rank + in_features, width)] if count == 2 else [slice(in_features, width)]
-        _dropout_down(window, [lora_a] * count, [draw] * count, 2.0, [padded[:, edge] for edge in edges])
+    # The fold's layouts: the input beside its adapters' low-rank activations in one wider buffer, and their input
+    # gradients read from and added into another.
+    trailing = (_trailing_layout(in_features, rank, count) for count in range(1, _LAUNCH_ADAPTERS + 1))
+    for layout in (_pair_layout(in_features, rank), *trailing):
+        count = len(layout.slots)
+        padded, grads = torch.zeros(16, layout.total, **options), torch.zeros(16, layout.total, **options)
+        window = slice(layout.lead, layout.lead + in_features)
+        slots = [slice(column, column + rank) for column in layout.slots]
+        _dropout_down(padded[:, window], [lora_a] * count, [draw] * count, 2.0, [padded[:, slot] for slot in slots])
         _dropout_grads(
-            [grads[:, edge] for edge in edges],
+            [grads[:, slot] for slot in slots],
             [lora_a] * count,
-            window,
+            padded[:, window],
             [draw] * count,
             2.0,
-            grads[:, lead : lead + in_features],
+            grads[:, window],
         )
     # Each count of adapters a launch takes, alone and adding into the input gradient of the linears before it.
     for adapters in range(1, _LAUNCH_ADAPTERS + 1):

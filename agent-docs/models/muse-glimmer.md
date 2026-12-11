@@ -46,26 +46,34 @@ Each product is an fp32 sum. Alone, or with the LoRA term added at a scale of 2,
 
 ## LoRA B fold
 
-The MLP's gate and up projections and the attention's o projection fold their LoRA B products into their base GEMMs (`_Folded` in `halo/kernels/lora_linear.py`). Gate and up fold below 3,072 rows and from 5,120 to 8,191, and o below 8,192. At the first training forward, each decoder layer's frozen gate, up and o weights move into buffers laid out as `[B_gate | W_gate]`, `[W_up | B_up]` and `[W_o | B_o]`. Each buffer is one rank wider than its weight. A base weight stays a view of its buffer with its own shape and values, and every folded call copies the adapter's current B into the columns beside it.
+Six of each decoder layer's seven LoRA projections fold their LoRA B products into their base GEMMs (`_Folded` in `halo/kernels/lora_linear.py`): the attention's q, k, v and o and the MLP's gate and up. Down keeps its product apart. At the first training forward, the frozen weights of the six move into buffers wider than each weight, laid out as below, where `s * low` is an adapter's low-rank activation times the scale:
 
-The call before each folded projection writes its output into a buffer wider than the projection's input. The pre-MLP sandwich norm writes into the middle of a buffer two ranks wider than the hidden size. The attention's sigmoid gate writes into the start of one a rank wider than the attention's output. The dropout kernel writes each adapter's low-rank activation, times the scale, into the rank columns beside it. Gate is then one GEMM over the buffer's first 6,720 columns, up one over its last 6,720 and o one over all 4,160 of its own. None of them stores its low-rank product and reads it back to add it.
+| Projections | Input buffer | Weight buffers |
+| --- | --- | --- |
+| q, k and v | `[x \| s * low_q \| s * low_k \| s * low_v]` | `[W_q \| B_q]`, `[W_k \| 0 \| B_k]`, `[W_v \| 0 \| 0 \| B_v]` |
+| o | `[x \| s * low_o]` | `[W_o \| B_o]` |
+| Gate and up | `[s * low_gate \| x \| s * low_up]` | `[B_gate \| W_gate]`, `[W_up \| B_up]` |
 
-The backward writes each product's input gradient into one buffer of the input's layout: `grad_gate @ [B_gate | W_gate]` over the first 6,720 columns with `grad_up @ [W_up | B_up]` added over the last, and `grad_o @ [W_o | B_o]` over all of o's. That leaves each adapter's `grad @ B` in its rank columns and the base input gradient beside them. The dropout backward reads the first and adds its terms to the second, and the sigmoid gate's backward reads that gradient where it lies. Each B gradient comes from the scaled low-rank activation the forward kept.
+A base weight stays a view of its buffer with its own shape and values, and every folded call copies the adapter's current B into the columns beside it.
+
+The call before each fold writes its output into the input buffer: the attention's input norm at the start of q, k and v's, the sigmoid gate at the start of o's, and the pre-MLP norm in the middle of gate and up's. One dropout launch writes the call's low-rank activations, times the scale, into the rank columns beside it. Each LoRA output is then one GEMM over the columns its weight buffer spans, so on the reference row q reads the first 6,720 columns, k 6,784 and v all 6,848. The zero blocks in k's and v's buffers face the low-rank activations of the projections before them, and the attention's frozen gate reads the hidden columns alone. None of the six stores its low-rank product and reads it back to add it.
+
+The backward writes every product's input gradient into one buffer of the input's layout. The widest product writes all of its columns first and each other adds over its own: v, then k, q and the frozen gate for the attention, and gate, then up for the MLP. That leaves each adapter's `grad @ B` in its rank columns and the input gradient beside them. The dropout backward reads the first and adds its terms to the second, and the norm or gate before reads that gradient where it lies. Each B gradient comes from the scaled low-rank activation the forward kept.
 
 Each folded forward and backward ran faster than the unfolded one, timed once in a CUDA graph on the H100:
 
-| Rows | Gate and up | o |
-| --- | --- | --- |
-| 1,024 | 6.4% | 11.9% |
-| 2,048 | 4.3% | 8.9% |
-| 4,096 | 0.1% | 8.4% |
-| 6,144 | 5.4% | 6.2% |
+| Rows | q, k and v | o | Gate and up |
+| --- | --- | --- | --- |
+| 1,024 | 356.6 / 394.2 µs (-9.5%) | 145.4 / 165.1 µs (-11.9%) | 1,422 / 1,519 µs (-6.4%) |
+| 2,048 | 692.8 / 745.6 µs (-7.1%) | 285.9 / 313.6 µs (-8.9%) | 2,953 / 3,085 µs (-4.3%) |
+| 4,096 | 1,376.8 / 1,414.1 µs (-2.6%) | 587.6 / 641.8 µs (-8.4%) | 6,205 / 6,211 µs (-0.1%) |
+| 6,144 | 2,040.6 / 2,131.9 µs (-4.3%) | 879.7 / 937.8 µs (-6.2%) | 9,350 / 9,880 µs (-5.4%) |
 
-Gate and up skip 3,072 to 5,119 rows, where the fold does not cover writing the input into the wider buffer. The table in `halo/kernels/projection_gemm.py` names each folded GEMM's kernel by row count.
+Each cell is folded / unfolded. The folds run below 8,192 rows, and cuBLAS's own pick runs q, k and v's folded GEMMs, which the table above times each on its fastest kernel. Gate and up skip 3,072 to 5,119 rows, where the fold does not cover writing the input into the wider buffer. The table in `halo/kernels/projection_gemm.py` names each folded GEMM's kernel by row count.
 
-The masks are torch's on the contiguous input, drawn in PEFT's order. Each output is one fp32 sum rounded once, where the unfolded projection rounds its base and low-rank products apart. A folded step therefore follows the unfolded one to bf16 rounding, not bit for bit. The low-rank activations already hold the scale, and at the reference row's scale of 2 they are the unfolded ones times 2, bit for bit. The wider weight buffers hold 0.29 GiB more on the reference row, at every row count. With o folded too, a step took 0.36% less at 1,024 × 1 and 0.05% less at 2,048 × 1, and 0.10% to 0.38% more at the points where the stash runs, whose budget the folds' gap in reserved memory cut (one run each). `HALO_LORA_FOLD=0` keeps the B products apart and lays out nothing.
+The masks are torch's on the contiguous input, drawn in PEFT's order. Each output is one fp32 sum rounded once, where the unfolded projection rounds its base and low-rank products apart. A folded step therefore follows the unfolded one to bf16 rounding, not bit for bit. The low-rank activations already hold the scale, and at the reference row's scale of 2 they are the unfolded ones times 2, bit for bit. The wider weight buffers hold 0.32 GiB more on the reference row, at every row count. `HALO_LORA_FOLD=0` keeps the B products apart and lays out nothing.
 
-`kernels/test_muse_glimmer_kernels.py` holds a folded pair and a folded lone projection to the unfolded ones at the tiny model's widths and the reference row's gate and up and o. It checks the same masks and generator state, low-rank activations equal to the unfolded ones times the scale bit for bit, and outputs and gradients within 2^-7 relative. The folded projections read a B moved in place between calls where it moved to. Given their outputs or low-rank activations, as a recompute after the stash is, they return the first call's gradients bit for bit. The sandwich norm and the sigmoid gate each write into a wider buffer and take their gradient from one bit for bit, and the folded tiny model compiles no kernel after the warm-up. `models/test_layer_graphs.py` holds a step of the folded tiny model to the unfolded step within 1.5 times the distance of upstream's layers on the same masks. A step on other masks sits over four times as far. The folded model's graph replays, recompute graphs and held weights match its eager steps bit for bit.
+`kernels/test_muse_glimmer_kernels.py` holds each fold to the unfolded projections at the tiny model's widths and the reference row's. It checks the same masks and generator state, low-rank activations equal to the unfolded ones times the scale bit for bit, and outputs and gradients within 2^-7 relative. The folded projections read a B moved in place between calls where it moved to. Given all their outputs, the first alone or none, with their low-rank activations, as a recompute after the stash is, they return the first call's gradients bit for bit. The norm, the next norm and the sigmoid gate each write into a wider buffer and take their gradient from one bit for bit, and the folded tiny model compiles no kernel after the warm-up. `models/test_layer_graphs.py` holds a step of the folded tiny model to the unfolded step within 1.5 times the distance of upstream's layers on the same masks. A step on other masks sits over four times as far. The folded model's graph replays, recompute graphs and held weights match its eager steps bit for bit.
 
 ## Decoder-layer CUDA graphs
 

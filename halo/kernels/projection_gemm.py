@@ -127,13 +127,16 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
 
 
 # From each row count on, whether lora_linear folds the LoRA B products of the projections on one input into their
-# GEMMs, by how many it folds there. Two, a gate and up pair: their folded forward and backward, timed as the table
+# GEMMs, by the layout it folds them in. A gate and up pair: their folded forward and backward, timed as the table
 # above, ran 6.4%, 4.3% and 5.4% faster at 1,024, 2,048 and 6,144 rows than the unfolded ones, and 0.1% at 4,096, which
-# does not cover writing the input into the wider buffer. One, the attention's o: its folded forward and backward ran
-# 11.9%, 8.9%, 8.4% and 6.2% faster at 1,024, 2,048, 4,096 and 6,144 rows.
+# does not cover writing the input into the wider buffer. One trailing, the attention's o: its folded forward and
+# backward ran 11.9%, 8.9%, 8.4% and 6.2% faster at 1,024, 2,048, 4,096 and 6,144 rows. Three trailing, the attention's
+# q, k and v beside its frozen gate: their folded forward and backward, the gate on the input's window, ran 9.5%,
+# 7.1%, 2.6% and 4.3% faster at 1,024, 2,048, 4,096 and 6,144 rows, each GEMM on its fastest kernel.
 _FOLD_ROWS = {
-    2: ((1, True), (3072, False), (5120, True), (8192, False)),
-    1: ((1, True), (8192, False)),
+    ("pair", 2): ((1, True), (3072, False), (5120, True), (8192, False)),
+    ("trailing", 1): ((1, True), (8192, False)),
+    ("trailing", 3): ((1, True), (8192, False)),
 }
 
 
@@ -142,11 +145,11 @@ def uses_projection_gemm() -> bool:
     return env_flag("HALO_PROJECTION_GEMM", True)
 
 
-def folds_lora_at(rows: int, device: torch.device, count: int) -> bool:
-    """Whether the GEMMs of ``count`` LoRA projections on one input run faster with their B products folded in at
-    ``rows`` rows on ``device``: on the GPU the table was measured on, with the table on, at the row counts
-    ``_FOLD_ROWS`` names for that count."""
-    entries = _FOLD_ROWS.get(count)
+def folds_lora_at(rows: int, device: torch.device, layout: tuple[str, int]) -> bool:
+    """Whether the GEMMs of LoRA projections on one input run faster with their B products folded in, in the fold's
+    ``layout`` (its kind and how many it folds), at ``rows`` rows on ``device``: on the GPU the table was measured on,
+    with the table on, at the row counts ``_FOLD_ROWS`` names for that layout."""
+    entries = _FOLD_ROWS.get(layout)
     if entries is None or device.type != "cuda" or not uses_projection_gemm():
         return False
     if not _on_table_gpu(device.index if device.index is not None else torch.cuda.current_device()):

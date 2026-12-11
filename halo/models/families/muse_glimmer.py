@@ -32,8 +32,8 @@ from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import (
     LinearWeights,
-    fold_base_weight,
     fold_base_weights,
+    fold_trailing_weights,
     folded_input,
     shared_input_linears,
     supports_fused_dropout,
@@ -442,6 +442,26 @@ def _mlp_folded_input(mlp: nn.Module, like: torch.Tensor) -> torch.Tensor | None
     return folded_input(like, linears)
 
 
+def _attention_folded_input(
+    attn: nn.Module, like: torch.Tensor, position_embeddings, kwargs: dict
+) -> torch.Tensor | None:
+    """An empty input for ``attn`` shaped as ``like``, laid out for the fold of its q, k and v projections where
+    :func:`_attention_parts` runs them with its frozen gate in one call, which :func:`shared_input_linears` folds on it
+    (see ``folded_input``), for the norm before to write into. Upstream's forward, a hook or a gate that draws a dropout
+    would read the input elsewhere, so none of them lays one out."""
+    if (
+        type(attn) is not glimmer.MuseGlimmerTextAttention
+        or _has_hooks(attn)
+        or _has_global_hooks()
+        or _attention_reason(attn, like, position_embeddings, kwargs) is not None
+    ):
+        return None
+    linears = [_linear_weights(module, like) for module in (attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj)]
+    if any(linear is None for linear in linears) or linears[3].dropout_p != 0.0:
+        return None
+    return folded_input(like, linears)
+
+
 def _lone_folded_input(module: nn.Module, like: torch.Tensor) -> torch.Tensor | None:
     """An empty input for the projection ``module`` shaped as ``like``, laid out for its fold where
     :func:`shared_input_linears` folds it alone on it (see ``folded_input``), for the call before to write into."""
@@ -485,8 +505,9 @@ def _decoder_layer_forward(
         self.pre_feedforward_layernorm,
         self.post_feedforward_layernorm,
     )
-    normed = sandwich_norm(hidden_states, norm.weight, norm.eps)
     attention_kwargs = {"position_ids": position_ids, **kwargs}
+    folded = _attention_folded_input(self.self_attn, hidden_states, position_embeddings, attention_kwargs)
+    normed = sandwich_norm(hidden_states, norm.weight, norm.eps, folded)
     modules = _stash_modules(self, normed, position_embeddings, attention_kwargs)
     count = 0
     if not known and cache is None:
@@ -646,15 +667,21 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             continue
         hidden, intermediate, q_heads, kv_heads, head_dim, combine = layout
         widths = {hidden, intermediate, q_heads * head_dim, kv_heads * head_dim}
-        # The fold's adapter ranks by input width: a gate and up pair's on the hidden input and o's on the attention's
-        # output, which the sigmoid gate writes into the wider buffer; each folded GEMM's inner width is the two's sum.
+        # The fold's adapter ranks by input width: a gate and up pair's and q, k and v's on the hidden input, which the
+        # norms before write into the wider buffers, and o's on the attention's output, which the sigmoid gate does.
+        # Each folded GEMM's inner width is the input's and one to three ranks.
         fold_ranks = {
             width: {entry[3] for entry in layouts if len(entry) == 4 and entry[:3] == (device, dtype, width)}
             for width in ((hidden, q_heads * head_dim) if uses_lora_fold() else ())
         }
-        widths.update(width + rank for width, ranks in fold_ranks.items() for rank in ranks)
+        widths.update(
+            width + count * rank for width, ranks in fold_ranks.items() for rank in ranks for count in (1, 2, 3)
+        )
         warm_projection_gemm_kernels(device, dtype, widths)
-        warm_sandwich_norm_kernels(device, dtype, hidden)
+        hidden_ranks = fold_ranks.get(hidden, ())
+        warm_sandwich_norm_kernels(
+            device, dtype, hidden, sorted({hidden + count * r for r in hidden_ranks for count in (2, 3)})
+        )
         if not head_dim & (head_dim - 1):
             o_ranks = fold_ranks.get(q_heads * head_dim, ())
             warm_gated_attention_kernels(device, dtype, q_heads, kv_heads, head_dim, sorted(o_ranks))
@@ -731,9 +758,9 @@ def _input_embedding_weights(model: nn.Module) -> list[nn.Parameter]:
 
 def _fold_layers(model: nn.Module) -> int:
     """Lay out the frozen base weights of each decoder layer in ``model`` for the fold of its LoRA projections, the
-    MLP's gate and up pair (see ``fold_base_weights``) and the attention's o projection (see ``fold_base_weight``), one
-    weight at a time, each old copy's memory back to the device before the next; returns how many weights it laid
-    out."""
+    MLP's gate and up pair (see ``fold_base_weights``), the attention's q, k and v and its o projection (see
+    ``fold_trailing_weights``), each old copy's memory back to the device before the next; returns how many weights it
+    laid out."""
     folded = 0
     for layer in model.modules():
         if not isinstance(layer, glimmer.MuseGlimmerTextDecoderLayer):
@@ -750,11 +777,15 @@ def _fold_layers(model: nn.Module) -> int:
             ):
                 folded += 2
                 torch.cuda.empty_cache()
-        if type(attn) is glimmer.MuseGlimmerTextAttention:
-            o = attn.o_proj
-            rank = _adapter_rank(o)
-            if rank is not None and fold_base_weight(o.base_layer.weight, rank):
-                folded += 1
+        if type(attn) is not glimmer.MuseGlimmerTextAttention:
+            continue
+        for group in ((attn.q_proj, attn.k_proj, attn.v_proj), (attn.o_proj,)):
+            ranks = {_adapter_rank(module) for module in group}
+            names = {tuple(module.active_adapters) for module in group if _adapter_rank(module) is not None}
+            if len(ranks) != 1 or None in ranks or len(names) != 1:
+                continue
+            if fold_trailing_weights([module.base_layer.weight for module in group], ranks.pop()):
+                folded += len(group)
                 torch.cuda.empty_cache()
     return folded
 
@@ -778,8 +809,8 @@ def _fold_frozen_weights(composite: nn.Module) -> None:
         torch.cuda.reset_peak_memory_stats()
         if is_global_main_process():
             logger.info(
-                f"Laid out {folded} gate, up and o base weights of the decoder layers to fold their LoRA B products "
-                "into their GEMMs; HALO_LORA_FOLD=0 keeps them apart."
+                f"Laid out {folded} q, k, v, o, gate and up base weights of the decoder layers to fold their LoRA B "
+                "products into their GEMMs; HALO_LORA_FOLD=0 keeps them apart."
             )
 
 
