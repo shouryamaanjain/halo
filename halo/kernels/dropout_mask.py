@@ -122,15 +122,21 @@ def supports_dropout_draw(numel: int, width: int, dtype: torch.dtype, device: to
     )
 
 
-def draw_dropout(x: torch.Tensor, p: float) -> DropoutDraw | None:
+def draw_dropout(x: torch.Tensor, p: float, strided: bool = False) -> DropoutDraw | None:
     """The state ``torch.native_dropout(x, p, True)`` would draw its mask from, the generator advanced as that call
     advances it. ``None``, drawing nothing, where :func:`supports_dropout_draw` refuses ``x``'s shape, dtype or
     device, for an ``x`` not contiguous or not 16-byte aligned, for a rate outside (0, 1), and during a CUDA graph
-    capture outside :func:`drawing_into_graph`."""
+    capture outside :func:`drawing_into_graph`. With ``strided``, a 2-D ``x`` whose rows sit apart in a wider buffer,
+    each 16-byte aligned, draws as its contiguous copy would: the state of a call on the input it stands for, which
+    the kernels index by row and column."""
     numel = x.numel()
+    if strided:
+        laid_out = x.dim() == 2 and x.stride(1) == 1 and (x.stride(0) * x.element_size()) % 16 == 0
+    else:
+        laid_out = x.is_contiguous()
     if (
         not supports_dropout_draw(numel, x.shape[-1], x.dtype, x.device)
-        or not x.is_contiguous()
+        or not laid_out
         or x.data_ptr() % 16
         or not 0.0 < p < 1.0
     ):

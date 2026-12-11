@@ -265,27 +265,49 @@ class _HostArray:
         }
 
 
+def _extent(p: torch.Tensor) -> torch.Tensor | None:
+    """``p``'s whole storage as one tensor: ``p`` where it fills its storage, or the row-major ``[rows, row stride]``
+    buffer a row-major ``p`` is a column window of, as a folded LoRA base weight is; ``None`` for any other layout."""
+    storage = p.untyped_storage().nbytes()
+    if p.is_contiguous() and p.storage_offset() == 0 and storage == p.nbytes:
+        return p.data
+    if p.dim() != 2 or p.stride(1) != 1:
+        return None
+    rows, cols = p.shape
+    width, column = p.stride(0), p.storage_offset()
+    if width <= cols or column + cols > width or storage != rows * width * p.element_size():
+        return None
+    return torch.as_strided(p.data, (rows, width), (width, 1), 0)
+
+
+def _window(extent: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """``p``'s place in ``extent``, a copy of its whole storage."""
+    return torch.as_strided(extent, p.shape, p.stride(), p.storage_offset())
+
+
 class _LayerWeights:
-    """A layer's frozen ``weights``, copied once into pinned host memory that the device reads in place while they are
-    away from it, which ``store`` copies back. ``back`` holds their copies on the device once ``arrived`` completes."""
+    """A layer's frozen ``weights``, each with the whole storage it sits in, copied once into pinned host memory that
+    the device reads in place while they are away from it, which ``store`` copies back. ``back`` holds their copies on
+    the device once ``arrived`` completes."""
 
     def __init__(self, store: _HostWeights, weights: tuple[torch.nn.Parameter, ...]):
         self.store = store
         self.weights = weights
-        slots = [-(-p.nbytes // _HOST_ALIGN) * _HOST_ALIGN for p in weights]
+        extents = [_extent(p) for p in weights]
+        slots = [-(-extent.nbytes // _HOST_ALIGN) * _HOST_ALIGN for extent in extents]
         buffer = torch.empty(sum(slots), dtype=torch.uint8, pin_memory=True)
         host, offset = [], 0
-        for p, slot in zip(weights, slots, strict=True):
-            view = buffer[offset : offset + p.nbytes]
-            view.view(p.dtype).view(p.shape).copy_(p.detach())
+        for extent, slot in zip(extents, slots, strict=True):
+            view = buffer[offset : offset + extent.nbytes]
+            view.view(extent.dtype).view(extent.shape).copy_(extent)
             host.append(view)
             offset += slot
-        self.host = tuple(view.view(p.dtype).view(p.shape) for view, p in zip(host, weights, strict=True))
+        self.host = tuple(view.view(e.dtype).view(e.shape) for view, e in zip(host, extents, strict=True))
         self.mapped = tuple(
-            torch.as_tensor(_HostArray(view), device=p.device).view(p.dtype).view(p.shape)
-            for view, p in zip(host, weights, strict=True)
+            torch.as_tensor(_HostArray(view), device=e.device).view(e.dtype).view(e.shape)
+            for view, e in zip(host, extents, strict=True)
         )
-        self.nbytes = sum(p.nbytes for p in weights)
+        self.nbytes = sum(extent.nbytes for extent in extents)
         self.away = False
         self.back: tuple[torch.Tensor, ...] | None = None
         self.arrived: torch.cuda.Event | None = None
@@ -313,7 +335,7 @@ class _HostWeights:
         if held.away:
             return
         for p, mapped in zip(held.weights, held.mapped, strict=True):
-            p.data = mapped
+            p.data = _window(mapped, p)
         held.away = True
         self.away += held.nbytes
         self.pending.append(held)
@@ -323,7 +345,7 @@ class _HostWeights:
         queued before."""
         device = held.weights[0].device
         # Allocated on the compute stream, whose queued work may still use the memory they reuse.
-        held.back = tuple(torch.empty(p.shape, dtype=p.dtype, device=device) for p in held.weights)
+        held.back = tuple(torch.empty(host.shape, dtype=host.dtype, device=device) for host in held.host)
         self.stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(self.stream):
             for back, host in zip(held.back, held.host, strict=True):
@@ -349,7 +371,7 @@ class _HostWeights:
             self.copy_back(held)
         torch.cuda.current_stream(held.weights[0].device).wait_event(held.arrived)
         for p, back in zip(held.weights, held.back, strict=True):
-            p.data = back
+            p.data = _window(back, p)
         held.back, held.arrived, held.away = None, None, False
         self.pending = [other for other in self.pending if other is not held]
 
@@ -405,8 +427,9 @@ class _Planned:
 
 
 def _holdable(layer: torch.nn.Module, weights: Sequence[torch.nn.Parameter]) -> tuple[torch.nn.Parameter, ...]:
-    """The frozen whole CUDA parameters among ``weights`` that own their storage, each once, which the stash may hold
-    on the host; none where any of ``layer``'s held weights is still away."""
+    """The frozen CUDA parameters among ``weights`` that fill their storage or are a column window of it, as a folded
+    LoRA base weight is, each storage once, which the stash may hold on the host with the rest of that storage; none
+    where any of ``layer``'s held weights is still away."""
     held = layer.__dict__.get(_WEIGHTS_ATTR)
     if held is not None and held.away:
         return ()
@@ -417,11 +440,9 @@ def _holdable(layer: torch.nn.Module, weights: Sequence[torch.nn.Parameter]) -> 
             and p.is_cuda
             and p.numel() > 0
             and not p.requires_grad
-            and p.is_contiguous()
-            and p.storage_offset() == 0
-            and p.untyped_storage().nbytes() == p.nbytes
+            and _extent(p) is not None
         ):
-            chosen[id(p)] = p
+            chosen.setdefault(p.untyped_storage().data_ptr(), p)
     return tuple(chosen.values())
 
 
@@ -457,7 +478,7 @@ def plan_stash(
     count, holds, holdable = 0, False, ()
     if sizes and _budget.stopped is None and key.is_cuda:
         holdable = _holdable(layer, weights)
-        count, holds = _budget.stash_count(key, sizes, sum(p.nbytes for p in holdable))
+        count, holds = _budget.stash_count(key, sizes, sum(p.untyped_storage().nbytes() for p in holdable))
     # Planned or not, a later forward on the same input must find this one.
     stashes[key] = _Planned(sum(sizes[:count]), holdable if holds else ()) if count else None
     _budget.held += sum(sizes[:count])

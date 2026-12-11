@@ -99,12 +99,41 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
         (6144, QuackTile(256, 192, cluster_m=1, cluster_n=2)),
         (8192, None),
     ),
+    # The forward of gate and up with their LoRA B products folded in along the inner dimension, 6,720 wide (see
+    # lora_linear's fold), and their input gradients into the padded gradient: the fastest of 5 and 7 kernels, timed
+    # as above at 1,024, 2,048 and 6,144 rows, the row counts the fold runs at.
+    (19968, 6720, False): (
+        (1024, QuackTile(256, 208)),
+        (6144, QuackTile(256, 208, cluster_m=1, cluster_n=2)),
+        (8192, None),
+    ),
+    (6720, 19968, True): (
+        (1024, QuackTile(128, 224)),
+        (8192, None),
+    ),
 }
+
+
+# From each row count on, whether lora_linear folds the LoRA B products of a gate and up pair into their GEMMs: the
+# folded forward and backward of both, timed as the table above, ran 6.4%, 4.3% and 5.4% faster at 1,024, 2,048 and
+# 6,144 rows than the unfolded ones, and 0.1% at 4,096, which does not cover writing the input into the wider buffer.
+_FOLD_ROWS = ((1, True), (3072, False), (5120, True), (8192, False))
 
 
 def uses_projection_gemm() -> bool:
     """``HALO_PROJECTION_GEMM`` (default on)."""
     return env_flag("HALO_PROJECTION_GEMM", True)
+
+
+def folds_lora_at(rows: int, device: torch.device) -> bool:
+    """Whether the GEMMs of a gate and up pair run faster with their LoRA B products folded in at ``rows`` rows on
+    ``device``: on the GPU the table was measured on, with the table on, at the row counts of ``_FOLD_ROWS``."""
+    if device.type != "cuda" or not uses_projection_gemm():
+        return False
+    if not _on_table_gpu(device.index if device.index is not None else torch.cuda.current_device()):
+        return False
+    index = bisect.bisect_right([first for first, _ in _FOLD_ROWS], rows) - 1
+    return index >= 0 and _FOLD_ROWS[index][1]
 
 
 @functools.cache
@@ -149,7 +178,8 @@ def _tma_aligned(t: torch.Tensor) -> bool:
 
 
 def _takes_quack(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None) -> bool:
-    """A product QuACK's kernels run as the warm-up built them: ``a`` row-major, ``b`` either way, non-empty."""
+    """A product QuACK's kernels run as the warm-up built them: ``a`` and ``out`` row-major, their rows possibly
+    apart by more than their width, ``b`` either way, non-empty."""
     return (
         a.dtype in _QUACK_DTYPES
         and b.dtype == a.dtype
@@ -159,14 +189,15 @@ def _takes_quack(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None) -> 
         and a.stride(1) == 1
         and _tma_aligned(a)
         and _tma_aligned(b)
-        and (out is None or (out.is_contiguous() and out.dtype == a.dtype and _tma_aligned(out)))
+        and (out is None or (out.dtype == a.dtype and out.stride(1) == 1 and _tma_aligned(out)))
     )
 
 
 def _quack_product(tile: QuackTile, a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None, beta: float):
     gemm = _quack_gemm(tile)
-    if out is None:
-        out = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=a.dtype)
+    if out is None or beta == 0.0:
+        # No addend: the epilogue never reads ``out``, whose memory may hold anything.
+        out = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=a.dtype) if out is None else out
         gemm(a, b, out, None)
     else:
         # A tile reads its stretch of ``out`` before writing it, so the output can be its own addend; the epilogue adds
@@ -179,11 +210,13 @@ def projection_product(
     a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None, beta: float = 1.0
 ) -> torch.Tensor:
     """``a @ b`` for ``a`` ``[m, k]`` and ``b`` ``[k, n]``, or, given ``out`` ``[m, n]``, ``a @ b + beta * out``
-    written over it; returns the result, from an fp32 sum. cuBLAS and a pinned algorithm round it as cuBLAS's in-place
-    ``addmm_`` does, which at ``beta`` 1 rounds the product before adding ``out``; a QuACK tile rounds it once."""
+    written over it, at ``beta`` 0 without reading it; returns the result, from an fp32 sum. cuBLAS and a pinned
+    algorithm round it as cuBLAS's in-place ``addmm_`` does, which at ``beta`` 1 rounds the product before adding
+    ``out``; a QuACK tile rounds it once. A row-major ``b`` is the weight as stored, its rows possibly apart by more
+    than its width."""
     kernel = None
     if a.is_cuda and b.dim() == 2 and uses_projection_gemm() and _on_table_gpu(a.device.index):
-        kernel = _kernel(a.shape[0], b.shape[1], b.shape[0], b.is_contiguous())
+        kernel = _kernel(a.shape[0], b.shape[1], b.shape[0], b.stride(1) == 1)
     if isinstance(kernel, LtConfig) and takes_pinned(a, b, out):
         return pinned_product(a, b, kernel, out, beta)
     if isinstance(kernel, QuackTile) and _takes_quack(a, b, out):

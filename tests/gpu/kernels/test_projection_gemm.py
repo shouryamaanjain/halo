@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The projection GEMM against cuBLAS's ``mm`` and ``addmm_``: a pinned cuBLASLt algorithm and a QuACK tile, each from
 a table entry, over each epilogue (none, the output added, the output scaled and added) and the weight as stored and
-transposed, within one bf16 rounding of cuBLAS's result at a row count off the tile; cuBLAS bit for bit before an entry's first row count,
+transposed, within one bf16 rounding of cuBLAS's result at a row count off the tile, and on operands whose rows sit apart
+in wider buffers, the output at beta 0 never read; cuBLAS bit for bit before an entry's first row count,
 off the table, on operands neither kernel takes and with the knob off; both kernels replayed by a CUDA graph on new
 inputs; from empty in-memory caches, no QuACK kernel built after the warm-up at new row counts and another scale, where
 a tile it never built adds one; each entry of the measured table run by its kernel within one rounding of cuBLAS on the
@@ -180,6 +181,37 @@ def test_no_compile_after_the_warm_up() -> None:
     assert _built_kernels() == built + 1, "a product on a tile the warm-up never built added no kernel"
 
 
+def test_strided_operands_take_the_kernels() -> None:
+    """A weight whose rows sit apart in a wider buffer is the weight as stored, and QuACK takes it, with an input and an
+    output laid out so too, on the kernels the warm-up built for contiguous ones; at beta 0 neither QuACK nor cuBLAS
+    reads the output, whose NaNs stay out of the product, and the columns beside it keep theirs."""
+    pad = 64
+    a, b, out = _operands(1024, INNER, WIDTH, stored=True)
+    wide_a = torch.zeros(1024, INNER + 2 * pad, device=DEVICE, dtype=torch.bfloat16)
+    wide_b = torch.zeros(INNER, WIDTH + pad, device=DEVICE, dtype=torch.bfloat16)
+    strided_a, strided_b = wide_a[:, pad : pad + INNER], wide_b[:, pad:]
+    strided_a.copy_(a)
+    strided_b.copy_(b)
+    with _table({(WIDTH, INNER, True): ((1, TILE),)}):
+        warm_projection_gemm_kernels(DEVICE, torch.bfloat16, {WIDTH, INNER})
+        built = _built_kernels()
+        for knob, counts in (("1", (0, 3)), ("0", (0, 0))):
+            wide_out = torch.full((1024, WIDTH + 2 * pad), float("nan"), device=DEVICE, dtype=torch.bfloat16)
+            strided_out = wide_out[:, pad : pad + WIDTH]
+            with _Calls() as calls, mock.patch.dict(os.environ, {"HALO_PROJECTION_GEMM": knob}):
+                _within_one_rounding(projection_product(strided_a, strided_b), torch.mm(a, b), a, b)
+                got = projection_product(strided_a, strided_b, strided_out, 0.0)
+                assert got.data_ptr() == strided_out.data_ptr(), f"knob {knob}: the product went elsewhere"
+                _within_one_rounding(got, torch.mm(a, b), a, b)
+                strided_out.copy_(out)
+                added = projection_product(strided_a, strided_b, strided_out, 1.0)
+                _within_one_rounding(added, out.clone().addmm_(a, b), a, b, rounds_product=True)
+            assert calls.counts() == counts, f"knob {knob}: ran {calls.counts()} (pinned, QuACK), not {counts}"
+            beside = torch.cat([wide_out[:, :pad], wide_out[:, pad + WIDTH :]], dim=1)
+            assert bool(beside.isnan().all()), f"knob {knob}: a product wrote past its output's columns"
+        assert _built_kernels() == built, f"strided operands built {_built_kernels() - built} kernels past the warm-up"
+
+
 def test_the_measured_table() -> None:
     """On the H100 SXM, each entry of the table runs its kernel, within one rounding of cuBLAS at its first row count
     on the epilogue its projections run, and the warm-up builds each one of a model's widths and none of another's."""
@@ -293,6 +325,7 @@ def run(ctx) -> dict:
     record_check(checks, "cublas_runs_the_rest", test_cublas_runs_the_rest)
     record_check(checks, "replays_in_a_cuda_graph", test_replays_in_a_cuda_graph)
     record_check(checks, "no_compile_after_the_warm_up", test_no_compile_after_the_warm_up)
+    record_check(checks, "strided_operands", test_strided_operands_take_the_kernels)
     record_check(checks, "the_measured_table", test_the_measured_table)
     record_check(checks, "shared_input_linears_run_it", test_shared_input_linears_run_it)
     return {"checks": checks}

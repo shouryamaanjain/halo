@@ -32,9 +32,12 @@ from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import (
     LinearWeights,
+    fold_base_weights,
+    folded_input,
     shared_input_linears,
     supports_fused_dropout,
     uses_fused_dropout,
+    uses_lora_fold,
     warm_lora_linear_kernels,
 )
 from halo.kernels.projection_gemm import warm_projection_gemm_kernels
@@ -74,6 +77,7 @@ _GLU_ATTR = "_halo_glu_combine"
 # On a MuseGlimmerModel: whether its vision modules are parked; ``False`` once they came back, never to park again.
 # A parked input embedding stays parked: every call reads it.
 _PARKED_ATTR = "_halo_vision_parked"
+_FOLDED_ATTR = "_halo_lora_folded"
 # The reason of a call off CUDA or empty: expected, so never logged.
 _EXPECTED_FALLBACK = "input off CUDA or empty"
 # Where transformers' flash attention reads a row's document bounds; without them it infers them on the host.
@@ -426,6 +430,17 @@ def _frozen_weights(layer: nn.Module) -> list[torch.Tensor]:
     return [module.base_layer.weight if type(module) is lora_layer.Linear else module.weight for module in modules]
 
 
+def _mlp_folded_input(mlp: nn.Module, like: torch.Tensor) -> torch.Tensor | None:
+    """An empty input for ``mlp`` shaped as ``like``, laid out for its gate and up projections' fold where
+    :func:`shared_input_linears` folds them on it (see ``folded_input``), for the norm before to write into."""
+    if type(mlp) is not glimmer.MuseGlimmerTextMLP or _has_hooks(mlp):
+        return None
+    linears = [_linear_weights(module, like) for module in (mlp.gate_proj, mlp.up_proj)]
+    if any(linear is None for linear in linears):
+        return None
+    return folded_input(like, linears)
+
+
 def _mlp_parts(mlp: nn.Module, x: torch.Tensor, project: _Projections) -> torch.Tensor:
     """``mlp``'s output on ``x``, its down, gate and up projections at places 0, 1 and 2 of ``project``, the gate and
     up projections in one call."""
@@ -493,6 +508,7 @@ def _decoder_layer_forward(
         post_attention.eps,
         pre_feedforward.weight,
         pre_feedforward.eps,
+        _mlp_folded_input(self.mlp, hidden_states),
     )
     mlp_output = _mlp_parts(self.mlp, normed, mlp_projections) if known or count else self.mlp(normed)
     if count:
@@ -612,14 +628,20 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 # lookup_rows's distinct tokens, of a short and a long batch: torch's sort loads its kernels lazily.
                 for tokens in (16, 1 << 16):
                     torch.unique(torch.arange(tokens, device=weight.device), return_inverse=True)
-    for device, dtype, *layout in sorted(_glimmer_layouts(model), key=str):
+    layouts = _glimmer_layouts(model)
+    for device, dtype, *layout in sorted(layouts, key=str):
         if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
             continue
         if len(layout) == 2:
             warm_lora_linear_kernels(device, dtype, *layout)
             continue
         hidden, intermediate, q_heads, kv_heads, head_dim, combine = layout
-        warm_projection_gemm_kernels(device, dtype, {hidden, intermediate, q_heads * head_dim, kv_heads * head_dim})
+        widths = {hidden, intermediate, q_heads * head_dim, kv_heads * head_dim}
+        if uses_lora_fold():
+            # The folded inner width of a gate and up pair on the hidden input, beside its adapters' B.
+            ranks = (entry[3] for entry in layouts if len(entry) == 4 and entry[:3] == (device, dtype, hidden))
+            widths.update(hidden + rank for rank in ranks)
+        warm_projection_gemm_kernels(device, dtype, widths)
         warm_sandwich_norm_kernels(device, dtype, hidden)
         if not head_dim & (head_dim - 1):
             warm_gated_attention_kernels(device, dtype, q_heads, kv_heads, head_dim)
@@ -692,6 +714,47 @@ def _input_embedding_weights(model: nn.Module) -> list[nn.Parameter]:
     only in one gather of its tokens' rows."""
     embedding = model.get_input_embeddings()
     return [embedding.weight] if isinstance(embedding, nn.Embedding) else []
+
+
+def _fold_layers(model: nn.Module) -> int:
+    """Lay out the frozen base weights of the gate and up LoRA projections of each decoder layer in ``model`` for their
+    fold (see ``fold_base_weights``), one weight at a time, each old copy's memory back to the device before the next;
+    returns how many layers it laid out."""
+    folded = 0
+    for layer in model.modules():
+        if (
+            not isinstance(layer, glimmer.MuseGlimmerTextDecoderLayer)
+            or type(layer.mlp) is not glimmer.MuseGlimmerTextMLP
+        ):
+            continue
+        gate, up = layer.mlp.gate_proj, layer.mlp.up_proj
+        if type(gate) is not lora_layer.Linear or type(up) is not lora_layer.Linear:
+            continue
+        if len(gate.active_adapters) != 1 or gate.active_adapters != up.active_adapters:
+            continue
+        (name,) = gate.active_adapters
+        if gate.r[name] == up.r[name] and fold_base_weights(
+            gate.base_layer.weight, up.base_layer.weight, gate.r[name]
+        ):
+            folded += 1
+            torch.cuda.empty_cache()
+    return folded
+
+
+def _fold_frozen_weights(composite: nn.Module) -> None:
+    """Lay out the composite's text layers for the fold once, at its first training call."""
+    model = composite.model
+    if _FOLDED_ATTR in model.__dict__ or not uses_lora_fold():
+        return
+    model.__dict__[_FOLDED_ATTR] = True
+    if folded := _fold_layers(model):
+        # The steps the stash and the layer graphs measure start from here.
+        torch.cuda.reset_peak_memory_stats()
+        if is_global_main_process():
+            logger.info(
+                f"Laid out the gate and up base weights of {folded} decoder layers to fold their LoRA B products into "
+                "their GEMMs; HALO_LORA_FOLD=0 keeps them apart."
+            )
 
 
 def _park_frozen_weights(composite: nn.Module) -> None:
@@ -789,6 +852,7 @@ def _composite_forward(
     :func:`_takes_fused_head` takes its loss on the fused head, returning no logits but their token accuracy, and the
     text model takes :func:`_flash_mask_mapping`'s masks where they apply."""
     if pixel_values is None and pixel_values_videos is None and self.training and torch.is_grad_enabled():
+        _fold_frozen_weights(self)
         _park_frozen_weights(self)
     masks = _flash_mask_mapping(self.model.language_model.config, attention_mask, cache)
     inputs = {

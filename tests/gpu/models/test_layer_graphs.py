@@ -23,6 +23,7 @@ from halo.models.attention.fa3_varlen import install_flash_attention_3_direct_va
 from halo.models.families import muse_glimmer as family
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
+from tests.common.numerics import fro_rel_err
 
 # The benchmark row's targets: every attention and MLP projection but the attention's gate, a plain frozen linear.
 TARGETS = r".*\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
@@ -142,11 +143,15 @@ def _train(
     accumulate: bool = False,
     before_backward=None,
     host_weights: bool = False,
+    fold: bool = False,
 ):
     """One optimizer step per entry of ``steps``: its batches' losses summed before one backward, or with
     ``accumulate`` a backward each. Returns the losses, the adapter weights after and the session; ``watch(step,
     session)`` runs after each step, and ``before_backward(step)`` between a summed loss's forwards and its backward.
-    ``host_weights`` lets the eager stash hold frozen weights on the host."""
+    ``host_weights`` lets the eager stash hold frozen weights on the host, and ``fold`` lays out ``model``'s gate and
+    up base weights for their fold first: a deepcopy lays them out contiguous again."""
+    if fold:
+        assert family._fold_layers(model) == LAYERS, "the fold laid out fewer layers than the model has"
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
     losses = []
     with _session(graphs, host_weights) as session:
@@ -281,13 +286,13 @@ def _eager(model, steps, **train) -> tuple:
         return _train(copy.deepcopy(model), steps, graphs=False, **train)
 
 
-def test_graphs_replay_the_eager_steps(model) -> None:
+def test_graphs_replay_the_eager_steps(model, **train) -> None:
     """Captures wait for three steps that made the same calls, then every layer replays, bit for bit."""
     steps = _batches(CAPTURE_STEP + 3)
-    graphed, counts = _captured_per_step(copy.deepcopy(model), steps)
+    graphed, counts = _captured_per_step(copy.deepcopy(model), steps, **train)
     assert counts == [0] * CAPTURE_STEP + [LAYERS] * 3, counts
     assert graphed[2].closed is None, graphed[2].closed
-    _same_run(_eager(model, steps), graphed)
+    _same_run(_eager(model, steps, **train), graphed)
 
 
 def test_a_layer_mixing_rebuilt_and_torch_masks_runs_eagerly() -> None:
@@ -310,21 +315,21 @@ def test_another_step_restarts_the_count(model) -> None:
     _same_run(_eager(model, steps), graphed)
 
 
-def test_each_backward_rebuilds_its_activations_as_the_capture_chose(model) -> None:
+def test_each_backward_rebuilds_its_activations_as_the_capture_chose(model, **train) -> None:
     """Kept activations rebuild nothing; with the knob off every layer recomputes around its stashed MLP output; with
     the stash off too each one replays its forward."""
     steps = _batches(CAPTURE_STEP + 3)
-    eager = _eager(model, steps)
-    kept, counts = _replays_per_step(copy.deepcopy(model), steps)
+    eager = _eager(model, steps, **train)
+    kept, counts = _replays_per_step(copy.deepcopy(model), steps, **train)
     assert counts == [(0, 0)] * CAPTURE_STEP + [(LAYERS, 0)] * 3 and _kept(kept[2]) == LAYERS, counts
     _same_run(eager, kept)
     with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}):
-        stashed, counts = _replays_per_step(copy.deepcopy(model), steps)
+        stashed, counts = _replays_per_step(copy.deepcopy(model), steps, **train)
     assert counts == [(0, 0)] * CAPTURE_STEP + [(LAYERS, LAYERS)] * 3, counts
     assert _kept(stashed[2]) == 0 and _stashing(stashed[2]) == LAYERS, _stashing(stashed[2])
     _same_run(eager, stashed)
     with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0", "HALO_RECOMPUTE_STASH": "0"}):
-        replayed, counts = _replays_per_step(copy.deepcopy(model), steps)
+        replayed, counts = _replays_per_step(copy.deepcopy(model), steps, **train)
     assert counts == [(0, 0)] * CAPTURE_STEP + [(2 * LAYERS, 0)] * 3 and _stashing(replayed[2]) == 0, counts
     _same_run(eager, replayed)
 
@@ -987,16 +992,21 @@ def _host_plan_known(weight_bytes: int, held_layers: int) -> int:
     return LAYERS - whole - 1 + 1 + partial + whole * len(STASH_SIZES)
 
 
-def test_held_weights_let_the_latest_layers_keep_their_outputs(model) -> None:
+def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool = False) -> None:
     """A budget of every layer's first output and one layer's other seven, and a link that copies two layers' weights
     back in its share of the backward: the first two layers hold their frozen weights on the host from their forward to
     their recompute, reading the pinned copies in place meanwhile, and the room they leave keeps the latest layers'
     outputs whole, where the budget alone keeps one layer's. The device holds the stash and gives up the weights' bytes,
     every weight is back on the device after each step, and the steps match the eager ones bit for bit; with the knob
-    off the budget keeps one layer's outputs whole."""
+    off the budget keeps one layer's outputs whole. With ``fold`` the gate and up base weights sit in the buffers of
+    their fold, and the stash holds each buffer whole, its B columns too."""
     steps = _batches(STASH_STEP + 2)
-    eager = _eager(model, steps)
-    weight_bytes = sum(p.nbytes for p in family._frozen_weights(_layers(model)[0]))
+    eager = _eager(model, steps, fold=fold)
+    probe = copy.deepcopy(model)
+    if fold:
+        family._fold_layers(probe)
+    weight_bytes = sum(p.untyped_storage().nbytes() for p in family._frozen_weights(_layers(probe)[0]))
+    del probe
     limit = LAYERS * FIRST_STASH_BYTES + REST_STASH_BYTES
     known = _host_plan_known(weight_bytes, 2)
     assert LAYERS - 1 > known // len(STASH_SIZES) > 1, known
@@ -1021,7 +1031,8 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model) -> None:
             if host_weights:
                 held = _held(layers[0])
                 for p, host, original in zip(first, held.host, originals, strict=True):
-                    assert p.data_ptr() == host.data_ptr() and torch.equal(p, original), step
+                    at = host.data_ptr() + p.storage_offset() * p.element_size()
+                    assert p.data_ptr() == at and torch.equal(p, original), step
 
         def all_back(step, session, layers=layers):
             for layer in layers:
@@ -1039,7 +1050,13 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model) -> None:
                 totals.append(len(taken))
 
             run = _train(
-                trained, steps, graphs=False, watch=watch, before_backward=before_backward, host_weights=host_weights
+                trained,
+                steps,
+                graphs=False,
+                watch=watch,
+                before_backward=before_backward,
+                host_weights=host_weights,
+                fold=fold,
             )
         counts = [after - before for before, after in zip(totals, totals[1:], strict=False)]
         whole_alone = len(STASH_SIZES) + LAYERS - 1
@@ -1059,6 +1076,43 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model) -> None:
         held_on,
         held_off,
         away_on,
+    )
+
+
+def _step_grads(model, batch, seed: int = 1234, fold: bool = False) -> tuple[torch.Tensor, dict]:
+    """One step's loss and adapter gradients from the generator at ``seed``, nothing stashed."""
+    with _session(graphs=False), mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}):
+        if fold:
+            assert family._fold_layers(model) == LAYERS, "the fold laid out fewer layers than the model has"
+        torch.cuda.manual_seed(seed)
+        loss = _loss(model, batch)
+        loss.backward()
+    return loss.detach(), {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+
+def _worst_step(candidate, reference) -> float:
+    (loss, grads), (ref_loss, ref_grads) = candidate, reference
+    assert grads.keys() == ref_grads.keys() and grads
+    return max(fro_rel_err(a, b) for a, b in [(loss, ref_loss), *((grads[n], ref_grads[n]) for n in grads)])
+
+
+def test_folded_layers_give_the_unfolded_gradients(model) -> None:
+    """Every layer's gate and up pair runs folded in its forward and its recompute, and a step's loss and adapter
+    gradients sit from the unfolded layers' at most 1.5 times as far as upstream's layers (kernels off, the same masks)
+    do, and a quarter as far as a step on other masks. The tiny step carries bf16 rounding into its gradients at 10 to
+    20%, so rounding sets the bound."""
+    batch = _batch(LENGTH, 0)
+    plain = _step_grads(copy.deepcopy(model), batch)
+    with mock.patch.object(lora_linear._FoldedPair, "apply", wraps=lora_linear._FoldedPair.apply) as calls:
+        folded = _step_grads(copy.deepcopy(model), batch, fold=True)
+    assert calls.call_count == 2 * LAYERS, f"{calls.call_count} folded calls in a forward and recompute of each layer"
+    with mock.patch.dict(os.environ, {"HALO_MUSE_GLIMMER_KERNELS": "0"}):
+        upstream = _step_grads(copy.deepcopy(model), batch)
+    other = _step_grads(copy.deepcopy(model), batch, seed=99)
+    worst = _worst_step(folded, plain)
+    rounding, control = _worst_step(upstream, plain), _worst_step(other, plain)
+    assert 0 < worst <= 1.5 * rounding and control > 4 * worst, (
+        f"folded {worst:.2e}, upstream's layers {rounding:.2e}, other masks {control:.2e}"
     )
 
 
@@ -1221,6 +1275,13 @@ def run(ctx) -> dict:
     model = _model()
     checks: dict[str, bool] = {}
     record_check(checks, "replays_the_eager_steps", lambda: test_graphs_replay_the_eager_steps(model))
+    record_check(checks, "folded_unfolded_gradients", lambda: test_folded_layers_give_the_unfolded_gradients(model))
+    record_check(checks, "folded_replays_eager", lambda: test_graphs_replay_the_eager_steps(model, fold=True))
+    record_check(
+        checks,
+        "folded_rebuilds_as_captured",
+        lambda: test_each_backward_rebuilds_its_activations_as_the_capture_chose(model, fold=True),
+    )
     record_check(checks, "another_step_restarts_the_count", lambda: test_another_step_restarts_the_count(model))
     record_check(checks, "mixed_masks_run_eagerly", test_a_layer_mixing_rebuilt_and_torch_masks_runs_eagerly)
     record_check(
@@ -1290,6 +1351,11 @@ def run(ctx) -> dict:
     record_check(checks, "stash_off_its_plan_raises", lambda: test_a_stash_off_its_plan_raises(model))
     record_check(
         checks, "held_weights_keep_outputs", lambda: test_held_weights_let_the_latest_layers_keep_their_outputs(model)
+    )
+    record_check(
+        checks,
+        "folded_held_weights_keep_outputs",
+        lambda: test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold=True),
     )
     record_check(
         checks, "held_weights_come_back", lambda: test_held_weights_come_back_ahead_or_at_their_recompute(model)
