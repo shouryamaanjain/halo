@@ -59,6 +59,7 @@ _KERNELS = (
     lora_kernels._masked_low_rank_kernel,
     lora_kernels._dropout_down_kernel,
     lora_kernels._dropout_grad_kernel,
+    lora_kernels._sum_splits_kernel,
     lora_kernels._fold_b_copy_kernel,
 )
 _ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "shared_input_linears")

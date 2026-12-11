@@ -187,10 +187,9 @@ def _one_kept_element_a_split(shape: tuple[int, int], dim: int, span: int, p: fl
 
 
 def test_split_sums_add_in_split_order() -> None:
-    """The forward's A product and the backward's A gradients add their splits' partial sums in split order, as one
-    kernel over the finished splits adds them, whichever split finishes last, eager and replayed from a CUDA graph,
-    and leave the tile counters at zero. One to three adapters a launch, adapter ``i`` scaled by ``2**i``; each
-    output's partial sums are :data:`SPLIT_SUMS`."""
+    """The forward's A product and the backward's A gradients add their splits' partial sums in split order, eager and
+    replayed from a CUDA graph. One to three adapters a launch, adapter ``i`` scaled by ``2**i``; each output's partial
+    sums are :data:`SPLIT_SUMS`."""
     want = _in_split_order(SPLIT_SUMS)
     assert want != _in_split_order(reversed(SPLIT_SUMS)), "the partial sums round alike in reverse order"
     rank, k = 16, 1000
@@ -229,10 +228,6 @@ def test_split_sums_add_in_split_order() -> None:
                             assert bool((out[index] == want * scale).all()), (
                                 f"{count} adapters, {kind}: adapter {index}'s {name} summed its splits in another order"
                             )
-        counters = lora_linear._counters[rows.device]
-        assert not bool(counters.any()), (
-            f"{count} adapters: {int(counters.count_nonzero())} tile counters left nonzero"
-        )
 
 
 def test_no_draw_where_torch_runs_another_kernel() -> None:
@@ -260,8 +255,6 @@ def test_no_draw_where_torch_runs_another_kernel() -> None:
 def _captured_masks(x: torch.Tensor, rates: tuple[float, ...], with_torch_draw: bool):
     """A graph rebuilding a mask per rate from its draw buffer, the masks it writes and the offset its draws add up
     to; with ``with_torch_draw`` it also draws from torch's generator."""
-    # As a run warms its kernels before capturing them: their split counters are made outside the capture.
-    lora_linear.warm_lora_linear_kernels(x.device, x.dtype, x.shape[-1], 16)
     buffer = torch.zeros(2, dtype=torch.int64, device="cuda")
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()

@@ -36,10 +36,8 @@ _DOWN_BLOCK_K = 64
 _DOWN_SPLITS = 8
 # The largest adapter rank the fused kernels hold in registers.
 _MAX_FUSED_RANK = 128
-# Counters of a launch's output tiles, by which the last split of each tile to finish sums the splits' partial sums,
-# made once per device and left at zero by every launch. 2**16 hold a launch of three adapters over 1.39 million rows.
-_TILE_COUNTERS = 1 << 16
-_counters: dict[torch.device, torch.Tensor] = {}
+# Elements of the splits' partial sums each program of _sum_splits_kernel adds.
+_SUM_BLOCK = 1024
 # A kernel's arguments from DropoutDraw.kernel_args that change from call to call, never specialized on.
 _DRAW_ARGS = ("from_buffer", "seed_lo", "seed_hi", "offset_lo", "offset_hi", "threads", "threshold")
 # The most adapters one launch of the dropout's forward or backward kernel takes: its A pointers.
@@ -174,26 +172,19 @@ def _masked_low_rank(g: torch.Tensor, a: torch.Tensor, mask: torch.Tensor, p: fl
     return out
 
 
-@triton.jit
-def _last_split(counter_ptr, splits):
-    """Whether the program is the last of the ``splits`` programs of its output tile to take a ticket from the tile's
-    counter, after storing its partial sum; the last returns the counter to zero. The barrier puts every thread's
-    stores before the ticket, whose release and acquire put the other programs' stores before the last one's loads."""
-    tl.debug_barrier()
-    last = tl.atomic_add(counter_ptr, 1, sem="acq_rel") == splits - 1
-    if last:
-        tl.atomic_xchg(counter_ptr, 0)
-    return last
-
-
-@triton.jit
-def _sum_parts(part_ptr, offsets, mask, n, splits):
-    """``part[0] + part[1] + ...`` at ``offsets`` over ``splits`` parts ``n`` elements apart, added in split order
-    whichever split finished last. The loads skip the L1 cache, which holds no other program's stores."""
-    total = tl.load(part_ptr + offsets, mask=mask, other=0.0, cache_modifier=".cg")
+@triton.jit(do_not_specialize=["n", "splits", "scale", "inner", "outer", "out_linear", "out_row"])
+def _sum_splits_kernel(part_ptr, out_ptr, n, splits, scale, inner, outer, out_linear, out_row, BLOCK: tl.constexpr):
+    """``out = scale * (part[0] + part[1] + ...)`` over ``splits`` parts of ``n`` fp32 elements, added in split order.
+    Each part is ``[linears, outer, inner]`` row-major; ``out`` holds each linear's ``[outer, inner]`` ``out_linear``
+    elements past the one before, its rows ``out_row`` apart."""
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    in_range = offsets < n
+    total = tl.load(part_ptr + offsets, mask=in_range, other=0.0)
     for split in range(1, splits):
-        total += tl.load(part_ptr + split * n + offsets, mask=mask, other=0.0, cache_modifier=".cg")
-    return total
+        total += tl.load(part_ptr + split.to(tl.int64) * n + offsets, mask=in_range, other=0.0)
+    row = offsets // inner
+    target = (row // outer) * out_linear + (row % outer) * out_row + offsets % inner
+    tl.store(out_ptr + target, (total * scale).to(out_ptr.dtype.element_ty), mask=in_range)
 
 
 @triton.jit(
@@ -216,8 +207,6 @@ def _dropout_down_kernel(
     a1_ptr,
     a2_ptr,
     part_ptr,
-    out_ptr,
-    counter_ptr,
     bits_ptr,
     bits1_ptr,
     bits2_ptr,
@@ -225,8 +214,6 @@ def _dropout_down_kernel(
     k,
     rank,
     x_row,
-    out_linear,
-    out_row,
     span_tiles,
     linears,
     first_linear,
@@ -248,12 +235,10 @@ def _dropout_down_kernel(
     BLOCK_K: tl.constexpr,
     STORE_BITS: tl.constexpr,
 ):
-    """``dropout(x) @ a.T`` for ``x [m, k]``, its rows ``x_row`` apart, and ``a [rank, k]``, times ``dropout_scale``,
-    into ``[m, rank]`` at ``out_ptr + linear * out_linear``, its rows ``out_row`` apart, on the mask torch draws from
-    the draw's state for a contiguous ``x``. Split ``program_id(1)`` sums the column
-    tiles ``[split * span_tiles, (split + 1) * span_tiles)`` into ``part[split, linear]``, fp32 of
-    ``[splits, linears, m, rank]``, and the last split of a row tile to finish adds the splits' sums in split order on
-    the tile's counter in ``counter_ptr``; a single split writes its sum. Grid row ``program_id(2)`` takes linear
+    """Partial sums of ``dropout(x) @ a.T`` times ``dropout_scale``, for ``x [m, k]``, its rows ``x_row`` apart, and
+    ``a [rank, k]``, on the mask torch draws from the draw's state for a contiguous ``x``: over the column tiles
+    ``[split * span_tiles, (split + 1) * span_tiles)`` of split ``program_id(1)``, into ``part[split, linear]``,
+    ``[m, rank]`` fp32 of ``[splits, linears, m, rank]``. Grid row ``program_id(2)`` takes linear
     ``first_linear + program_id(2)``, the adapter ``a_ptr``, ``a1_ptr`` or ``a2_ptr`` on a draw at its own offset. The
     keep scale multiplies each split's sum of the kept elements, not each element, so an fp16 element the scale would
     take past the format's range does not overflow as in torch's dropout. The product runs as ``a @ dropped.T``, so
@@ -296,19 +281,12 @@ def _dropout_down_kernel(
         a = tl.load(a_ptr + ranks[:, None] * k + cols[None, :], mask=rank_ok[:, None] & (cols < k)[None, :], other=0.0)
         # x * 0 keeps a dropped inf or NaN's NaN, as torch's dropout multiplies it by a zero.
         acc = tl.dot(a, tl.trans(tl.where(keep, x, x * 0)), acc)
-    linear = (first_linear + tl.program_id(2)).to(tl.int64)
-    offsets = (linear * m + rows[None, :]) * rank + ranks[:, None]
-    out_offsets = linear * out_linear + rows[None, :].to(tl.int64) * out_row + ranks[:, None]
-    in_tile = rank_ok[:, None] & row_ok[None, :]
-    splits = tl.num_programs(1)
-    if splits == 1:
-        tl.store(out_ptr + out_offsets, (acc * dropout_scale).to(out_ptr.dtype.element_ty), mask=in_tile)
-    else:
-        n = linears.to(tl.int64) * m * rank
-        tl.store(part_ptr + split * n + offsets, acc * dropout_scale, mask=in_tile)
-        if _last_split(counter_ptr + tl.program_id(2) * tl.num_programs(0) + tl.program_id(0), splits):
-            total = _sum_parts(part_ptr, offsets, in_tile, n, splits)
-            tl.store(out_ptr + out_offsets, total.to(out_ptr.dtype.element_ty), mask=in_tile)
+    linear = (split * linears + first_linear + tl.program_id(2)).to(tl.int64)
+    tl.store(
+        part_ptr + (linear * m + rows[None, :]) * rank + ranks[:, None],
+        acc * dropout_scale,
+        mask=rank_ok[:, None] & row_ok[None, :],
+    )
 
 
 @triton.jit
@@ -351,8 +329,6 @@ def _dropout_grad_kernel(
     x_ptr,
     dx_ptr,
     part_ptr,
-    da_ptr,
-    counter_ptr,
     words_ptr,
     words1_ptr,
     words2_ptr,
@@ -389,11 +365,9 @@ def _dropout_grad_kernel(
     ``[split * span_tiles, (split + 1) * span_tiles)`` of split ``program_id(1)``, for each of ``ADAPTERS`` adapters,
     ``g [m, rank]`` and ``a [rank, k]`` from ``g_ptr``, ``g1_ptr``, ``g2_ptr`` and ``a_ptr``, ``a1_ptr``, ``a2_ptr``
     on a draw at its own offset: ``dx = dropout'(low_rank_scale * g @ a)``, each adapter's term rounded and added in
-    turn to what ``dx`` holds with ``ACCUMULATE``, as one launch an adapter adds them; and the A gradient
-    ``low_rank_scale * g.T @ dropout(x)`` into ``da[adapter]``, ``[rank, k]`` of ``[ADAPTERS, rank, k]``, on the
-    forward's mask drawn again from its state. Each split sums its rows into ``part[split, adapter]``, fp32 of
-    ``[splits, ADAPTERS, rank, k]``, and the last split of a column tile to finish adds the splits' sums in split order
-    on the tile's counter in ``counter_ptr``; a single split writes its sum. With ``MASK_BITS``, each adapter's mask is
+    turn to what ``dx`` holds with ``ACCUMULATE``, as one launch an adapter adds them; and the partial sum
+    ``g.T @ dropout(x)`` into ``part[split, adapter]``, ``[rank, k]`` fp32 of ``[splits, ADAPTERS, rank, k]``, on the
+    forward's mask drawn again from its state. With ``MASK_BITS``, each adapter's mask is
     read from the bits its forward stored, as ``[m, k // BLOCK_N]`` words at ``words_ptr``, ``words1_ptr`` and
     ``words2_ptr``, in place of drawn again."""
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -456,31 +430,12 @@ def _dropout_grad_kernel(
             dropped = (dropped.to(tl.float32) + term2.to(tl.float32)).to(dtype)
             acc2 = _adapter_a_grad(g2, x, factor2, acc2, dtype)
         tl.store(dx_ptr + offsets, dropped, mask=in_tile)
-    # One adapter's [rank, k] of da and of each split's part.
-    slab = tl.cast(rank, tl.int64) * k
-    splits = tl.num_programs(1)
-    if splits == 1:
-        tl.store(da_ptr + a_offsets, (acc * low_rank_scale).to(dtype), mask=a_mask)
-        if ADAPTERS > 1:
-            tl.store(da_ptr + slab + a_offsets, (acc1 * low_rank_scale).to(dtype), mask=a_mask)
-        if ADAPTERS > 2:
-            tl.store(da_ptr + 2 * slab + a_offsets, (acc2 * low_rank_scale).to(dtype), mask=a_mask)
-    else:
-        n = slab * ADAPTERS
-        tl.store(part_ptr + split * n + a_offsets, acc, mask=a_mask)
-        if ADAPTERS > 1:
-            tl.store(part_ptr + split * n + slab + a_offsets, acc1, mask=a_mask)
-        if ADAPTERS > 2:
-            tl.store(part_ptr + split * n + 2 * slab + a_offsets, acc2, mask=a_mask)
-        if _last_split(counter_ptr + tl.program_id(0), splits):
-            total = _sum_parts(part_ptr, a_offsets, a_mask, n, splits)
-            tl.store(da_ptr + a_offsets, (total * low_rank_scale).to(dtype), mask=a_mask)
-            if ADAPTERS > 1:
-                total = _sum_parts(part_ptr + slab, a_offsets, a_mask, n, splits)
-                tl.store(da_ptr + slab + a_offsets, (total * low_rank_scale).to(dtype), mask=a_mask)
-            if ADAPTERS > 2:
-                total = _sum_parts(part_ptr + 2 * slab, a_offsets, a_mask, n, splits)
-                tl.store(da_ptr + 2 * slab + a_offsets, (total * low_rank_scale).to(dtype), mask=a_mask)
+    linear = (split * ADAPTERS).to(tl.int64)
+    tl.store(part_ptr + (linear * rank + ranks[:, None]) * k + cols[None, :], acc, mask=a_mask)
+    if ADAPTERS > 1:
+        tl.store(part_ptr + ((linear + 1) * rank + ranks[:, None]) * k + cols[None, :], acc1, mask=a_mask)
+    if ADAPTERS > 2:
+        tl.store(part_ptr + ((linear + 2) * rank + ranks[:, None]) * k + cols[None, :], acc2, mask=a_mask)
 
 
 def _rank_block(rank: int) -> int:
@@ -586,23 +541,26 @@ def _launch_offsets(draws: Sequence[DropoutDraw], launched: range) -> list[int]:
     return [word for pair in pairs for word in pair]
 
 
-def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
-    """The zeroed counters of a launch's ``tiles`` output tiles on ``device``, made by the first call there. Raises
-    ``RuntimeError`` where that call is a CUDA graph's capture, which would make them in the graph's own memory, and
-    ``ValueError`` past the counters made."""
-    counters = _counters.get(device)
-    if counters is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "The fused dropout's kernels count their splits on buffers made outside a CUDA graph's capture: run "
-                "warm_lora_linear_kernels on the device before capturing them."
-            )
-        counters = _counters[device] = torch.zeros(_TILE_COUNTERS, device=device, dtype=torch.int32)
-    if tiles > counters.numel():
-        raise ValueError(
-            f"A launch of the fused dropout's kernels over {tiles} tiles needs more than {counters.numel()}."
-        )
-    return counters
+def _sum_splits(
+    part: torch.Tensor, out: torch.Tensor, outer: int, inner: int, out_linear: int, out_row: int, scale: float
+) -> None:
+    """Add ``part``'s splits, ``[splits, linears, outer, inner]`` fp32, in split order, times ``scale``, into ``out``:
+    each linear's ``[outer, inner]`` ``out_linear`` elements past the one before, its rows ``out_row`` apart."""
+    n = part[0].numel()
+    launch(
+        _sum_splits_kernel,
+        (triton.cdiv(n, _SUM_BLOCK),),
+        part,
+        out,
+        n,
+        part.shape[0],
+        scale,
+        inner,
+        outer,
+        out_linear,
+        out_row,
+        BLOCK=_SUM_BLOCK,
+    )
 
 
 def _check_group(rank: int, lora_as: Sequence[torch.Tensor], draws: Sequence[DropoutDraw], name: str) -> None:
@@ -641,9 +599,8 @@ def _dropout_down(
     down = into if into is not None else torch.empty(count, m, rank, device=rows.device, dtype=rows.dtype)
     out_linear, out_row = _out_strides(down, m, rank)
     row_tiles = triton.cdiv(m, _DOWN_BLOCK_M)
-    counters = _tile_counters(rows.device, row_tiles * min(count, _LAUNCH_ADAPTERS))
-    # Without bits the kernel reads none: the counters stand in, one buffer at one alignment.
-    planes = [counters] * count if bits is None else list(bits)
+    # Without bits the kernel reads none: the partial sums stand in, one buffer at one alignment.
+    planes = [part] * count if bits is None else list(bits)
     for launched in _launches(count):
         first = launched[0]
         launch(
@@ -652,15 +609,11 @@ def _dropout_down(
             rows,
             *_launch_slots(lora_as, launched),
             part,
-            down[0],
-            counters,
             *_launch_slots(planes, launched),
             m,
             k,
             rank,
             rows.stride(0),
-            out_linear,
-            out_row,
             span,
             count,
             first,
@@ -673,6 +626,7 @@ def _dropout_down(
             STORE_BITS=bits is not None,
             num_warps=8,
         )
+    _sum_splits(part, down[0], m, rank, out_linear, out_row, 1.0)
     return down
 
 
@@ -750,10 +704,9 @@ def _dropout_grads(
         splits = triton.cdiv(row_tiles, span)
         part = torch.empty(splits, len(launched), rank, k, device=rows.device, dtype=torch.float32)
         col_tiles = triton.cdiv(k, block_n)
-        counters = _tile_counters(rows.device, col_tiles)
-        # One word of a row's bits a column tile; without bits the kernel reads none and the counters stand in.
+        # One word of a row's bits a column tile; without bits the kernel reads none and the partial sums stand in.
         words = (
-            [counters] * count
+            [part] * count
             if bits is None
             else [plane.view(torch.int32 if block_n == 32 else torch.int64) for plane in bits]
         )
@@ -765,8 +718,6 @@ def _dropout_grads(
             rows,
             dx,
             part,
-            da[first],
-            counters,
             *_launch_slots(words, launched),
             m,
             k,
@@ -787,6 +738,7 @@ def _dropout_grads(
             MASK_BITS=bits is not None,
             num_warps=warps,
         )
+        _sum_splits(part, da[first], rank, k, rank * k, k, scale)
     return dx, da
 
 
@@ -1361,8 +1313,7 @@ def shared_input_linears(
 def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:
     """Compile the dropout's kernels for inputs ``in_features`` wide under an adapter of ``rank``: the backward on
     torch's mask, and, where the call can rebuild the mask, the fused forward and backward, each also on the masks as
-    bits where the width stores them, which make the device's tile counters before any CUDA graph captures them.
-    Rank-local, and draws nothing from a generator."""
+    bits where the width stores them. Rank-local, and draws nothing from a generator."""
     options = {"device": device, "dtype": dtype}
     mask = torch.zeros(16, in_features, device=device, dtype=torch.bool)
     _masked_low_rank(torch.zeros(16, rank, **options), torch.zeros(rank, in_features, **options), mask, 0.5, 2.0)
