@@ -5,6 +5,8 @@ reading the flags, and a training loop sets the mode at every micro-step."""
 from torch import nn
 from transformers import PreTrainedModel
 
+from halo.env import env_flag
+
 # transformers' own, which acts beyond nn.Module's only on a mode change.
 UPSTREAM_PRETRAINED_TRAIN = PreTrainedModel.train
 
@@ -32,6 +34,17 @@ def train(self: PreTrainedModel, mode: bool = True) -> PreTrainedModel:
 
 # Train methods that change nothing on a module already in the mode; any other override runs on every call.
 _MODE_CHANGE_ONLY = frozenset((nn.Module.train, UPSTREAM_PRETRAINED_TRAIN, train))
+
+
+def uses_train_check_warmup() -> bool:
+    """``HALO_WARM_TRAIN_CHECK`` (default on), read per call."""
+    return env_flag("HALO_WARM_TRAIN_CHECK", True)
+
+
+def warm_train_check(model: nn.Module) -> None:
+    """Read the flags, train methods and children that :func:`train` reads on ``model``'s tree, so that a ``train``
+    call soon after finds them in the host's caches. Changes nothing."""
+    _is_in_mode(model, model.training)
 
 
 def patch_pretrained_model_train() -> None:

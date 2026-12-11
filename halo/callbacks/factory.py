@@ -11,6 +11,7 @@ from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
+from halo.callbacks.train_check_warmup import TrainCheckWarmupCallback
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
@@ -41,7 +42,7 @@ def build_run_callbacks(
     if balancing_mode == "auto":
         raise ValueError("build_run_callbacks needs the balancing mode configure_moe_balancing resolved, got 'auto'.")
     routing = resolve_moe_routing(model)
-    callbacks: list[TrainerCallback | type[TrainerCallback]] = [ParameterStatsCallback]
+    callbacks: list[TrainerCallback | type[TrainerCallback]] = [ParameterStatsCallback, TrainCheckWarmupCallback]
     if generate_callback is not None:
         callbacks.append(generate_callback)
 

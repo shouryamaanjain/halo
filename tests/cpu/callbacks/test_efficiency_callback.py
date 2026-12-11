@@ -589,9 +589,10 @@ def test_the_wired_length_bound_spans_the_training_config_and_the_script_args(cl
     )
     model = torch.nn.Linear(2, 2)
     model.config = None
-    _, callback = factory.build_run_callbacks(
+    callbacks = factory.build_run_callbacks(
         script_args, training_config, model, _NO_PARALLELISM, balancing_mode="none"
     )
+    (callback,) = [cb for cb in callbacks if isinstance(cb, EfficiencyCallback)]
     callback.on_init_end(training_config, MockTrainerState(), None)
     _measured_step(clock, callback, tokens=None, step_time=1.0, step=3)  # past the default warmup
     assert callback.tps.step_tokens_per_second == int(150 * efficiency._ESTIMATE_FILL_FRACTION)

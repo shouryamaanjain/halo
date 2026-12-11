@@ -207,6 +207,7 @@ changes.
 | `halo/callbacks/` | `agent-docs/training-methods/callbacks.md` |
 | `halo/callbacks/gradient_checkpointing_plan.py`, `halo/models/gradient_checkpointing_plan.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/data/filesystem-handling.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/callbacks/factory.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/optimization/throughput-benchmarks.md` |
+| `halo/callbacks/train_check_warmup.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/reference/trainer-architecture.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/callbacks/torch_profiler.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/reference/debugging.md` |
 | `halo/models/moe/{balancing,config_fields,router_logits,router_aux_gradient}.py`, `halo/callbacks/balancing.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/models/README.md` |
 | `halo/hardware.py` | `agent-docs/optimization/throughput-benchmarks.md`, `agent-docs/optimization/flash-attention.md`, `agent-docs/optimization/grouped-gemm.md`; the CPU-count defaults also `agent-docs/reference/configuration-reference.md`, `agent-docs/data/dataset-preparation.md`, `agent-docs/training-methods/async-grpo/environments/sandbox.md` |

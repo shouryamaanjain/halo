@@ -541,6 +541,9 @@ every module under the model is already in the requested mode. A module out of t
 `train`. So does a module with a `train` of its own, from its class or bound on it, so that `train` still runs on every
 call. On Muse Glimmer 30B under LoRA, a tree of 5,149 modules, the call takes 1.4 ms of host time where transformers'
 takes 10.9 ms (medians of 50 calls on an AMD EPYC 7R13).
+Those medians read a tree in the host's caches. At a step's start, after the last step's launches, the reads come
+from memory, so `TrainCheckWarmupCallback` repeats them at the step's end, while the device still runs it
+([Callbacks](../training-methods/callbacks.md#traincheckwarmupcallback)).
 
 ## SFT loss and metrics
 

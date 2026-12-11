@@ -9,6 +9,7 @@ Scripts assemble them in `configure_balancing_and_build_callbacks(...)` (`halo/e
 | Callback | What it does | Enable |
 |---|---|---|
 | `ParameterStatsCallback` | Param counts, modules, dtypes at train begin | Always, on toolkit scripts |
+| `TrainCheckWarmupCallback` | Reads the module tree the next step's `model.train()` checks while the device still runs the step | Always, on toolkit scripts; `HALO_WARM_TRAIN_CHECK=0` turns it off |
 | `GenerateExamplesCallback` | Eval-time sample generations | `generate_eval_examples: true` |
 | `EfficiencyCallback` | tokens/s/GPU, step time, memory | `enable_efficiency_metrics: true` |
 | `MoEMetricsCallback` | `moe/*` per-expert load | `enable_moe_metrics: true` (default) |
@@ -23,6 +24,10 @@ Scripts assemble them in `configure_balancing_and_build_callbacks(...)` (`halo/e
 ### ParameterStatsCallback
 
 Prints parameter counts, a per-module breakdown (numeric layer indices collapsed to `X`, so identical layers group) and a dtype / memory table on `on_train_begin`, main process only. Every count is this rank's local share (`local_numel`): the callback runs after wrapping, where a plain `numel()` reports FSDP2/TP DTensors globally and FSDP-ignored EP expert tensors locally, and a sum would mix the two scopes.
+
+### TrainCheckWarmupCallback
+
+transformers' `training_step` calls `model.train()` at every micro-step, and Halo's `PreTrainedModel.train` reads every module's flag, `train` method and children to skip a call that would change nothing ([Training loop integration](../reference/trainer-architecture.md#training-loop-integration)). A step's launches push those reads out of the host's caches. At each step's end, while the device still runs the step and the host would only wait for it, the callback runs the same reads, so the next step's call finds them cached. It skips them where the device has already finished, since there they would cost the host about what they save. In nsys traces of Muse Glimmer 30B LoRA at 1,024 × 1 on one H100, the call at a step's start took 1.8 to 2.4 ms after the warm-up and 2.8 to 3.0 ms without it, and the warm-up's reads took 1.5 to 1.6 ms while the device ran the step (one trace each).
 
 ### GenerateExamplesCallback
 
