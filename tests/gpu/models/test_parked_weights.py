@@ -3,15 +3,17 @@
 forward and its gradients, a clone, a concatenation, a copy to the host and the state dict, and a restore's bytes and
 its restart of the stash's measurement and the layer graphs' count. Muse Glimmer's frozen vision weights and input
 embedding parked by a text row's training forward, its losses and gradients unchanged, the vision weights brought back
-by an image row for good while the embedding stays, and both kept on the device across ranks, with the knob off,
-outside a training forward and while trained."""
+by an image row for good while the embedding stays, the embedding reading each distinct token's row once, and both kept
+on the device across ranks, with the knob off, outside a training forward and while trained."""
 
 import copy
 import os
 from unittest import mock
 
 import torch
+import torch.nn.functional as F
 from torch import nn
+from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 
 from halo.models import layer_graphs, recompute_stash
 from halo.models.families import muse_glimmer as family
@@ -175,6 +177,27 @@ def test_glimmer_parks_only_frozen_weights_in_a_single_rank_training_forward() -
     assert not is_parked(trained) and all(is_parked(p) for p in vision[1:]) and not is_parked(embedding)
 
 
+def test_a_parked_embedding_reads_each_distinct_row_once() -> None:
+    """Glimmer's input embedding, parked, reads each distinct token's row from the host once and returns what it
+    returned on the device, bit for bit."""
+    torch.manual_seed(0)
+    embedding = glimmer.MuseGlimmerTextNormedEmbedding(1000, WIDTH, padding_idx=0).to("cuda", torch.bfloat16)
+    embedding.requires_grad_(False)
+    ids = torch.randint(40, (2, 300), device="cuda")
+    want = embedding(ids)
+    park_weights(embedding, [embedding.weight])
+    read, lookup = [], F.embedding
+
+    def counting(indices, weight, *args, **kwargs):
+        read.append(indices.numel())
+        return lookup(indices, weight, *args, **kwargs)
+
+    with mock.patch.object(F, "embedding", counting):
+        got = embedding(ids)
+    assert is_parked(embedding.weight) and torch.equal(got, want)
+    assert read == [ids.unique().numel()] and read[0] < ids.numel(), read
+
+
 @gpu_test_main(exact_world_size=1, prefix="parked_weights", partial_state=False)
 def run(ctx) -> dict:
     family.apply_muse_glimmer_patches()
@@ -182,6 +205,7 @@ def run(ctx) -> dict:
     record_check(checks, "read_alike_and_free_the_device", test_parked_weights_read_alike_and_free_the_device)
     record_check(checks, "restore_restarts_counts", test_a_restore_restarts_the_stash_and_graph_counts)
     record_check(checks, "glimmer_parks_frozen_through_text", test_glimmer_parks_its_frozen_weights_through_text_rows)
+    record_check(checks, "parked_embedding_distinct_rows", test_a_parked_embedding_reads_each_distinct_row_once)
     record_check(
         checks,
         "glimmer_parks_only_frozen_single_rank_training",

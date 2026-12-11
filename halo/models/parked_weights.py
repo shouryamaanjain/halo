@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Sequence
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from halo.env import env_flag
@@ -47,6 +48,16 @@ class _HostBytes:
 
 def is_parked(parameter: torch.Tensor) -> bool:
     return _HOST_ATTR in parameter.__dict__
+
+
+def lookup_rows(weight: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """``weight``'s rows at ``indices``, as ``F.embedding`` reads them. A parked weight's distinct rows cross the host
+    link once each, since a batch of text repeats most of its tokens; the host waits to learn how many there are, so a
+    CUDA graph capture, which cannot wait, reads every row."""
+    if not is_parked(weight) or torch.cuda.is_current_stream_capturing():
+        return F.embedding(indices, weight)
+    distinct, inverse = torch.unique(indices, return_inverse=True)
+    return F.embedding(distinct, weight)[inverse]
 
 
 def _parkable(root: nn.Module, parameters: Sequence[nn.Parameter]) -> list[nn.Parameter]:

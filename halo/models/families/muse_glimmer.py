@@ -47,7 +47,7 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.layer_graphs import build_graphed_forward
-from halo.models.parked_weights import is_parked, park_weights, restore_weights, uses_weight_parking
+from halo.models.parked_weights import is_parked, lookup_rows, park_weights, restore_weights, uses_weight_parking
 from halo.models.recompute_stash import plan_stash, stash_output, take_stashed_output
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
@@ -60,6 +60,7 @@ UPSTREAM_ATTENTION_FORWARD = glimmer.MuseGlimmerTextAttention.forward
 UPSTREAM_MLP_FORWARD = glimmer.MuseGlimmerTextMLP.forward
 UPSTREAM_COMPOSITE_FORWARD = glimmer.MuseGlimmerForConditionalGeneration.forward
 UPSTREAM_GET_IMAGE_FEATURES = glimmer.MuseGlimmerModel.get_image_features
+UPSTREAM_NORMED_EMBEDDING_FORWARD = glimmer.MuseGlimmerTextNormedEmbedding.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _FORWARD_ATTR = "_halo_muse_glimmer_kernels"
@@ -580,6 +581,9 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             if weight.is_cuda and weight.dtype in _SUPPORTED_DTYPES:
                 vocab = module.config.text_config.vocab_size
                 warm_fused_cross_entropy_kernels(weight.device, weight.dtype, vocab, LABEL_IGNORE_INDEX)
+                # lookup_rows's distinct tokens, of a short and a long batch: torch's sort loads its kernels lazily.
+                for tokens in (16, 1 << 16):
+                    torch.unique(torch.arange(tokens, device=weight.device), return_inverse=True)
     for device, dtype, *layout in sorted(_glimmer_layouts(model), key=str):
         if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
             continue
@@ -670,6 +674,13 @@ def _park_frozen_weights(composite: nn.Module) -> None:
     vision = _vision_parameters(model)
     park_weights(composite, [*vision, *_input_embedding_weights(model)])
     model.__dict__[_PARKED_ATTR] = any(is_parked(p) for p in vision)
+
+
+def _normed_embedding_forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+    """Upstream's, reading each distinct token's row of a parked weight from the host once."""
+    if not is_parked(self.weight) or self.max_norm is not None:
+        return UPSTREAM_NORMED_EMBEDDING_FORWARD(self, input_ids)
+    return self.embed_norm(lookup_rows(self.weight, input_ids))
 
 
 def _get_image_features(self, pixel_values: torch.Tensor, image_grid_thw: torch.LongTensor, **kwargs):
@@ -908,6 +919,7 @@ def apply_muse_glimmer_patches() -> None:
     verify_upstream_parameters(glimmer.MuseGlimmerForConditionalGeneration.forward, composite_parameters, patch)
     image_parameters = ("self", "pixel_values", "image_grid_thw", "kwargs")
     verify_upstream_parameters(glimmer.MuseGlimmerModel.get_image_features, image_parameters, patch)
+    verify_upstream_parameters(glimmer.MuseGlimmerTextNormedEmbedding.forward, ("self", "input_ids"), patch)
     for forward in (_graphed_decoder_layer_forward, _attention_forward, _mlp_forward):
         setattr(forward, _FORWARD_ATTR, True)
     patch_layer_forward(attention_cls, _attention_forward)
@@ -917,4 +929,5 @@ def apply_muse_glimmer_patches() -> None:
     glimmer.MuseGlimmerForConditionalGeneration._loss_function = staticmethod(_causal_lm_loss)
     patch_layer_forward(glimmer.MuseGlimmerForConditionalGeneration, _composite_forward)
     glimmer.MuseGlimmerModel.get_image_features = _get_image_features
+    glimmer.MuseGlimmerTextNormedEmbedding.forward = _normed_embedding_forward
     register_kernel_warmup(warm_muse_glimmer_kernels)
