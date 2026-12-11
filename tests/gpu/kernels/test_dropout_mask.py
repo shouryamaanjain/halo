@@ -2,14 +2,16 @@
 """torch's dropout mask rebuilt from the generator state, by the forward kernel and the backward kernel, against
 ``torch.native_dropout``'s own, bit for bit: over widths and row counts that end a launch's threads mid-row and loop
 them, rates, and counters carried into the high word; the generator advanced as torch's call advances it; several
-adapters' masks and gradients in one call; no draw where torch would run another kernel; and a captured graph reading
-the state from its buffer replaying the eager masks, which refuses a graph that also drew from torch."""
+adapters' masks and gradients in one call; the splits of the A product and of A's gradient summed in split order; no
+draw where torch would run another kernel; and a captured graph reading the state from its buffer replaying the eager
+masks, which refuses a graph that also drew from torch."""
 
 import contextlib
 import dataclasses
 from unittest import mock
 
 import torch
+import triton
 
 from halo.kernels import dropout_mask, lora_linear
 from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws
@@ -23,6 +25,9 @@ SHAPES = ((1, 8), (3, 264), (300, 1000), (2048, 6656), (1024, 19968))
 RATES = (0.05, 0.5, 0.9)
 # A Philox counter (offset / 4) a few draws short of 2**32, so the draws of a later pass carry into the high word.
 HIGH_WORD_OFFSET = 4 * (2**32 - 3)
+# Each output's partial sums over the kernels' eight splits. Added in split order, each 2**-24 rounds away in fp32 and
+# the sum rounds to 1 in bf16; added two of them first, as in reverse order, it rounds up to 1 + 2**-7.
+SPLIT_SUMS = (1.0, 2.0**-8, *[2.0**-24] * 6)
 
 
 def _generator() -> torch.Generator:
@@ -153,6 +158,83 @@ def test_one_backward_call_is_the_calls_of_each_adapter(rank: int) -> None:
                     assert (error := fro_rel_err(got, want)) < 2**-7, f"{where}: {name} {error:.2e} from them"
 
 
+def _in_split_order(values) -> torch.Tensor:
+    """``values`` added in order in fp32, rounded to bf16."""
+    total = torch.zeros((), dtype=torch.float32)
+    for value in values:
+        total += value
+    return total.to(torch.bfloat16)
+
+
+def _one_kept_element_a_split(shape: tuple[int, int], dim: int, span: int, p: float):
+    """An input of ``shape`` and the scale-1 draw of the mask torch draws for it at rate ``p``. For each index along
+    ``dim``, the first kept element of each ``span`` of indices along the other dimension holds the next of
+    :data:`SPLIT_SUMS`, and every other element zero."""
+    generator = _generator()
+    generator.set_offset(0)
+    zeros = torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+    draw = dataclasses.replace(dropout_mask.draw_dropout(zeros, p), scale=1.0)
+    generator.set_offset(0)
+    _, keep = torch.native_dropout(zeros, p, True)
+    x = zeros.clone()
+    across = 1 - dim
+    for split, value in enumerate(SPLIT_SUMS):
+        block = keep.narrow(across, split * span, min(span, shape[across] - split * span))
+        assert bool(block.any(across).all()), "a span kept no element"
+        first = block.int().argmax(across, keepdim=True) + split * span
+        x.scatter_(across, first, value)
+    return x, draw
+
+
+def test_split_sums_add_in_split_order() -> None:
+    """The forward's A product and the backward's A gradients add their splits' partial sums in split order, as one
+    kernel over the finished splits adds them, whichever split finishes last, eager and replayed from a CUDA graph,
+    and leave the tile counters at zero. One to three adapters a launch, adapter ``i`` scaled by ``2**i``; each
+    output's partial sums are :data:`SPLIT_SUMS`."""
+    want = _in_split_order(SPLIT_SUMS)
+    assert want != _in_split_order(reversed(SPLIT_SUMS)), "the partial sums round alike in reverse order"
+    rank, k = 16, 1000
+    # The forward splits the columns in eight, the backward the rows in eight pinned below: 64 rows each.
+    span = lora_linear._DOWN_BLOCK_K * triton.cdiv(triton.cdiv(k, lora_linear._DOWN_BLOCK_K), lora_linear._DOWN_SPLITS)
+    rows, draw = _one_kept_element_a_split((300, k), 0, span, 0.5)
+    grad_rows, grad_draw = _one_kept_element_a_split((8 * 64, k), 1, 64, 0.5)
+    real = lora_linear._grad_launch
+    pin = mock.patch.object(lora_linear, "_grad_launch", lambda m, k, adapters: (*real(m, k, adapters)[:3], 8))
+    for count in (1, 2, 3):
+        scales = [2.0**i for i in range(count)]
+        lora_as = [torch.full((rank, k), scale, device="cuda", dtype=torch.bfloat16) for scale in scales]
+        gs = [torch.full((grad_rows.shape[0], rank), scale, device="cuda", dtype=torch.bfloat16) for scale in scales]
+
+        def calls(lora_as=lora_as, gs=gs, count=count):
+            down = _dropout_down(rows, lora_as, [draw] * count)
+            _, da = _dropout_grads(gs, [torch.zeros_like(a) for a in lora_as], grad_rows, [grad_draw] * count, 1.0)
+            return down, da
+
+        with pin:
+            eager = calls()
+            graph = torch.cuda.CUDAGraph()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.capture_begin()
+                captured = calls()
+                graph.capture_end()
+            torch.cuda.current_stream().wait_stream(stream)
+            for replay in range(2):
+                graph.replay()
+                torch.cuda.synchronize()
+                for kind, results in (("eager", eager), (f"replay {replay}", captured)):
+                    for name, out in zip(("A product", "A gradient"), results, strict=True):
+                        for index, scale in enumerate(scales):
+                            assert bool((out[index] == want * scale).all()), (
+                                f"{count} adapters, {kind}: adapter {index}'s {name} summed its splits in another order"
+                            )
+        counters = lora_linear._counters[rows.device]
+        assert not bool(counters.any()), (
+            f"{count} adapters: {int(counters.count_nonzero())} tile counters left nonzero"
+        )
+
+
 def test_no_draw_where_torch_runs_another_kernel() -> None:
     """fp32, a strided input, one off 16 bytes, rows off a multiple of 8, a row of more vectors than a launch has
     threads, a host tensor and rates 0 and 1 draw nothing and leave the generator where it was."""
@@ -178,6 +260,8 @@ def test_no_draw_where_torch_runs_another_kernel() -> None:
 def _captured_masks(x: torch.Tensor, rates: tuple[float, ...], with_torch_draw: bool):
     """A graph rebuilding a mask per rate from its draw buffer, the masks it writes and the offset its draws add up
     to; with ``with_torch_draw`` it also draws from torch's generator."""
+    # As a run warms its kernels before capturing them: their split counters are made outside the capture.
+    lora_linear.warm_lora_linear_kernels(x.device, x.dtype, x.shape[-1], 16)
     buffer = torch.zeros(2, dtype=torch.int64, device="cuda")
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
@@ -246,6 +330,7 @@ def run(ctx) -> dict:
             f"one_backward_call_several_adapters[rank {rank}]",
             lambda r=rank: test_one_backward_call_is_the_calls_of_each_adapter(r),
         )
+    record_check(checks, "split_sums_in_split_order", test_split_sums_add_in_split_order)
     record_check(checks, "no_draw", test_no_draw_where_torch_runs_another_kernel)
     record_check(checks, "captured_graph", test_a_captured_graph_replays_the_eager_masks)
     record_check(checks, "torch_draw_in_graph_raises", test_a_graph_that_also_draws_from_torch_raises)
