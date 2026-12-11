@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """Muse Glimmer's decoder layers replaying CUDA graphs, and recomputing around stashed MLP outputs, against the same
 optimizer steps run eagerly under FA3's deterministic backward, losses and adapter weights bit for bit: captures after
-three steps alike, kept activations, recompute graphs, the replay clock, gradient accumulation and two forwards before a
-backward; what closes or refuses captures; and the eager stash's budget, keys and stand-down."""
+three steps alike, kept activations, recompute graphs, the replay clock, each replay reading the last one's result in
+place, gradient accumulation and two forwards before a backward; what closes or refuses captures; and the eager stash's
+budget, keys and stand-down."""
 
 import contextlib
 import copy
@@ -508,6 +509,46 @@ def test_two_forwards_before_one_backward(model) -> None:
     _same_run(eager, stashed)
 
 
+def _copies_per_step(model, steps, **train) -> tuple[tuple, list[tuple[int, int]]]:
+    """The run, and each step's copies of the hidden states and of their gradient into the graphs' buffers, which a
+    buffer already holding the tensor skips."""
+    width = TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"]
+    copied = []
+    copy_from = layer_graphs._Buffer.copy_from
+
+    def counted(buffer, source):
+        if buffer.tensor.shape[-1] == width and not buffer.holds(source):
+            copied.append(buffer)
+        return copy_from(buffer, source)
+
+    totals = [(0, 0)]
+
+    def watch(_, session):
+        grad = [buffer for (name, _), buffer in session.buffers.items() if name == "grad"]
+        grads = sum(any(buffer is g for g in grad) for buffer in copied)
+        totals.append((len(copied) - grads, grads))
+
+    with mock.patch.object(layer_graphs._Buffer, "copy_from", counted):
+        run = _train(model, steps, graphs=True, watch=watch, **train)
+    return run, [(h - ph, g - pg) for (ph, pg), (h, g) in zip(totals, totals[1:], strict=False)]
+
+
+def test_each_replay_reads_the_last_ones_result_in_place(model) -> None:
+    """A replayed layer reads the hidden states the previous layer's forward replay wrote, and the gradient the next
+    layer's backward replay wrote, where they lie: a step of layers that keep their activations copies in the first
+    layer's input and the last layer's incoming gradient alone. A layer that recomputes copies its input in again for its
+    backward, as the next layer's forward wrote the shared buffer it reads, but the last one; bit for bit either way."""
+    steps = _batches(CAPTURE_STEP + 3)
+    eager = _eager(model, steps)
+    kept, counts = _copies_per_step(copy.deepcopy(model), steps)
+    assert _kept(kept[2]) == LAYERS and counts[CAPTURE_STEP + 1 :] == [(1, 1)] * 2, counts
+    _same_run(eager, kept)
+    with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}):
+        recomputed, counts = _copies_per_step(copy.deepcopy(model), steps)
+    assert _kept(recomputed[2]) == 0 and counts[CAPTURE_STEP + 1 :] == [(LAYERS, 1)] * 2, counts
+    _same_run(eager, recomputed)
+
+
 def test_a_replay_of_an_earlier_capture_rebuilds_every_later_layer(model) -> None:
     """The first layer's forward runs once more between a forward and its backward. Its scratch may lie on what every
     later layer kept or stashed, so the clock sends each backward to its forward graph first, and the first layer's
@@ -936,6 +977,7 @@ def run(ctx) -> dict:
     record_check(checks, "gradient_accumulation", lambda: test_gradient_accumulation(model))
     record_check(checks, "two_forwards_one_backward", lambda: test_two_forwards_before_one_backward(model))
     record_check(checks, "clock", lambda: test_a_replay_of_an_earlier_capture_rebuilds_every_later_layer(model))
+    record_check(checks, "replays_read_in_place", lambda: test_each_replay_reads_the_last_ones_result_in_place(model))
     record_check(checks, "shape_change_closes", lambda: test_a_shape_change_closes_captures(model))
     record_check(checks, "larger_eager_call_closes", lambda: test_a_larger_eager_call_closes_captures(model))
     record_check(checks, "moved_parameter_closes", lambda: test_a_moved_parameter_closes_captures(model))

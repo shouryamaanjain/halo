@@ -128,19 +128,30 @@ def _ensure_blas_workspaces(stream: torch.cuda.Stream, like: torch.Tensor) -> No
 
 
 class _Buffer:
-    """A tensor the layers of one shape share, outside the graphs' pool. A copied source is held, so an unchanged one
-    (the same tensor at the same version) skips its copy and its storage cannot pass to another tensor."""
+    """A tensor graphs read or write at a fixed address: its own, or a kept capture's output in the pool. It notes, by a
+    weak reference, the tensor whose values it holds, so a copy from that tensor unchanged (the same one at the same
+    version) skips."""
 
-    def __init__(self, like: torch.Tensor):
-        self.tensor = torch.empty_like(like, memory_format=torch.contiguous_format)
-        self._source: torch.Tensor | None = None
+    def __init__(self, like: torch.Tensor | None = None, *, tensor: torch.Tensor | None = None):
+        self.tensor = torch.empty_like(like, memory_format=torch.contiguous_format) if tensor is None else tensor
+        self._source: weakref.ref | None = None
         self._version = -1
 
+    def holds(self, source: torch.Tensor) -> bool:
+        return self._source is not None and self._source() is source and source._version == self._version
+
+    def hold(self, source: torch.Tensor) -> None:
+        """Note that the buffer holds ``source``'s values, which a copy or a clone between the two made."""
+        self._source, self._version = weakref.ref(source), source._version
+
+    def forget(self) -> None:
+        """A graph wrote the buffer: it holds no noted tensor's values."""
+        self._source = None
+
     def copy_from(self, source: torch.Tensor) -> None:
-        if source is self._source and source._version == self._version:
-            return
-        self.tensor.copy_(source)
-        self._source, self._version = source, source._version
+        if not self.holds(source):
+            self.tensor.copy_(source)
+            self.hold(source)
 
 
 class _Session:
@@ -194,6 +205,15 @@ class _Session:
         if key not in self.buffers:
             self.buffers[key] = _Buffer(like)
         return self.buffers[key]
+
+    def handing_over(self, hidden_states: torch.Tensor) -> _LayerGraphs | None:
+        """The last capture, where its output buffer still holds ``hidden_states``, the clone its last forward replay
+        handed out: the call takes the previous layer's output."""
+        if self.captured:
+            last = self.captured[-1].__dict__[_GRAPHS_ATTR]
+            if last.output.holds(hidden_states):
+                return last
+        return None
 
     def may_capture(self, call: tuple) -> bool:
         """``STABLE_STEPS`` optimizer steps in a row made the same calls, this one among them, so their reserved peak is
@@ -352,12 +372,28 @@ class _LayerGraphs:
         self.index = len(session.replayed_at)
         session.replayed_at.append(0)
         self.params = [p for p in layer.parameters() if p.requires_grad]
-        # Kept activations may hold the layer's input, which the next layer would overwrite in a shared buffer.
-        self.hidden = _Buffer(hidden_states) if keep else session.buffer("hidden_states", hidden_states)
+        # The input is the output buffer of the capture whose replay made the hidden states, read in place, unless this
+        # layer keeps its activations and that buffer is shared: kept activations may hold the input, which a later
+        # layer's replay would overwrite there. Else a kept capture has a buffer of its own.
+        previous = session.handing_over(hidden_states)
+        adopted = previous is not None and (previous.keeps or not keep)
+        if adopted:
+            self.hidden = previous.output
+        elif keep:
+            self.hidden = _Buffer(hidden_states)
+        else:
+            self.hidden = session.buffer(("hidden_states", 0), hidden_states)
+        self.owns_input = keep and not adopted
         self.inputs = {slot: session.buffer(slot, t) for slot, t in tensors}
-        self.output = session.buffer("output", hidden_states)
-        self.grad_output = session.buffer("grad_output", hidden_states)
-        self.input_grad = session.buffer("input_grad", hidden_states)
+        # A kept capture's output is its forward graph's own in the pool, set at the capture. Any other forward graph
+        # copies its output into the shared buffer its input is not, so a backward replaying it leaves the input whole.
+        self.parity: int | None = None
+        if not keep:
+            self.parity = previous.parity ^ 1 if adopted and not previous.keeps else 1
+            self.output = session.buffer(("hidden_states", self.parity), hidden_states)
+        # The gradient arriving at the output and the one the backward graph leaves for the input share a buffer, which
+        # then holds the next backward's incoming gradient.
+        self.grad = session.buffer("grad", hidden_states)
         dtypes = {p.dtype for p in self.params}
         if len(dtypes) > 1:
             raise RuntimeError(
@@ -390,7 +426,7 @@ class _LayerGraphs:
 
     def capture(self, layer: torch.nn.Module, forward: Callable, args: tuple, kwargs: dict) -> None:
         """Record the forward, the recompute of a stashing layer and the backward without running any: their scratch
-        comes from the session's pool, their results land in the buffers outside it."""
+        comes from the session's pool, their results land in the buffers outside it but a kept capture's output."""
         session = _session
         if session.pool is None:
             session.pool = torch.cuda.graph_pool_handle()
@@ -399,11 +435,16 @@ class _LayerGraphs:
 
         def run_forward(publish: bool):
             out = forward(layer, x, *call_args, **call_kwargs)
-            if not isinstance(out, torch.Tensor) or out.shape != x.shape or out.dtype != x.dtype:
+            if (
+                not isinstance(out, torch.Tensor)
+                or out.shape != x.shape
+                or out.dtype != x.dtype
+                or not out.is_contiguous()
+            ):
                 raise RuntimeError(
-                    f"{type(layer).__name__}.forward returned {type(out).__name__} where a layer graph needs a tensor "
-                    "shaped like its input: the family's graph key must refuse this call. HALO_LAYER_GRAPHS=0 runs "
-                    "the layer eagerly."
+                    f"{type(layer).__name__}.forward returned {type(out).__name__} where a layer graph needs a "
+                    "contiguous tensor shaped like its input: the family's graph key must refuse this call. "
+                    "HALO_LAYER_GRAPHS=0 runs the layer eagerly."
                 )
             if publish:
                 # Outside autograd: a copy it recorded would chain every capture's graph, and its activations, to the
@@ -414,9 +455,10 @@ class _LayerGraphs:
 
         def run_backward(out):
             grads = torch.autograd.grad(
-                out, (x, *aliases), self.grad_output.tensor, allow_unused=True, retain_graph=self.keeps
+                out, (x, *aliases), self.grad.tensor, allow_unused=True, retain_graph=self.keeps
             )
-            self.input_grad.tensor.copy_(grads[0])
+            # Last, once the backward read the gradient arriving at the output in the same buffer.
+            self.grad.tensor.copy_(grads[0])
             pairs = [(view, g) for view, g in zip(param_views, grads[1:], strict=True) if g is not None]
             if pairs:
                 torch._foreach_copy_([view for view, _ in pairs], [g for _, g in pairs])
@@ -431,7 +473,7 @@ class _LayerGraphs:
             x = self.hidden.tensor.detach().requires_grad_()
             stashing = capturing_into_graph(count=self.stash_count) if self.stashes else contextlib.nullcontext()
             with stashing as stash, drawing_into_graph(self.draws) as draws:
-                out = _record(self.forward_graph, functools.partial(run_forward, True))
+                out = _record(self.forward_graph, functools.partial(run_forward, not self.keeps))
             self.forward_drawn = draws.drawn
             # A family forward that stashed nothing for this call leaves the layer replaying its forward.
             self.stashes = self.stashes and bool(stash.held)
@@ -447,6 +489,7 @@ class _LayerGraphs:
         torch.cuda.current_stream().wait_stream(session.stream)
         if self.keeps:
             self.root = out
+            self.output = _Buffer(tensor=out.detach())
 
     def tensors_moved(self) -> bool:
         """Whether a parameter or buffer of the layer was replaced, moved or changed ``requires_grad`` since the
@@ -466,6 +509,7 @@ class _LayerGraphs:
         self.hidden.copy_from(hidden_states)
         self.copy_inputs(tensors)
         self._replay_drawing(self.forward_graph, self.forward_drawn)
+        self.output.forget()
         self.written = self.session.tick(self.index)
         self.owner = token if self.keeps or self.stashes else None
 
@@ -484,15 +528,16 @@ class _LayerGraphs:
 
     def replay_backward(self, grad_output: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
         """The input's gradient and each parameter's, copied out of the shared buffers; the parameters' views of one
-        flat copy, which the gradient accumulation keeps as they are."""
-        self.grad_output.copy_from(grad_output)
+        flat copy, which the gradient accumulation keeps as they are. The buffer the input's gradient came from holds
+        it for the backward it goes to next."""
+        self.grad.copy_from(grad_output)
         self.backward_graph.replay()
         self.session.tick(self.index)
         self.owner = None
         views = _unflatten_dense_tensors(self.param_grads.clone(), self.params)
-        return self.input_grad.tensor.clone(), [
-            v if has else None for v, has in zip(views, self.has_grad, strict=True)
-        ]
+        input_grad = self.grad.tensor.clone()
+        self.grad.hold(input_grad)
+        return input_grad, [v if has else None for v, has in zip(views, self.has_grad, strict=True)]
 
     def _replay_drawing(self, graph: torch.cuda.CUDAGraph, drawn: int) -> None:
         """Replay ``graph`` from the generator's state, advancing it past the graph's draws as their eager calls do."""
@@ -518,7 +563,10 @@ class _ReplayedLayer(torch.autograd.Function):
         ctx.rng_state = torch.cuda.get_rng_state()
         ctx.token = object()
         graphs.replay_forward(hidden_states, tensors, ctx.token)
-        return graphs.output.tensor.clone()
+        out = graphs.output.tensor.clone()
+        # The next layer's replay reads it in the buffer, which holds it until a replay writes there again.
+        graphs.output.hold(out)
+        return out
 
     @staticmethod
     @once_differentiable
@@ -601,10 +649,10 @@ def _try_capture(layer, forward, key, hidden_states, args, kwargs, tensors, keep
             "key must refuse such a call. HALO_LAYER_GRAPHS=0 runs the layers eagerly."
         ) from e
     session.pool_bytes += torch.cuda.memory_reserved() - reserved
-    if keep:
-        session.pool_bytes += graphs.hidden.tensor.nbytes
-        if session.kept_bytes is None:
-            session.kept_bytes = torch.cuda.memory_allocated() - allocated + graphs.hidden.tensor.nbytes
+    own_input = graphs.hidden.tensor.nbytes if graphs.owns_input else 0
+    session.pool_bytes += own_input
+    if keep and session.kept_bytes is None:
+        session.kept_bytes = torch.cuda.memory_allocated() - allocated + own_input
     return graphs if session.fits() else session.memory_refusal()
 
 
