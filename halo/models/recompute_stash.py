@@ -36,8 +36,10 @@ _WEIGHTS_ATTR = "_halo_stash_host_weights"
 # Optimizer steps measured before the first stash: a checkpointing plan applied at the end of one changes the next.
 MEASURED_STEPS = 3
 # Share of the device the stashes leave free beyond the reserved peak they are measured against, of steps that ran the
-# same calls without them.
-HEADROOM_FRACTION = 0.015
+# same calls without them. A stashing step reserves more beyond the memory it uses than those steps do: at the reference
+# row's eager points, 1.8 to 2.0 GiB against about 1.0 GiB. At 1.5% the allocator then reserved to within 0.15 GiB of
+# the device, and two of eight runs at 4,096 x 1 ran out of memory at their first stashing step.
+HEADROOM_FRACTION = 0.025
 # Share of a measured backward's time on the device that copying back the weights a forward held on the host may take,
 # at the link's measured rate: the first copies wait for the stash to free room, and the backward of a forward that
 # stashes more recomputes less than the measured one did.
