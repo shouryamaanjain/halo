@@ -2,17 +2,20 @@
 """torch's dropout mask rebuilt from the generator state, by the forward kernel and the backward kernel, against
 ``torch.native_dropout``'s own, bit for bit: over widths and row counts that end a launch's threads mid-row and loop
 them, rates, and counters carried into the high word; the generator advanced as torch's call advances it; several
-adapters' masks in one call; no draw where torch would run another kernel; and a captured graph reading the state from
-its buffer replaying the eager masks, which refuses a graph that also drew from torch."""
+adapters' masks and gradients in one call; no draw where torch would run another kernel; and a captured graph reading
+the state from its buffer replaying the eager masks, which refuses a graph that also drew from torch."""
 
+import contextlib
 import dataclasses
+from unittest import mock
 
 import torch
 
-from halo.kernels import dropout_mask
+from halo.kernels import dropout_mask, lora_linear
 from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws
-from halo.kernels.lora_linear import _MAX_FUSED_RANK, _dropout_down, _dropout_grad
+from halo.kernels.lora_linear import _MAX_FUSED_RANK, _dropout_down, _dropout_grads
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import fro_rel_err
 
 # (rows, width): one row narrower than a block, rows ending mid-block, rows an odd number of vectors wide, and two
 # release-sized inputs, over which each of a launch's threads loops several times.
@@ -30,8 +33,20 @@ def _rebuilt_mask(x: torch.Tensor, draw: dropout_mask.DropoutDraw) -> torch.Tens
     """The mask the fused backward rebuilds from ``draw``: its input gradient under a low-rank product of 16 everywhere
     is nonzero exactly where the mask keeps."""
     ones = torch.ones(x.shape[0], 16, device=x.device, dtype=x.dtype)
-    dx, _ = _dropout_grad(ones, torch.ones(16, x.shape[-1], device=x.device, dtype=x.dtype), x, draw, 1.0)
+    dx, _ = _dropout_grads([ones], [torch.ones(16, x.shape[-1], device=x.device, dtype=x.dtype)], x, [draw], 1.0)
     return dx != 0
+
+
+def _rebuilt_masks(x: torch.Tensor, draws: list[dropout_mask.DropoutDraw]) -> list[torch.Tensor]:
+    """The masks the fused backward rebuilds from each of ``draws`` in one call. At keep scale 1, adapter ``i``'s
+    low-rank product of ``16 * 2**i`` everywhere adds that where its mask keeps, so bit ``i`` of the input gradient
+    over 16 is its keep flag, the sums exact in bf16."""
+    unscaled = [dataclasses.replace(draw, scale=1.0) for draw in draws]
+    gs = [torch.full((x.shape[0], 16), 2.0**i, device=x.device, dtype=x.dtype) for i in range(len(draws))]
+    ones = torch.ones(16, x.shape[-1], device=x.device, dtype=x.dtype)
+    dx, _ = _dropout_grads(gs, [ones] * len(draws), x, unscaled, 1.0)
+    sums = (dx.float() / 16).to(torch.int32)
+    return [((sums >> i) & 1).bool() for i in range(len(draws))]
 
 
 def _forward_masks(x: torch.Tensor, draws: list[dropout_mask.DropoutDraw]) -> list[torch.Tensor]:
@@ -91,18 +106,51 @@ def test_another_offset_draws_another_mask() -> None:
 
 
 def test_one_call_draws_each_adapters_mask() -> None:
-    """Four adapters on one input, one more than a launch takes, each draw the mask of their own draw in one call: the
-    masks torch draws one after another from the generator."""
+    """Four adapters on one input, one more than a launch takes, each draw the mask of their own draw in one call,
+    forward and backward: the masks torch draws one after another from the generator."""
     x = torch.randn(300, 1000, device="cuda", dtype=torch.bfloat16)
     generator = _generator()
     generator.set_offset(0)
     draws = [dropout_mask.draw_dropout(x, 0.5) for _ in range(4)]
     generator.set_offset(0)
     masks = [torch.native_dropout(x, 0.5, True)[1] for _ in range(4)]
-    for index, (got, want) in enumerate(zip(_forward_masks(x, draws), masks, strict=True)):
-        assert torch.equal(got, want), (
-            f"adapter {index}: {(got != want).sum().item()} of {want.numel()} elements differ"
-        )
+    for kind, rebuilt in (("forward", _forward_masks(x, draws)), ("backward", _rebuilt_masks(x, draws))):
+        for index, (got, want) in enumerate(zip(rebuilt, masks, strict=True)):
+            assert torch.equal(got, want), (
+                f"{kind}, adapter {index}: {(got != want).sum().item()} of {want.numel()} elements differ"
+            )
+
+
+def test_one_backward_call_is_the_calls_of_each_adapter(rank: int) -> None:
+    """Two and four adapters' backward in one call, adding into an input gradient, against the calls of one adapter
+    each adding in turn. On the tiles of the call's first launch, which takes two or three adapters, each A's gradient
+    and the input gradient equal theirs bit for bit. On the tiles each launch picks, A's gradients sum the rows over
+    other splits, and they and the input gradient sit within two roundings of bf16 of theirs."""
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    x = torch.randn(300, 1000, generator=generator, device="cuda").to(torch.bfloat16)
+    gs = [torch.randn(300, rank, generator=generator, device="cuda").to(torch.bfloat16) for _ in range(4)]
+    lora_as = [(torch.randn(rank, 1000, generator=generator, device="cuda") / 32).to(torch.bfloat16) for _ in range(4)]
+    into = torch.randn(300, 1000, generator=generator, device="cuda").to(torch.bfloat16)
+    _generator().set_offset(0)
+    draws = [dropout_mask.draw_dropout(x, 0.1) for _ in range(4)]
+    for count in (2, 4):
+        tiles = lora_linear._grad_launch(300, 1000, min(count, 3))
+        for pinned in (True, False):
+            pin = mock.patch.object(lora_linear, "_grad_launch", lambda m, k, adapters, tiles=tiles: tiles)
+            with pin if pinned else contextlib.nullcontext():
+                dx, das = _dropout_grads(gs[:count], lora_as[:count], x, draws[:count], 2.0, into.clone())
+                alone_dx, alone_das = into.clone(), []
+                for g, lora_a, draw in zip(gs[:count], lora_as[:count], draws[:count], strict=True):
+                    alone_dx, (alone_da,) = _dropout_grads([g], [lora_a], x, [draw], 2.0, alone_dx)
+                    alone_das.append(alone_da)
+            where = f"{count} adapters on {'the first launch' if pinned else 'each launch'}'s tiles"
+            pairs = zip(das, alone_das, strict=True)
+            results = [("input gradient", dx, alone_dx)] + [("an A gradient", *pair) for pair in pairs]
+            for name, got, want in results:
+                if pinned:
+                    assert torch.equal(got, want), f"{where}: {name} differs from the calls alone"
+                else:
+                    assert (error := fro_rel_err(got, want)) < 2**-7, f"{where}: {name} {error:.2e} from them"
 
 
 def test_no_draw_where_torch_runs_another_kernel() -> None:
@@ -191,6 +239,13 @@ def run(ctx) -> dict:
     record_check(checks, f"torchs_mask[1x{widest}]", lambda: test_the_rebuilt_mask_is_torchs(1, widest, 0.05, 0))
     record_check(checks, "negative_control", test_another_offset_draws_another_mask)
     record_check(checks, "one_call_several_adapters", test_one_call_draws_each_adapters_mask)
+    # 64 the reference row's rank, and _MAX_FUSED_RANK the widest the grouped launches hold in registers.
+    for rank in (64, _MAX_FUSED_RANK):
+        record_check(
+            checks,
+            f"one_backward_call_several_adapters[rank {rank}]",
+            lambda r=rank: test_one_backward_call_is_the_calls_of_each_adapter(r),
+        )
     record_check(checks, "no_draw", test_no_draw_where_torch_runs_another_kernel)
     record_check(checks, "captured_graph", test_a_captured_graph_replays_the_eager_masks)
     record_check(checks, "torch_draw_in_graph_raises", test_a_graph_that_also_draws_from_torch_raises)

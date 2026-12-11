@@ -295,11 +295,12 @@ def _shared_input_run(linears: list[LinearWeights], x: torch.Tensor, cotangents:
 
 
 def test_linears_on_one_input_match_each_alone(fused: bool):
-    """Four LoRA linears of other widths and ranks, two of one rank, whose dropout's forward then runs in one launch,
-    and a frozen one on one input, in one call, draw the masks the calls of each alone draw in that order and leave the
-    generator where they do. Each output, low-rank activation and adapter gradient equals theirs bit for bit, and the
-    input's gradient sums theirs, to bf16 rounding, in one buffer: the backward adds nothing elementwise where the fused
-    dropout runs, while the calls alone add their gradients."""
+    """Four LoRA linears of other widths and ranks, two of one rank, whose dropout's forward and backward then each run
+    in one launch, and a frozen one on one input, in one call, draw the masks the calls of each alone draw in that
+    order and leave the generator where they do. Each output, low-rank activation and adapter gradient equals theirs
+    bit for bit, the backward on the tiles of one adapter, and the input's gradient sums theirs, to bf16 rounding, in
+    one buffer: the backward adds nothing elementwise where the fused dropout runs, while the calls alone add their
+    gradients."""
     generator = torch.Generator(device="cuda").manual_seed(13)
     linears = []
     for out_features, rank in ((520, 64), (136, 8), (264, 64), (136, 128)):
@@ -314,7 +315,12 @@ def test_linears_on_one_input_match_each_alone(fused: bool):
         torch.randn(300, linear.weight.shape[0], generator=generator, device="cuda").to(torch.bfloat16)
         for linear in linears
     ]
-    with mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "1" if fused else "0"}):
+    one_adapter = lora_kernels._grad_launch
+    # A launch of several adapters takes other tiles, which split A's gradient sums over the rows elsewhere.
+    with (
+        mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "1" if fused else "0"}),
+        mock.patch.object(lora_kernels, "_grad_launch", lambda m, k, adapters: one_adapter(m, k, 1)),
+    ):
         alone = _shared_input_run(linears, x, cotangents, together=False)
         with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
             together = _shared_input_run(linears, x, cotangents, together=True)
@@ -327,8 +333,12 @@ def test_linears_on_one_input_match_each_alone(fused: bool):
     assert alone[5] >= len(linears) - 1, f"the calls alone summed their input gradients in {alone[5]} additions"
     if fused:
         assert together[5] == 0, f"one call's backward ran {together[5]} elementwise additions"
-        downs = sum(call.args[0] is lora_kernels._dropout_down_kernel for call in launches.call_args_list)
-        assert downs == 3, f"the dropout's forward ran {downs} launches for adapters of three ranks"
+        for kernel, kind in (
+            (lora_kernels._dropout_down_kernel, "forward"),
+            (lora_kernels._dropout_grad_kernel, "backward"),
+        ):
+            runs = sum(call.args[0] is kernel for call in launches.call_args_list)
+            assert runs == 3, f"the dropout's {kind} ran {runs} launches for adapters of three ranks"
 
 
 def _tiny_model(
