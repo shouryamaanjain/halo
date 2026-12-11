@@ -23,6 +23,7 @@ from halo.kernels.dropout_mask import (
     dropout_state,
     supports_dropout_draw,
 )
+from halo.kernels.projection_gemm import projection_product
 from halo.kernels.triton_launch import launch
 
 # Tiles of the fused dropout and A product. Its column tile and split count set the order its sums run in, so they
@@ -595,10 +596,11 @@ class _SharedInputLinears(torch.autograd.Function):
             weight, lora_a, lora_b, known = tensors[index * _PER_LINEAR : index * _PER_LINEAR + 4]
             if known is None:
                 if lora_a is None:
-                    known = torch.mm(rows, weight.t())
+                    known = projection_product(rows, weight.t())
                 else:
-                    known = torch.nn.functional.linear(downs[index], lora_b)
-                    known.addmm_(rows, weight.t(), beta=scaling)
+                    known = projection_product(
+                        rows, weight.t(), torch.nn.functional.linear(downs[index], lora_b), scaling
+                    )
                 known = known.view(*shape[:-1], weight.shape[0])
             outs.append(known)
         # With a draw, the input alone; otherwise the dropped input and torch's mask.
@@ -667,7 +669,7 @@ class _SharedInputLinears(torch.autograd.Function):
         if needs_dx:
             for grad, (weight, _, _) in zip(flat, ctx.weights, strict=True):
                 if grad is not None:
-                    dx = torch.mm(grad, weight) if dx is None else dx.addmm_(grad, weight)
+                    dx = projection_product(grad, weight, dx)
         weight_grads = [grad for index in range(count) for grad in (None, das[index], dbs[index], None, None)]
         return None if dx is None else dx.view(ctx.shape), None, *weight_grads
 

@@ -106,6 +106,7 @@ def configure_training_run(args, training_config, script_name: str, *, overwrite
     # per packed-row width (fla keys on ceil(tokens/1024)) while every peer waits in the next collective.
     ensure_fa4_kernel_cache_env()
     anchor_jit_cache_dir("TRITON_CACHE_DIR", "triton_cache")
+    anchor_jit_cache_dir("QUACK_CACHE_DIR", "quack_cache")
 
     # Process-global: the embedding script's SentenceTransformer branch skips load_distributed_model, and the image's
     # TF32 default collapses adjacent RoPE positions past 2048 tokens.

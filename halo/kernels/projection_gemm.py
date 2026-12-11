@@ -1,0 +1,216 @@
+"""The frozen base weight's GEMM of a projection, ``a @ b`` or ``a @ b + beta * out`` written over ``out``, on the
+kernel that ran it fastest on the H100 SXM for its shape and row count: a pinned cuBLASLt algorithm, QuACK's SM90 GEMM
+on a pinned tile, or cuBLAS's own pick. cuBLAS picks 128-column tiles for an output 6,656 wide, which fill 132 SMs in
+waves 79% busy at 1,024 and 2,048 rows; 208 divides 6,656 and 19,968, so a 256 x 208 tile fills them 97%."""
+
+from __future__ import annotations
+
+import bisect
+import dataclasses
+import functools
+
+import torch
+
+from halo.env import env_flag
+from halo.kernels.pinned_gemm import LtConfig, pinned_product, takes_pinned
+
+# The streaming multiprocessors of the H100 SXM, whose GEMMs the table below was measured on.
+_TABLE_SMS = 132
+_QUACK_DTYPES = (torch.bfloat16, torch.float16)
+
+
+@dataclasses.dataclass(frozen=True)
+class QuackTile:
+    """A tile of QuACK's SM90 GEMM: its rows and columns, the cluster of tiles that share their loads, and whether two
+    warp groups alternate tiles (ping-pong) or split one (cooperative)."""
+
+    tile_m: int
+    tile_n: int
+    cluster_m: int = 2
+    cluster_n: int = 1
+    pingpong: bool = False
+
+
+# By the output's width n, the inner size k and whether b is the weight as stored (the input's gradient) or transposed
+# (the forward): from each row count on, the kernel that ran fastest at 1,024, 2,048, 4,096 and 6,144 rows in a CUDA
+# graph of 20 calls on the H100 SXM with cuBLAS 13.8 and QuACK 0.6.4, or None where cuBLAS's own pick was within 1% of
+# the fastest. QuACK's tiles are 12 of the 32 timed, which lose under 0.05% of a layer's projection GEMM time at each
+# row count against all 32. From 8,192 rows, where QuACK went untimed, cuBLAS runs every product.
+_TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None], ...]] = {
+    # The forward of k and v.
+    (256, 6656, False): (
+        (2048, LtConfig(algo=66, tile=318, stages=35, custom=3, cluster=7)),
+        (4096, LtConfig(algo=66, tile=400, stages=35, custom=3, cluster=9)),
+        (6144, LtConfig(algo=66, tile=33, stages=35, custom=3, cluster=5)),
+        (8192, None),
+    ),
+    # The forward of q and the attention's gate.
+    (4096, 6656, False): (
+        (1024, QuackTile(128, 256)),
+        (2048, LtConfig(algo=66, tile=23, stages=35, custom=4, cluster=3)),
+        (4096, QuackTile(128, 208, pingpong=True)),
+        (6144, QuackTile(256, 192)),
+        (8192, None),
+    ),
+    # The forward of o.
+    (6656, 4096, False): (
+        (1024, QuackTile(256, 208)),
+        (2048, QuackTile(128, 208, pingpong=True)),
+        (6144, QuackTile(128, 192, pingpong=True)),
+        (8192, None),
+    ),
+    # The forward of down.
+    (6656, 19968, False): (
+        (1024, LtConfig(algo=66, tile=272, stages=35, custom=6, cluster=8)),
+        (2048, QuackTile(256, 208)),
+        (4096, QuackTile(256, 208, cluster_m=1, cluster_n=2)),
+        (8192, None),
+    ),
+    # The forward of gate and up.
+    (19968, 6656, False): (
+        (2048, QuackTile(256, 208)),
+        (4096, QuackTile(256, 192)),
+        (8192, None),
+    ),
+    # The input gradient of k and v.
+    (6656, 256, True): (
+        (1024, QuackTile(128, 224)),
+        (4096, QuackTile(128, 192, pingpong=True)),
+        (6144, QuackTile(128, 224)),
+        (8192, None),
+    ),
+    # The input gradient of q and the attention's gate.
+    (6656, 4096, True): (
+        (1024, LtConfig(algo=66, tile=23, stages=35, custom=4, cluster=3)),
+        (2048, QuackTile(128, 192, pingpong=True)),
+        (8192, None),
+    ),
+    # The input gradient of gate and up.
+    (6656, 19968, True): (
+        (1024, QuackTile(256, 208)),
+        (4096, QuackTile(256, 208, cluster_m=1, cluster_n=2)),
+        (6144, QuackTile(256, 160, cluster_m=1, cluster_n=2)),
+        (8192, None),
+    ),
+    # The input gradient of down.
+    (19968, 6656, True): (
+        (2048, QuackTile(128, 192, pingpong=True)),
+        (4096, None),
+        (6144, QuackTile(256, 192, cluster_m=1, cluster_n=2)),
+        (8192, None),
+    ),
+}
+
+
+def uses_projection_gemm() -> bool:
+    """``HALO_PROJECTION_GEMM`` (default on)."""
+    return env_flag("HALO_PROJECTION_GEMM", True)
+
+
+@functools.cache
+def _on_table_gpu(device_index: int) -> bool:
+    properties = torch.cuda.get_device_properties(device_index)
+    return (properties.major, properties.minor) == (9, 0) and properties.multi_processor_count == _TABLE_SMS
+
+
+def _kernel(rows: int, n: int, k: int, stored: bool) -> LtConfig | QuackTile | None:
+    entries = _TABLE.get((n, k, stored), ())
+    index = bisect.bisect_right([first for first, _ in entries], rows) - 1
+    return entries[index][1] if index >= 0 else None
+
+
+@functools.cache
+def _quack_gemm(tile: QuackTile):
+    """QuACK's GEMM past its autotuner, on ``tile``."""
+    # quack reads QUACK_CACHE_DIR at import, which the run setup anchors before any kernel runs.
+    from quack.gemm_config import GemmConfig  # noqa: PLC0415 — SM90 kernel stack, imported after the cache anchor
+    from quack.gemm_interface import gemm_tuned  # noqa: PLC0415 — SM90 kernel stack, imported after the cache anchor
+
+    config = GemmConfig(
+        tile_m=tile.tile_m,
+        tile_n=tile.tile_n,
+        pingpong=tile.pingpong,
+        cluster_m=tile.cluster_m,
+        cluster_n=tile.cluster_n,
+        swap_ab=False,
+        device_capacity=9,
+        is_dynamic_persistent=False,
+        use_tma_gather=False,
+    )
+    return functools.partial(gemm_tuned.fn, config=config)
+
+
+def _tma_aligned(t: torch.Tensor) -> bool:
+    """A 2-D operand TMA loads: one unit stride, the other a multiple of 16 bytes, 16-byte aligned."""
+    if t.dim() != 2 or 1 not in t.stride():
+        return False
+    other = t.stride(0) if t.stride(1) == 1 else t.stride(1)
+    return (other * t.element_size()) % 16 == 0 and t.data_ptr() % 16 == 0
+
+
+def _takes_quack(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None) -> bool:
+    """A product QuACK's kernels run as the warm-up built them: ``a`` row-major, ``b`` either way, non-empty."""
+    return (
+        a.dtype in _QUACK_DTYPES
+        and b.dtype == a.dtype
+        and a.dim() == 2
+        and a.numel() > 0
+        and b.numel() > 0
+        and a.stride(1) == 1
+        and _tma_aligned(a)
+        and _tma_aligned(b)
+        and (out is None or (out.is_contiguous() and out.dtype == a.dtype and _tma_aligned(out)))
+    )
+
+
+def _quack_product(tile: QuackTile, a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None, beta: float):
+    gemm = _quack_gemm(tile)
+    if out is None:
+        out = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=a.dtype)
+        gemm(a, b, out, None)
+    else:
+        # A tile reads its stretch of ``out`` before writing it, so the output can be its own addend; the epilogue adds
+        # it in fp32, where QuACK's add-to-output store would round the product to the output's dtype first.
+        gemm(a, b, out, out, beta=beta)
+    return out
+
+
+def projection_product(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None, beta: float = 1.0
+) -> torch.Tensor:
+    """``a @ b`` for ``a`` ``[m, k]`` and ``b`` ``[k, n]``, or, given ``out`` ``[m, n]``, ``a @ b + beta * out``
+    written over it; returns the result, from an fp32 sum. cuBLAS and a pinned algorithm round it as cuBLAS's in-place
+    ``addmm_`` does, which at ``beta`` 1 rounds the product before adding ``out``; a QuACK tile rounds it once."""
+    kernel = None
+    if a.is_cuda and b.dim() == 2 and uses_projection_gemm() and _on_table_gpu(a.device.index):
+        kernel = _kernel(a.shape[0], b.shape[1], b.shape[0], b.is_contiguous())
+    if isinstance(kernel, LtConfig) and takes_pinned(a, b, out):
+        return pinned_product(a, b, kernel, out, beta)
+    if isinstance(kernel, QuackTile) and _takes_quack(a, b, out):
+        return _quack_product(kernel, a, b, out, beta)
+    if out is None:
+        return torch.mm(a, b)
+    return out.addmm_(a, b, beta=beta)
+
+
+def warm_projection_gemm_kernels(device: torch.device, dtype: torch.dtype, widths: set[int]) -> None:
+    """Build and load the kernel of each table entry whose output width and inner size are both among ``widths``, a
+    model's projection widths: a pinned algorithm checked and run once at its first row count, a QuACK tile compiled
+    for each epilogue (none, the output added, the output scaled and added) over the layout it runs. Rank-local, and
+    draws nothing."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if not (uses_projection_gemm() and _on_table_gpu(index)):
+        return
+    for (n, k, stored), entries in _TABLE.items():
+        if n not in widths or k not in widths:
+            continue
+        weight = torch.zeros((k, n) if stored else (n, k), device=device, dtype=dtype)
+        b = weight if stored else weight.t()
+        for rows, kernel in entries:
+            a = torch.zeros(rows, k, device=device, dtype=dtype)
+            if isinstance(kernel, LtConfig):
+                pinned_product(a, b, kernel, pinned_product(a, b, kernel), 2.0)
+            elif isinstance(kernel, QuackTile):
+                out = _quack_product(kernel, a, b, None, 1.0)
+                _quack_product(kernel, a, b, out, 1.0)
+                _quack_product(kernel, a, b, out, 2.0)

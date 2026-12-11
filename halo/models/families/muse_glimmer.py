@@ -37,6 +37,7 @@ from halo.kernels.lora_linear import (
     uses_fused_dropout,
     warm_lora_linear_kernels,
 )
+from halo.kernels.projection_gemm import warm_projection_gemm_kernels
 from halo.kernels.sandwich_norm import (
     MAX_SANDWICH_HIDDEN,
     sandwich_norm,
@@ -599,6 +600,7 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             warm_lora_linear_kernels(device, dtype, *layout)
             continue
         hidden, intermediate, q_heads, kv_heads, head_dim, combine = layout
+        warm_projection_gemm_kernels(device, dtype, {hidden, intermediate, q_heads * head_dim, kv_heads * head_dim})
         warm_sandwich_norm_kernels(device, dtype, hidden)
         if not head_dim & (head_dim - 1):
             warm_gated_attention_kernels(device, dtype, q_heads, kv_heads, head_dim)

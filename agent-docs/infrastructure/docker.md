@@ -212,7 +212,7 @@ DeepEP or the base image.
 | `HF_HUB_DISABLE_TELEMETRY` | `1` | Stops the Hub usage pings, such as the one TRL's trainers send from rank 0 at construction. Export `0` to send them. |
 | `TRANSFORMERS_NO_ADVISORY_WARNINGS` | `1` | Silences transformers' advisory warnings. |
 
-`FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` and `TRITON_CACHE_DIR` are not baked: Halo points each at
+`FLASH_ATTENTION_CUTE_DSL_CACHE_DIR`, `TRITON_CACHE_DIR` and `QUACK_CACHE_DIR` are not baked: Halo points each at
 `$HF_HOME/<subdir>` (else the temp dir) when unset, so one mounted volume keeps every kernel cache
 across `--rm` containers. An unwritable location falls back with a warning; set the variables to keep
 the caches elsewhere. The Triton cache matters: fla's autotuners persist measured configs there

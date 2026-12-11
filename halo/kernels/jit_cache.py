@@ -1,5 +1,5 @@
-"""JIT kernel caches (FA4's CuTe DSL, Triton) anchored on a persistent volume, the CuTe DSL warning filter, and the
-Liger implementations pinned because of the CuTe DSL calling convention the toolkit turns on."""
+"""JIT kernel caches (FA4's and QuACK's CuTe DSL, Triton) anchored on a persistent volume, the CuTe DSL warning
+filter, and the Liger implementations pinned because of the CuTe DSL calling convention the toolkit turns on."""
 
 from __future__ import annotations
 
