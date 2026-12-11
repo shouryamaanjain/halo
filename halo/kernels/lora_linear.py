@@ -463,6 +463,77 @@ def _launch_slots(items: Sequence, launched: range) -> list:
     return [items[i] for i in launched] + [items[launched[0]]] * (_LAUNCH_ADAPTERS - len(launched))
 
 
+# Rows of a B each program of _fold_b_copy_kernel copies.
+_COPY_ROWS = 64
+
+
+@triton.jit(do_not_specialize=["rows0", "rows1", "rows2", "stride0", "stride1", "stride2", "rank"])
+def _fold_b_copy_kernel(
+    src0,
+    dst0,
+    rows0,
+    stride0,
+    src1,
+    dst1,
+    rows1,
+    stride1,
+    src2,
+    dst2,
+    rows2,
+    stride2,
+    rank,
+    RANK: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    """Rows ``[program_id(0) * BLOCK_ROWS, ...)`` of copy ``program_id(1)``: the row-major ``[rows_i, rank]`` at
+    ``src_i`` into ``dst_i``, whose rows sit ``stride_i`` apart."""
+    which = tl.program_id(1)
+    if which == 0:
+        src, dst, rows, stride = src0, dst0, rows0, stride0
+    elif which == 1:
+        src, dst, rows, stride = src1, dst1, rows1, stride1
+    else:
+        src, dst, rows, stride = src2, dst2, rows2, stride2
+    lines = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    cols = tl.arange(0, RANK)
+    mask = (lines < rows)[:, None] & (cols < rank)[None, :]
+    lines = lines.to(tl.int64)[:, None]
+    tl.store(dst + lines * stride + cols[None, :], tl.load(src + lines * rank + cols[None, :], mask=mask), mask=mask)
+
+
+def copy_into_folds(sources: Sequence[torch.Tensor], targets: Sequence[torch.Tensor]) -> None:
+    """Copy each of ``sources``, row-major ``[rows, rank]``, into its ``targets``, a ``[rows, rank]`` column window of a
+    row-major buffer: each adapter's B beside the base weight its folded GEMM reads, up to three in one launch, where
+    ``Tensor.copy_`` runs a strided copy for each. Any other layout, or more than three, copies with ``copy_``."""
+    rank = sources[0].shape[-1] if sources else 0
+    if not 1 <= len(sources) <= _LAUNCH_ADAPTERS or any(
+        source.dim() != 2
+        or source.stride() != (rank, 1)
+        or target.shape != source.shape
+        or target.stride(1) != 1
+        or target.dtype != source.dtype
+        or target.device != source.device
+        or not source.is_cuda
+        for source, target in zip(sources, targets, strict=True)
+    ):
+        for source, target in zip(sources, targets, strict=True):
+            target.copy_(source)
+        return
+    slots = [
+        (source, target, source.shape[0], target.stride(0)) for source, target in zip(sources, targets, strict=True)
+    ]
+    slots += [slots[0]] * (_LAUNCH_ADAPTERS - len(slots))
+    launch(
+        _fold_b_copy_kernel,
+        (triton.cdiv(max(source.shape[0] for source in sources), _COPY_ROWS), len(sources)),
+        *(item for slot in slots for item in slot),
+        rank,
+        RANK=_rank_block(rank),
+        BLOCK_ROWS=_COPY_ROWS,
+        num_warps=4,
+    )
+
+
 def _launch_offsets(draws: Sequence[DropoutDraw], launched: range) -> list[int]:
     """The offset words of a launch's draws after its first, as the kernels take them, zeros past them."""
     pairs = [draws[i].offset_args() for i in launched[1:]] + [(0, 0)] * (_LAUNCH_ADAPTERS - len(launched))
@@ -1078,8 +1149,13 @@ class _Folded(torch.autograd.Function):
         slots = [padded[:, column : column + rank] for column in layout.slots]
         buffers = [fold_window(linears[index][0])[0] for index in lora]
         # The optimizer steps B in place between calls: each call copies it beside the base weight its GEMM reads.
-        for index, buffer, (start, _), column in zip(lora, buffers, layout.windows, layout.slots, strict=True):
-            buffer[:, column - start : column - start + rank].copy_(linears[index][2])
+        copy_into_folds(
+            [linears[index][2] for index in lora],
+            [
+                buffer[:, column - start : column - start + rank]
+                for buffer, (start, _), column in zip(buffers, layout.windows, layout.slots, strict=True)
+            ],
+        )
         if given[0] is None:
             _dropout_down(rows, [linears[index][1] for index in lora], draws, scaling, slots)
             lows = tuple(slots)
@@ -1225,6 +1301,12 @@ def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_featur
         window = slice(layout.lead, layout.lead + in_features)
         slots = [slice(column, column + rank) for column in layout.slots]
         _dropout_down(padded[:, window], [lora_a] * count, [draw] * count, 2.0, [padded[:, slot] for slot in slots])
+        # Each B beside its base weight, as a folded call copies it, into a buffer as wide as the weight's window.
+        targets = [
+            torch.zeros(16, stop - start, **options)[:, column - start : column - start + rank]
+            for (start, stop), column in zip(layout.windows, layout.slots, strict=True)
+        ]
+        copy_into_folds([torch.zeros(16, rank, **options)] * count, targets)
         _dropout_grads(
             [grads[:, slot] for slot in slots],
             [lora_a] * count,

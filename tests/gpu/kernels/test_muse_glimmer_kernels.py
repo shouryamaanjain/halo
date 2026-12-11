@@ -58,6 +58,7 @@ _KERNELS = (
     lora_kernels._masked_low_rank_kernel,
     lora_kernels._dropout_down_kernel,
     lora_kernels._dropout_grad_kernel,
+    lora_kernels._fold_b_copy_kernel,
 )
 _ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "shared_input_linears")
 
@@ -764,6 +765,26 @@ def test_the_relay_refuses_a_weight_twice_or_a_trainable_one():
     assert weight.data_ptr() == address, "a refused relay moved a weight"
 
 
+def test_the_fold_copies_each_b_beside_its_weight():
+    """One launch copies up to three Bs, of row counts off its tile, into their windows of wider buffers, as copy_ would,
+    leaving every other column; a B laid out apart copies through copy_."""
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    for rank, rows in ((8, (300,)), (64, (4096, 256, 256)), (64, (19968, 19968)), (128, (65, 1))):
+        sources = [torch.randn(n, rank, device="cuda", generator=generator).to(torch.bfloat16) for n in rows]
+        buffers = [torch.randn(n, 1000 + rank, device="cuda", generator=generator).to(torch.bfloat16) for n in rows]
+        columns = [(0, 1000, 504)[index] for index in range(len(rows))]
+        want = [buffer.clone() for buffer in buffers]
+        for buffer, source, column in zip(want, sources, columns, strict=True):
+            buffer[:, column : column + rank].copy_(source)
+        targets = [buffer[:, column : column + rank] for buffer, column in zip(buffers, columns, strict=True)]
+        lora_kernels.copy_into_folds(sources, targets)
+        assert all(torch.equal(got, wanted) for got, wanted in zip(buffers, want, strict=True)), (rank, rows)
+    source = torch.randn(64, 32, device="cuda").to(torch.bfloat16).t()
+    buffer = torch.zeros(32, 128, device="cuda", dtype=torch.bfloat16)
+    lora_kernels.copy_into_folds([source], [buffer[:, 8:72]])
+    assert torch.equal(buffer[:, 8:72], source) and not buffer[:, :8].any(), "a transposed B copied wrong"
+
+
 def test_the_norm_writes_into_a_wider_buffer():
     """A sandwich norm written into a view of a wider buffer equals it written alone bit for bit, and so does the input
     gradient, the norm's taken as laid out in a wider buffer too; a buffer of another shape or of rows out of line
@@ -898,6 +919,7 @@ def run(ctx) -> dict:
         )
     record_check(checks, "fold_relays_in_address_order", test_the_fold_relays_every_frozen_weight_in_address_order)
     record_check(checks, "relay_refusals", test_the_relay_refuses_a_weight_twice_or_a_trainable_one)
+    record_check(checks, "fold_b_copies", test_the_fold_copies_each_b_beside_its_weight)
     record_check(checks, "norm_into_wider_buffer", test_the_norm_writes_into_a_wider_buffer)
     record_check(checks, "next_norm_into_wider_buffer", test_the_next_norm_writes_into_a_wider_buffer)
     record_check(checks, "sigmoid_gate_into_wider_buffer", test_the_sigmoid_gate_writes_into_a_wider_buffer)
