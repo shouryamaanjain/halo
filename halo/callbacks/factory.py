@@ -7,6 +7,7 @@ import logging
 from transformers import TrainerCallback
 
 from halo.callbacks.balancing import BalancingBiasCallback
+from halo.callbacks.deferred_optimizer_step import DeferredOptimizerStepCallback
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
@@ -35,14 +36,19 @@ def build_run_callbacks(
     balancing_mode: BalancingMode,
     generate_callback: TrainerCallback | None = None,
     max_seq_len: int | None = None,
+    syncs_to_external_generator: bool = False,
 ) -> list[TrainerCallback | type[TrainerCallback]]:
     """The callbacks ``args`` enable, in roster order. Runs no collective. Enabling the efficiency callback sets
     ``include_num_input_tokens_seen="all"``; ``max_seq_len`` is its length bound where the declared length fields do
-    not sum to one (a multi-turn RL trajectory)."""
+    not sum to one (a multi-turn RL trajectory). ``syncs_to_external_generator`` leaves out the deferred optimizer
+    step."""
     if balancing_mode == "auto":
         raise ValueError("build_run_callbacks needs the balancing mode configure_moe_balancing resolved, got 'auto'.")
     routing = resolve_moe_routing(model)
     callbacks: list[TrainerCallback | type[TrainerCallback]] = [ParameterStatsCallback, TrainCheckWarmupCallback]
+    # A trainer that pushes its weights to a generator reads them right after the step, before a deferred one ran.
+    if not syncs_to_external_generator:
+        callbacks.insert(0, DeferredOptimizerStepCallback)
     if generate_callback is not None:
         callbacks.append(generate_callback)
 

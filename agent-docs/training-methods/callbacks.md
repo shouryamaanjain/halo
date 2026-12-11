@@ -8,6 +8,7 @@ Scripts assemble them in `configure_balancing_and_build_callbacks(...)` (`halo/e
 
 | Callback | What it does | Enable |
 |---|---|---|
+| `DeferredOptimizerStepCallback` | Launches each `AdamWBF16` step's kernels at the next step's begin, where the device would otherwise wait for the host | Always, on toolkit scripts whose trainer pushes no weights to a generator; `HALO_DEFER_OPTIMIZER_STEP=0` turns it off |
 | `ParameterStatsCallback` | Param counts, modules, dtypes at train begin | Always, on toolkit scripts |
 | `TrainCheckWarmupCallback` | Reads the module tree the next step's `model.train()` checks while the device still runs the step | Always, on toolkit scripts; `HALO_WARM_TRAIN_CHECK=0` turns it off |
 | `GenerateExamplesCallback` | Eval-time sample generations | `generate_eval_examples: true` |
@@ -20,6 +21,10 @@ Scripts assemble them in `configure_balancing_and_build_callbacks(...)` (`halo/e
 | `VariableSchedulerCallback` | Schedules a model attribute | Added by SMPO (`use_margin_schedule`) and offline GRPO (`initial_min_log_prob`) |
 | `MtpAcceptanceGate` | Fails a head fit whose held-out acceptance fell | `mtp_train_scope: head_only` with `mtp_min_acceptance_gain` set ([MTP heads](../optimization/mtp-heads.md#acceptance)) |
 | `TokenMixCheckpointCallback` | Writes the token mix's fingerprint into each checkpoint's `trainer_state.json` for the resume check | Added by `scripts/training/sft.py` on a `token_sources` run ([Pre-training](pretraining.md#training-from-datatrove-token-folders)) |
+
+### DeferredOptimizerStepCallback
+
+Hugging Face's loop steps the optimizer before `on_step_end`. There the efficiency callback and the loss read for the log wait for the device, and the host then logs, fetches the next batch and runs the next forward's preamble with nothing queued on the device. At the run's start the callback calls `defer_steps(True)` on an `AdamWBF16`, so each step builds its fused launches and sends their tables to the device but leaves the launches to `flush()` ([Deferred step](../optimization/bf16-optimizer.md#deferred-step)). It flushes at the next step's begin, after the batch fetch, whose blocking host-to-device copy would otherwise wait for the launches. It also flushes at a step's end that a save, an evaluation or the run's stop follows, at each epoch's end and at the run's end. The factory leaves it out for a trainer with `SYNCS_TO_EXTERNAL_GENERATOR`, whose weight push reads the parameters right after the step. On Muse Glimmer 30B LoRA at 1,024 × 1 on one H100, `AdamWBF16`'s three fused launches took 2.04 ms of device time before that wait (nsys, one step); in two A/B rounds a step took 0.2190 s deferred against 0.2195 s, inside the runs' spread.
 
 ### ParameterStatsCallback
 

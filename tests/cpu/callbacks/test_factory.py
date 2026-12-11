@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""The roster of :func:`halo.callbacks.factory.build_run_callbacks`: its order, the balancing callback per mode, and
-the refusal of an unresolved mode."""
+"""The roster of :func:`halo.callbacks.factory.build_run_callbacks`: its order, the balancing callback per mode, no
+deferred optimizer step for a trainer that pushes weights to a generator, and the refusal of an unresolved mode."""
 
 from types import SimpleNamespace
 
@@ -41,7 +41,7 @@ def _every_callback_args() -> SimpleNamespace:
     )
 
 
-def _roster(balancing_mode: str) -> list[str]:
+def _roster(balancing_mode: str, syncs_to_external_generator: bool = False) -> list[str]:
     callbacks = build_run_callbacks(
         _every_callback_args(),
         SimpleNamespace(logging_steps=1, gradient_accumulation_steps=1),
@@ -49,6 +49,7 @@ def _roster(balancing_mode: str) -> list[str]:
         _NO_PARALLELISM,
         balancing_mode=balancing_mode,
         generate_callback=_GenerateStandIn(),
+        syncs_to_external_generator=syncs_to_external_generator,
     )
     return [cb.__name__ if isinstance(cb, type) else type(cb).__name__ for cb in callbacks]
 
@@ -64,12 +65,19 @@ def _roster(balancing_mode: str) -> list[str]:
 )
 def test_the_roster_order(balancing_mode, balancing_callback):
     assert _roster(balancing_mode) == [
+        "DeferredOptimizerStepCallback",
         "ParameterStatsCallback",
+        "TrainCheckWarmupCallback",
         "_GenerateStandIn",
         "EfficiencyCallback",
         balancing_callback,
         "TorchProfilerCallback",
     ]
+
+
+def test_a_trainer_that_pushes_weights_to_a_generator_steps_at_once():
+    """Its weight push reads the parameters right after the step, before a deferred step would launch."""
+    assert "DeferredOptimizerStepCallback" not in _roster("none", syncs_to_external_generator=True)
 
 
 def test_an_unresolved_mode_is_refused():

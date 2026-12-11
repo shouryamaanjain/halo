@@ -49,6 +49,10 @@ The compiled FMA association of an element depends on its register, so a launch 
 
 The host bookkeeping (`state["step"]` and first-step state) still moves until `settle_step(skipped)` rolls it back, and `settle_step` drops the copy of the old state either way. With the flag unset, the step writes what a step without the flag does, bit for bit. The [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) skips this way, so it never waits for its verdict.
 
+## Deferred step
+
+`defer_steps(True)` makes each `step()` build its fused launches and copy their tables to the device as before, but leave the kernel launches to `flush()`. The launches keep the step's gradients, learning rate, seeds, clip scale and skip flag, so the weights and moments end bit-identical to a step that launched at once, and the version counters advance at the flush. Nothing may read the parameters or moments in between. The next `step()`, `state_dict()`, `load_state_dict()` and `zero_grad(set_to_none=False)` flush first, and a `zero_grad()` that drops the gradients leaves the pending launches holding them. The eager and fp32 paths step at once. [`DeferredOptimizerStepCallback`](../training-methods/callbacks.md#deferredoptimizerstepcallback) turns the deferral on for a training run (`HALO_DEFER_OPTIMIZER_STEP`, on by default).
+
 ## Benchmarks
 
 Measured on Halo 1.1.0 or earlier, except the fused launch.
@@ -151,7 +155,7 @@ torchrun --nproc_per_node=8 \
 CUDA_VISIBLE_DEVICES=0 python tests/gpu/optimizers/bench_adamw_bf16.py
 ```
 
-`test_adamw_bf16.py` covers the single-GPU claims: SR statistics (weight and `exp_avg_sq`, both paths), mixed dtypes, decay groups, state-dict round-trip, a restored AdamWBF16 and Muon rounding bit-identically to the uninterrupted run, that AdamWBF16 and Muon advance `param._version` in their step, and that after a step of AdamWBF16, Muon, FlashAdamW or torch's fused AdamW the low-precision weight cache serves the stepped weight. [Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path) lists the weight caches' own tests.
+`test_adamw_bf16.py` covers the single-GPU claims: SR statistics (weight and `exp_avg_sq`, both paths), mixed dtypes, decay groups, state-dict round-trip, a restored AdamWBF16 and Muon rounding bit-identically to the uninterrupted run, that AdamWBF16 and Muon advance `param._version` in their step, and that after a step of AdamWBF16, Muon, FlashAdamW or torch's fused AdamW the low-precision weight cache serves the stepped weight. It also checks that a deferred step ends bit-identical to one launched at once, that each read of the state launches a pending step first, and that the callback launches one before each read of the weights. [Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path) lists the weight caches' own tests.
 
 `test_bf16_optimizer_ep.py` runs full + LoRA training under EP=8 and asserts the two distributed SR claims: `exp_avg_sq` on a local expert shard tracks an fp32 reference (de-bias), and the SR-rounded weight is bit-identical across the EP replicate group.
 

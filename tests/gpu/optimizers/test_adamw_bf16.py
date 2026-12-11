@@ -1,13 +1,19 @@
 #!/usr/bin/env python
-"""AdamWBF16 with stochastic rounding: bf16 weights and states, loss near fp32 masters, mixed-dtype models."""
+"""AdamWBF16 with stochastic rounding: bf16 weights and states, loss near fp32 masters, mixed-dtype models, and a step
+whose launches wait for a later flush."""
 
 import copy
 import math
+import os
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.nn as nn
 from torch.distributed.checkpoint.state_dict import _init_optim_state
+from transformers import TrainerControl
 
+from halo.callbacks.deferred_optimizer_step import DeferredOptimizerStepCallback
 from halo.kernels.lowp.quantization import cached_fake_quant
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
@@ -575,6 +581,141 @@ def test_restore_replays_the_rounding():
     print("  PASSED: restored optimizers round as the uninterrupted run did")
 
 
+def test_a_deferred_step_matches_one_launched_inside_it():
+    """A deferred step's launches run with its own gradients, learning rate, clip scale and skip flag, so a run whose
+    rate halves after every step, whose second step is clipped and whose third is skipped by the device flag ends bit
+    for bit where the same run stepping at once does. Until the flush its weights and version counters stay put. 300
+    bf16 tensors take two launches on sm_90 and later; the fp32 one takes the eager step, which never defers."""
+    torch.manual_seed(0)
+    base = [torch.randn(shape, device="cuda").to(torch.bfloat16) for shape in [(4099,), (33, 65), (1024,), (17,)] * 75]
+    base.append(torch.randn(129, device="cuda"))
+    steps = [[torch.randn_like(t) for t in base] for _ in range(4)]
+    results = []
+    for defer in (False, True):
+        params = [nn.Parameter(t.clone()) for t in base]
+        optimizer = AdamWBF16([(f"p{i}", p) for i, p in enumerate(params)], lr=1e-2, weight_decay=0.1)
+        optimizer.defer_steps(defer)
+        for index, grads in enumerate(steps):
+            for p, g in zip(params, grads, strict=True):
+                p.grad = g.clone()
+            if index == 1:
+                optimizer.defer_grad_scale(torch.tensor(0.3, device="cuda"))
+            if index == 2:
+                optimizer.skip_next_step_if(torch.tensor(True, device="cuda"))
+            before = [p.detach().clone() for p in params[:-1]]
+            versions = [p._version for p in params[:-1]]
+            optimizer.step()
+            if index == 2:
+                optimizer.settle_step(skipped=True)
+            for group in optimizer.param_groups:
+                group["lr"] *= 0.5
+            # Hugging Face's model.zero_grad(): the deferred launches keep the gradients they read.
+            for p in params:
+                p.grad = None
+            if defer:
+                assert all(torch.equal(b, p.detach()) for b, p in zip(before, params, strict=False)), (
+                    f"step {index}: a deferred step moved a weight before its flush"
+                )
+                assert [p._version for p in params[:-1]] == versions, (
+                    f"step {index}: a deferred step advanced a version counter before its flush"
+                )
+                optimizer.flush()
+                assert all(p._version > v for p, v in zip(params, versions, strict=False)), (
+                    f"step {index}: the flush left a version counter behind"
+                )
+        moved = sum(not torch.equal(b, p.detach()) for b, p in zip(base, params, strict=True))
+        assert moved == len(base), f"only {moved} of {len(base)} parameters moved over four steps"
+        results.append(
+            [p.detach().clone() for p in params]
+            + [optimizer.state[p][key].clone() for p in params for key in ("exp_avg", "exp_avg_sq")]
+        )
+    mismatched = sum(not torch.equal(a, b) for a, b in zip(*results, strict=True))
+    assert not mismatched, f"{mismatched} weights and moments differ between the deferred and the immediate steps"
+    print(f"  {len(base)} parameters over 4 steps: deferred and immediate bit-identical")
+
+
+def _pending_step(grad: torch.Tensor) -> tuple[nn.Parameter, AdamWBF16, torch.Tensor]:
+    """A parameter whose deferred step from ``grad`` has not run, its optimizer, and the weight a step at once gives."""
+    torch.manual_seed(1)
+    init = torch.randn(4099, device="cuda", dtype=torch.bfloat16)
+    reference = nn.Parameter(init.clone())
+    reference_optimizer = AdamWBF16([("p", reference)], lr=1e-2)
+    reference.grad = grad.clone()
+    reference_optimizer.step()
+    p = nn.Parameter(init.clone())
+    optimizer = AdamWBF16([("p", p)], lr=1e-2)
+    optimizer.defer_steps(True)
+    p.grad = grad.clone()
+    optimizer.step()
+    assert torch.equal(p.detach(), init), "the deferred step moved the weight before its flush"
+    return p, optimizer, reference.detach()
+
+
+def test_reads_of_the_state_launch_a_deferred_step_first():
+    """The next step, a state dict, a state-dict load, an in-place zero_grad and turning the deferral off each launch a
+    pending step first, from the gradients it was built on. A zero_grad that drops the gradients leaves it pending."""
+    torch.manual_seed(0)
+    grad = torch.randn(4099, device="cuda", dtype=torch.bfloat16)
+    fresh = AdamWBF16([("p", nn.Parameter(torch.zeros(4099, device="cuda", dtype=torch.bfloat16)))], lr=1e-2)
+    reads = {
+        "step": lambda optimizer: optimizer.step(),
+        "state_dict": lambda optimizer: optimizer.state_dict(),
+        "load_state_dict": lambda optimizer: optimizer.load_state_dict(copy.deepcopy(fresh.state_dict())),
+        "zero_grad in place": lambda optimizer: optimizer.zero_grad(set_to_none=False),
+        "defer_steps(False)": lambda optimizer: optimizer.defer_steps(False),
+    }
+    for name, read in reads.items():
+        p, optimizer, expected = _pending_step(grad)
+        read(optimizer)
+        assert torch.equal(p.detach(), expected), f"{name} did not launch the pending step from its own gradients"
+    p, optimizer, expected = _pending_step(grad)
+    before = p.detach().clone()
+    optimizer.zero_grad(set_to_none=True)
+    assert torch.equal(p.detach(), before), "a zero_grad that drops the gradients launched the pending step"
+    optimizer.flush()
+    assert torch.equal(p.detach(), expected), "the pending step lost its gradients to zero_grad(set_to_none=True)"
+    print(f"  {', '.join(reads)} launch a pending step; zero_grad(set_to_none=True) leaves it pending")
+
+
+def test_the_callback_launches_a_deferred_step_before_its_weights_are_read():
+    """Under accelerate's wrapper the callback defers from the run's start and launches a pending step at the next
+    step's begin, at a step's end that a save, an evaluation or the stop follows, at an epoch's end and at the run's
+    end. A plain step's end leaves it pending. ``HALO_DEFER_OPTIMIZER_STEP=0`` steps at once."""
+    torch.manual_seed(0)
+    p = nn.Parameter(torch.randn(4099, device="cuda", dtype=torch.bfloat16))
+    wrapped = SimpleNamespace(optimizer=AdamWBF16([("p", p)], lr=1e-2))
+    callback = DeferredOptimizerStepCallback()
+
+    def stepped() -> torch.Tensor:
+        before = p.detach().clone()
+        p.grad = torch.randn_like(p)
+        wrapped.optimizer.step()
+        p.grad = None
+        return before
+
+    def launched(event: str, control: TrainerControl | None = None) -> bool:
+        before = stepped()
+        getattr(callback, event)(None, None, control or TrainerControl(), optimizer=wrapped)
+        return not torch.equal(before, p.detach())
+
+    with mock.patch.dict(os.environ, {"HALO_DEFER_OPTIMIZER_STEP": "1"}):
+        callback.on_train_begin(None, None, TrainerControl(), optimizer=wrapped)
+    assert not launched("on_step_end"), "a plain step's end launched the deferred step"
+    callback.on_step_begin(None, None, TrainerControl(), optimizer=wrapped)
+    assert launched("on_step_begin"), "the next step's begin left the deferred step pending"
+    for flag in ("should_save", "should_evaluate", "should_training_stop"):
+        assert launched("on_step_end", TrainerControl(**{flag: True})), f"a step's end before {flag} left it pending"
+    assert launched("on_epoch_end"), "an epoch's end left the deferred step pending"
+    assert launched("on_train_end"), "the run's end left the deferred step pending"
+    before = stepped()
+    assert not torch.equal(before, p.detach()), "after the run's end a step still deferred"
+    with mock.patch.dict(os.environ, {"HALO_DEFER_OPTIMIZER_STEP": "0"}):
+        callback.on_train_begin(None, None, TrainerControl(), optimizer=wrapped)
+    before = stepped()
+    assert not torch.equal(before, p.detach()), "HALO_DEFER_OPTIMIZER_STEP=0 still deferred the step"
+    print("  the callback defers from the run's start and launches before each read of the weights")
+
+
 @gpu_test_main(exact_world_size=1, prefix="adamw_bf16", partial_state=False)
 def run(ctx) -> dict:
     print(f"CUDA device:     {torch.cuda.get_device_name(ctx.device)}")
@@ -601,6 +742,13 @@ def run(ctx) -> dict:
     )
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
+    record_check(checks, "deferred_step_matches_immediate", test_a_deferred_step_matches_one_launched_inside_it)
+    record_check(checks, "reads_launch_a_deferred_step", test_reads_of_the_state_launch_a_deferred_step_first)
+    record_check(
+        checks,
+        "callback_launches_before_reads",
+        test_the_callback_launches_a_deferred_step_before_its_weights_are_read,
+    )
     return {"checks": checks}
 
 

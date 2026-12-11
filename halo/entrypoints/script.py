@@ -241,6 +241,7 @@ def configure_balancing_and_build_callbacks(
         balancing_mode=balancing_mode,
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
+        syncs_to_external_generator=context.trainer_cls.SYNCS_TO_EXTERNAL_GENERATOR,
     )
     if args.gradient_checkpointing_plan == "auto":
         callbacks.append(

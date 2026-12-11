@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -330,14 +331,50 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
-def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
+class _PreparedLaunch(NamedTuple):
+    """A fused launch whose tables went to the device behind the work queued before it."""
+
+    updates: list[_FusedUpdate]
+    index: Tensor
+    hparams: Tensor
+    num_programs: int
+
+
+class _DeferredStep(NamedTuple):
+    """What a deferred :meth:`AdamWBF16.step` leaves for :meth:`AdamWBF16.flush`."""
+
+    launches: list[_PreparedLaunch]
+    grad_scale: Tensor | None
+    skip: Tensor | None
+    params: list[Tensor]
+
+
+def _prepare_fused_launch(updates: Sequence[_FusedUpdate]) -> _PreparedLaunch:
+    """Non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, with their launch tables."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
     # A pageable copy would synchronize the stream at the step's head.
     index = index.pin_memory().to(device, non_blocking=True)
     hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    return _PreparedLaunch(list(updates), index, hparams, num_programs)
+
+
+def _run_fused_launch(launch: _PreparedLaunch, grad_scale: Tensor | None, skip: Tensor | None) -> None:
+    device = launch.updates[0].tensors[0].device
+    _launch_fused(
+        launch.updates,
+        launch.index,
+        launch.hparams,
+        launch.num_programs,
+        grad_scale,
+        skip,
+        _tensors_per_launch(device),
+    )
+
+
+def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
+    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
+    _run_fused_launch(_prepare_fused_launch(updates), grad_scale, skip)
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -386,6 +423,13 @@ def _eager_adam_bf16_step(
     torch.autograd.graph.increment_version(p)
 
 
+def uses_deferred_optimizer_step() -> bool:
+    """``HALO_DEFER_OPTIMIZER_STEP``, on by default: a run whose trainer pushes no weights to an external generator
+    launches each AdamWBF16 step's fused kernels at the next step's begin (``halo/callbacks/deferred_optimizer_step.py``).
+    ``0`` launches them inside the step."""
+    return env_flag("HALO_DEFER_OPTIMIZER_STEP", True)
+
+
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
     sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
@@ -412,6 +456,35 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._defers = False
+        self._deferred: _DeferredStep | None = None
+
+    def defer_steps(self, enabled: bool) -> None:
+        """Have each :meth:`step` build its fused launches, send their tables to the device and leave the launches to
+        :meth:`flush`, with the gradients, hyperparameters, clip scale and skip flag as they stand at the step. Nothing
+        may read the parameters or their moments in between; :meth:`step`, :meth:`state_dict`,
+        :meth:`load_state_dict` and an in-place :meth:`zero_grad` flush first. ``False`` flushes."""
+        if not enabled:
+            self.flush()
+        self._defers = enabled
+
+    @torch.no_grad()
+    def flush(self) -> None:
+        """Launch the fused kernels a deferred :meth:`step` left, in the order it built them."""
+        deferred, self._deferred = self._deferred, None
+        if deferred is None:
+            return
+        for launch in deferred.launches:
+            _run_fused_launch(launch, deferred.grad_scale, deferred.skip)
+        torch.autograd.graph.increment_version(deferred.params)
+
+    def state_dict(self) -> dict[str, Any]:
+        self.flush()
+        return super().state_dict()
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        self.flush()
+        super().load_state_dict(state_dict)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -422,6 +495,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        # Zeroing in place would change the gradients a deferred step reads; dropping them leaves its references.
+        if not set_to_none:
+            self.flush()
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -431,10 +507,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        # The step reads the moments a deferred one writes.
+        self.flush()
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
-        # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
+        # A full launch goes out at once, so the GPU starts on it while the host builds the rest. Deferred, its tables
+        # still go to the device now, behind the work already queued.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        prepared: list[_PreparedLaunch] = []
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -458,7 +538,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        if self._defers:
+                            prepared.append(_prepare_fused_launch(launch))
+                        else:
+                            _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -503,9 +586,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
         for launch in pending.values():
-            if launch:
+            if launch and self._defers:
+                prepared.append(_prepare_fused_launch(launch))
+            elif launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)
-        if fused_params:
+        if self._defers and fused_params:
+            self._deferred = _DeferredStep(prepared, grad_scale, skip, fused_params)
+        elif fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss
 
