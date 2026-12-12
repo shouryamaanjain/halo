@@ -349,13 +349,30 @@ def gluon_dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, of
 
 
 @gluon.jit
+def _gluon_product_b(c):
+    """``c * 0xCD9E8D57`` as uint64 from one wide multiply. Written as a 64-bit product, LLVM splits some rounds' into
+    a high and a low multiply, an instruction more each."""
+    return gl.inline_asm_elementwise(
+        "mul.wide.u32 $0, $1, 0xCD9E8D57;", "=l,r", [c], dtype=gl.uint64, is_pure=True, pack=1
+    )
+
+
+@gluon.jit
+def _gluon_product_a(c):
+    """``c * 0xD2511F53`` as uint64 from one wide multiply, as :func:`_gluon_product_b`."""
+    return gl.inline_asm_elementwise(
+        "mul.wide.u32 $0, $1, 0xD2511F53;", "=l,r", [c], dtype=gl.uint64, is_pure=True, pack=1
+    )
+
+
+@gluon.jit
 def _gluon_philox(seed, c0, c1, c2, c3):
     """:func:`_philox` in a Gluon kernel."""
     k0 = (seed & 0xFFFFFFFF).to(gl.uint32)
     k1 = ((seed >> 32) & 0xFFFFFFFF).to(gl.uint32)
     for _ in gl.static_range(10):
-        b = c2.to(gl.uint64) * 0xCD9E8D57
-        a = c0.to(gl.uint64) * 0xD2511F53
+        b = _gluon_product_b(c2)
+        a = _gluon_product_a(c0)
         c0 = (b >> 32).to(gl.uint32) ^ c1 ^ k0
         c1 = b.to(gl.uint32)
         c2 = (a >> 32).to(gl.uint32) ^ c3 ^ k1
@@ -363,6 +380,57 @@ def _gluon_philox(seed, c0, c1, c2, c3):
         k0 = k0 + 0x9E3779B9
         k1 = k1 + 0xBB67AE85
     return c0, c1, c2, c3
+
+
+@gluon.jit
+def _gluon_kept_byte(r0, r1, r2, r3, r4, r5, r6, r7, limit):
+    """Bit ``j`` set where draw ``rj`` is under ``limit`` (uint32), as int32. Each ``rj + (0 - limit)`` carries where
+    ``rj`` reaches ``limit``, and an add with carry shifts that in, from ``r7`` down: two instructions a draw where a
+    compare, a select and an or take three. One xor turns the dropped bits into kept ones, or, under a limit of 0
+    whose sums never carry, leaves none kept."""
+    negated = gl.zeros_like(r0) - limit
+    live = gl.zeros_like(r0) + gl.where(limit != 0, 255, 0).to(gl.uint32)
+    return gl.inline_asm_elementwise(
+        """
+        {
+        .reg .b32 t, b, z;
+        mov.b32 z, 0;
+        add.cc.u32 t, $8, $9;
+        addc.u32 b, z, z;
+        add.cc.u32 t, $7, $9;
+        addc.u32 b, b, b;
+        add.cc.u32 t, $6, $9;
+        addc.u32 b, b, b;
+        add.cc.u32 t, $5, $9;
+        addc.u32 b, b, b;
+        add.cc.u32 t, $4, $9;
+        addc.u32 b, b, b;
+        add.cc.u32 t, $3, $9;
+        addc.u32 b, b, b;
+        add.cc.u32 t, $2, $9;
+        addc.u32 b, b, b;
+        add.cc.u32 t, $1, $9;
+        addc.u32 b, b, b;
+        xor.b32 $0, b, $10;
+        }
+        """,
+        "=r,r,r,r,r,r,r,r,r,r,r",
+        [r0, r1, r2, r3, r4, r5, r6, r7, negated, live],
+        dtype=gl.int32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def gluon_keep_byte(seed, c0, c1, d0, d1, thread, limit):
+    """Where torch's vectorized dropout keeps the eight elements of each vector that launch thread ``thread`` takes on
+    a pass drawing from counters ``c1:c0`` and ``d1:d0``, high word first, under key ``seed`` and threshold ``limit``
+    (uint32): one int32 byte a vector, bit ``j`` for element ``j``, as :func:`dropout_keep_bits` packs it."""
+    zero = gl.zeros_like(c0)
+    r0, r1, r2, r3 = _gluon_philox(seed, c0, c1, thread, zero)
+    r4, r5, r6, r7 = _gluon_philox(seed, d0, d1, thread, zero)
+    return _gluon_kept_byte(r0, r1, r2, r3, r4, r5, r6, r7, limit)
 
 
 @gluon.jit
@@ -398,20 +466,7 @@ def gluon_dropout_words(
     c1 = (counter >> 32).to(gl.uint32) + (c0 < counter_lo).to(gl.uint32)
     d0 = c0 + 1
     d1 = c1 + (d0 < c0).to(gl.uint32)
-    zero = gl.zeros_like(c0)
-    limit = threshold.to(gl.uint32)
-    r0, r1, r2, r3 = _gluon_philox(seed, c0, c1, thread, zero)
-    r4, r5, r6, r7 = _gluon_philox(seed, d0, d1, thread, zero)
-    byte = (
-        (r0 < limit).to(gl.int32)
-        | ((r1 < limit).to(gl.int32) << 1)
-        | ((r2 < limit).to(gl.int32) << 2)
-        | ((r3 < limit).to(gl.int32) << 3)
-        | ((r4 < limit).to(gl.int32) << 4)
-        | ((r5 < limit).to(gl.int32) << 5)
-        | ((r6 < limit).to(gl.int32) << 6)
-        | ((r7 < limit).to(gl.int32) << 7)
-    )
+    byte = gluon_keep_byte(seed, c0, c1, d0, d1, thread, threshold.to(gl.uint32))
     # The bytes' bits are apart, so their sum is the word they make.
     shifts = (gl.arange(0, VECTORS, layout=gl.SliceLayout(0, LAYOUT)) * 8).to(WORD)
     return gl.sum(byte.to(WORD) << gl.expand_dims(shifts, 0), axis=1)

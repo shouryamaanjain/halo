@@ -36,6 +36,7 @@ from halo.kernels.dropout_mask import (
     dropout_word_keep,
     gluon_dropout_state,
     gluon_dropout_words,
+    gluon_keep_byte,
     stores_dropout_bits,
     supports_dropout_draw,
 )
@@ -299,6 +300,201 @@ def _dropout_down_kernel(
         part_ptr + (linear * m + rows[None, :]) * rank + ranks[:, None],
         acc * dropout_scale,
         mask=rank_ok[:, None] & row_ok[None, :],
+    )
+
+
+@gluon.jit
+def _gluon_drop_words(x, byte):
+    """``x``, 8-element bf16 vectors as ``[rows, vectors, 4]`` int32 words, with the elements whose bit of their
+    vector's ``byte`` is clear times zero, which keeps a dropped inf or NaN's NaN as torch's dropout does. The low
+    nibble times 0x10204080, or the high one times 0x01020408, puts bit ``i`` of it at bit ``8 * i + 7``; a byte
+    permute copies that bit over a half, and the half comes from ``x`` or from ``x * 0`` through the mask."""
+    spread = gl.expand_dims(byte, 2) + gl.full(x.shape, 0, gl.int32, x.type.layout)
+    return gl.inline_asm_elementwise(
+        """
+        {
+        .reg .b32 t0, t1, m, z, w;
+        and.b32 t0, $8, 15;
+        mul.lo.u32 t0, t0, 0x10204080;
+        and.b32 t1, $8, 240;
+        mul.lo.u32 t1, t1, 0x01020408;
+        mov.b32 w, 0;
+        prmt.b32 m, t0, 0, 0x9988;
+        mul.rn.bf16x2 z, $4, w;
+        lop3.b32 $0, $4, z, m, 0xE4;
+        prmt.b32 m, t0, 0, 0xBBAA;
+        mul.rn.bf16x2 z, $5, w;
+        lop3.b32 $1, $5, z, m, 0xE4;
+        prmt.b32 m, t1, 0, 0x9988;
+        mul.rn.bf16x2 z, $6, w;
+        lop3.b32 $2, $6, z, m, 0xE4;
+        prmt.b32 m, t1, 0, 0xBBAA;
+        mul.rn.bf16x2 z, $7, w;
+        lop3.b32 $3, $7, z, m, 0xE4;
+        }
+        """,
+        "=r,=r,=r,=r,r,r,r,r,r,r,r,r",
+        [x, spread],
+        dtype=gl.int32,
+        is_pure=True,
+        pack=4,
+    )
+
+
+@gluon.jit
+def _gluon_down_tile(acc, x_s, a_s, x_words, a_words, bits, row_ok, tile, start, passes, threads, seed, counter_lo,
+                     counter_hi, limit, STORE_BITS: gl.constexpr, WORDS: gl.constexpr,
+                     WORDS_SHARED: gl.constexpr):  # fmt: skip
+    """One column tile of :func:`_dropout_down_gluon_kernel`: x's and A's words loaded, x's dropped elements zeroed
+    in registers by the masks drawn there, both stored to the ring slot ``x_s``, ``a_s``, then, once every thread's
+    stores are in and the MMA before has retired, the slot's MMA issued. A vector's Philox thread is ``start`` plus
+    the vectors of the tiles before, less ``threads`` where that reaches it, which also moves its row's pass
+    ``passes`` on by one: a row wraps at most once. Drawing from that, not from per-row counters held across the loop,
+    ran faster."""
+    BLOCK_M: gl.constexpr = x_s.shape[0]
+    BLOCK_K: gl.constexpr = x_s.shape[1]
+    RANK: gl.constexpr = a_s.shape[0]
+    x = gl.load(x_words + tile * (BLOCK_K // 2))
+    a = gl.load(a_words + tile * (BLOCK_K // 2))
+    first = tile * (BLOCK_K // 8)
+    thread = start + first
+    wrapped = thread >= threads
+    thread = gl.where(wrapped, thread - threads, thread).to(gl.uint32)
+    c0 = counter_lo + ((passes + wrapped.to(gl.int32)) * 2).to(gl.uint32)
+    c1 = counter_hi + (c0 < counter_lo).to(gl.uint32)
+    d0 = c0 + 1
+    byte = gluon_keep_byte(seed, c0, c1, d0, c1 + (d0 < c0).to(gl.uint32), thread, limit)
+    dropped = gl.convert_layout(gl.reshape(_gluon_drop_words(x, byte), [BLOCK_M, BLOCK_K // 2]), WORDS)
+    x_s._reinterpret(gl.int32, [BLOCK_M, BLOCK_K // 2], WORDS_SHARED).store(dropped)
+    a_s._reinterpret(gl.int32, [RANK, BLOCK_K // 2], WORDS_SHARED).store(a)
+    if STORE_BITS:
+        gl.store(bits + first, byte.to(gl.uint8), mask=row_ok)
+    fence_async_shared()
+    acc = warpgroup_mma_wait(0, deps=[acc])
+    gl.barrier()
+    return warpgroup_mma(a_s, x_s.permute((1, 0)), acc, is_async=True)
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "m",
+        "span_tiles",
+        "linears",
+        "first_linear",
+        "dropout_scale",
+        *_DRAW_ARGS,
+        "offset1_lo",
+        "offset1_hi",
+        "offset2_lo",
+        "offset2_hi",
+    ]
+)
+def _dropout_down_gluon_kernel(
+    x_ptr,
+    a_ptr,
+    a1_ptr,
+    a2_ptr,
+    part_ptr,
+    bits_ptr,
+    bits1_ptr,
+    bits2_ptr,
+    m,
+    k,
+    rank,
+    x_row,
+    span_tiles,
+    linears,
+    first_linear,
+    dropout_scale,
+    buffer_ptr,
+    from_buffer,
+    seed_lo,
+    seed_hi,
+    offset_lo,
+    offset_hi,
+    threads,
+    threshold,
+    offset1_lo,
+    offset1_hi,
+    offset2_lo,
+    offset2_hi,
+    BLOCK_M: gl.constexpr,
+    STORE_BITS: gl.constexpr,
+):
+    """:func:`_dropout_down_kernel` on Hopper at rank 64 in bf16 on 64-column tiles, with the same sums in the same
+    order and the same bits. A thread draws whole 8-element vectors of x and zeroes their dropped elements in
+    registers, where the Triton kernel draws tiles of keep flags and interleaves them. Tiles alternate between two
+    shared slots, and a tile's MMA runs while the threads draw the next. The loop runs whole pairs of tiles and an odd
+    last tile after it, so Triton's shared-memory barrier analysis sees each slot's last MMA retired at the barrier
+    before its next stores and adds no barrier of its own: one barrier a tile. Rows past ``m`` read row ``m - 1``;
+    their sums and bits are never stored."""
+    RANK: gl.constexpr = 64
+    BLOCK_K: gl.constexpr = 64
+    WARPS: gl.constexpr = gl.num_warps()
+    VECTORS: gl.constexpr = BLOCK_K // 8
+    MMA: gl.constexpr = gl.NVMMADistributedLayout(
+        version=[3, 0], warps_per_cta=[4, WARPS // 4], instr_shape=[16, BLOCK_M // (WARPS // 4), 16]
+    )
+    # Each thread holds one vector's four words of each of its rows, then one word quad of the tile's rows.
+    VECTOR_WORDS: gl.constexpr = gl.BlockedLayout([1, 1, 4], [32 // VECTORS, VECTORS, 1], [WARPS, 1, 1], [2, 1, 0])
+    WORDS: gl.constexpr = gl.BlockedLayout([1, 4], [32 // VECTORS, VECTORS], [WARPS, 1], [1, 0])
+    WORDS_SHARED: gl.constexpr = gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=32, rank=2)
+    VECTOR: gl.constexpr = gl.SliceLayout(2, VECTOR_WORDS)
+    lin = gl.program_id(2)
+    if lin == 1:
+        a_ptr, bits_ptr, offset_lo, offset_hi = a1_ptr, bits1_ptr, offset1_lo, offset1_hi
+    elif lin == 2:
+        a_ptr, bits_ptr, offset_lo, offset_hi = a2_ptr, bits2_ptr, offset2_lo, offset2_hi
+    seed, counter = gluon_dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, offset_hi)
+    row0 = gl.program_id(0) * BLOCK_M
+    split = gl.program_id(1)
+    rows = gl.expand_dims(row0 + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, VECTOR)), 1)
+    vectors = gl.expand_dims(gl.arange(0, VECTORS, layout=gl.SliceLayout(0, VECTOR)), 0)
+    first_vector = rows * (k // 8)
+    passes = first_vector // threads
+    start = first_vector - passes * threads + vectors
+    counter_lo = (counter & 0xFFFFFFFF).to(gl.uint32)
+    counter_hi = ((counter >> 32) & 0xFFFFFFFF).to(gl.uint32)
+    words = gl.expand_dims(gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, VECTOR_WORDS))), 0)
+    x_words = (
+        x_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
+        + gl.expand_dims(gl.minimum(rows, m - 1).to(gl.int64) * (x_row // 2) + vectors * 4, 2)
+        + gl.expand_dims(words, 1)
+    )
+    a_words = (
+        a_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
+        + gl.expand_dims(gl.arange(0, RANK, layout=gl.SliceLayout(1, WORDS)) * (k // 2), 1)
+        + gl.expand_dims(gl.arange(0, BLOCK_K // 2, layout=gl.SliceLayout(0, WORDS)), 0)
+    )
+    bits = bits_ptr + rows.to(gl.int64) * (k // 8) + vectors
+    row_ok = rows < m
+    X_SHARED: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BLOCK_M, BLOCK_K], gl.bfloat16)
+    A_SHARED: gl.constexpr = gl.NVMMASharedLayout.get_default_for([RANK, BLOCK_K], gl.bfloat16)
+    x_s0 = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_M, BLOCK_K], X_SHARED)
+    x_s1 = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_M, BLOCK_K], X_SHARED)
+    a_s0 = gl.allocate_shared_memory(gl.bfloat16, [RANK, BLOCK_K], A_SHARED)
+    a_s1 = gl.allocate_shared_memory(gl.bfloat16, [RANK, BLOCK_K], A_SHARED)
+    limit = threshold.to(gl.uint32)
+    first = split * span_tiles
+    last = gl.minimum(first + span_tiles, gl.cdiv(k, BLOCK_K))
+    acc = warpgroup_mma_init(gl.zeros([RANK, BLOCK_M], gl.float32, MMA))
+    for pair in range(0, (last - first) // 2):
+        tile = first + 2 * pair
+        acc = _gluon_down_tile(acc, x_s0, a_s0, x_words, a_words, bits, row_ok, tile, start, passes, threads, seed,
+                               counter_lo, counter_hi, limit, STORE_BITS, WORDS, WORDS_SHARED)  # fmt: skip
+        acc = _gluon_down_tile(acc, x_s1, a_s1, x_words, a_words, bits, row_ok, tile + 1, start, passes, threads, seed,
+                               counter_lo, counter_hi, limit, STORE_BITS, WORDS, WORDS_SHARED)  # fmt: skip
+    if (last - first) % 2 == 1:
+        acc = _gluon_down_tile(acc, x_s0, a_s0, x_words, a_words, bits, row_ok, last - 1, start, passes, threads, seed,
+                               counter_lo, counter_hi, limit, STORE_BITS, WORDS, WORDS_SHARED)  # fmt: skip
+    acc = warpgroup_mma_wait(0, deps=[acc])
+    ranks = gl.arange(0, RANK, layout=gl.SliceLayout(1, MMA))
+    rows_out = row0 + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, MMA))
+    linear = (split * linears + first_linear + lin).to(gl.int64)
+    gl.store(
+        part_ptr + (linear * m + gl.expand_dims(rows_out, 0)) * rank + gl.expand_dims(ranks, 1),
+        acc * dropout_scale,
+        mask=gl.expand_dims(rows_out < m, 0),
     )
 
 
@@ -891,62 +1087,32 @@ def _check_group(rank: int, lora_as: Sequence[torch.Tensor], draws: Sequence[Dro
         raise ValueError(f"{name} takes adapters of one rank on draws of one rate from one generator state.")
 
 
-def _dropout_down(
-    rows: torch.Tensor,
-    lora_as: Sequence[torch.Tensor],
-    draws: Sequence[DropoutDraw],
-    scale: float = 1.0,
-    into: Sequence[torch.Tensor] | None = None,
-    bits: torch.Tensor | None = None,
-) -> Sequence[torch.Tensor]:
-    """``scale * dropout(rows) @ lora_a.T`` for each adapter of ``lora_as``, all of one rank, on its draw of ``draws``,
-    all of one rate on ``rows``' generator state, the scale taken before the one rounding; as ``[adapters, rows,
-    rank]``, or written into ``into``, one ``[rows, rank]`` view per adapter, row-major at one row stride and one
-    distance apart. ``rows`` is row-major, its rows possibly apart by more than its width. With ``bits``, ``[adapters,
-    rows, width // 8]`` uint8 of :func:`_mask_bits`, also stores each adapter's mask there as
-    :func:`dropout_keep_bits` packs it. Up to three adapters a launch, one each grid row. Raises ``ValueError`` on
-    adapters of two ranks, or draws of two rates or generator states."""
+def _gluon_down_launch(m: int, k: int, adapters: int) -> tuple[int, int] | None:
+    """Row tile and warps of :func:`_dropout_down_gluon_kernel` on a launch of the fused dropout and A product over
+    ``adapters`` adapters of an input ``m`` rows ``k`` wide that stores its masks as bits, which takes its column tile
+    and splits from :func:`_down_launch`; ``None`` where the Triton kernel runs it. Three adapters, as q, k and v's
+    launch holds, take 64-row tiles on four warps, and the rest 64-row tiles on eight warps. Under CUDA graph replay on
+    the H100 at the reference row's widths, a launch storing bits took 12% to 23% less time than the Triton kernel's
+    at 1,000 to 2,048 rows, the graph points' rows, over two runs. There four warps took 7% to 15% less time than eight
+    for three adapters and eight took 2% to 13% less than four for the rest. A launch storing none keeps the Triton
+    kernel: on these tiles it took up to 33% more time than the Triton kernel's at 4,096 rows, and on the best tile for
+    each group a layer's launches took 1% more at 4,096 rows and 2% less at 6,144 (one run)."""
+    del m, k
+    return (64, 4) if adapters == 3 else (64, 8)
+
+
+def _supports_gluon_down(rows: torch.Tensor, lora_as: Sequence[torch.Tensor], rank: int, block_k: int) -> bool:
+    """Whether :func:`_dropout_down_gluon_kernel` can run a launch of the fused forward: on Hopper, the input and each A
+    in bf16, at rank 64 on 64-column tiles that cover the columns whole, the input's rows and each A 16-byte aligned
+    and A's rows contiguous."""
     m, k = rows.shape
-    count, rank = len(lora_as), lora_as[0].shape[0]
-    _check_group(rank, lora_as, draws, "_dropout_down")
-    draw = draws[0]
-    block_m, block_k, warps, splits = _down_launch(m, k, count)
-    tiles = triton.cdiv(k, block_k)
-    span = triton.cdiv(tiles, splits)
-    splits = triton.cdiv(tiles, span)
-    part = torch.empty(splits, count, m, rank, device=rows.device, dtype=torch.float32)
-    down = into if into is not None else torch.empty(count, m, rank, device=rows.device, dtype=rows.dtype)
-    out_linear, out_row = _out_strides(down, m, rank)
-    row_tiles = triton.cdiv(m, block_m)
-    # Without bits the kernel reads none: the partial sums stand in, one buffer at one alignment.
-    planes = [part] * count if bits is None else list(bits)
-    for launched in _launches(count):
-        first = launched[0]
-        launch(
-            _dropout_down_kernel,
-            (row_tiles, splits, len(launched)),
-            rows,
-            *_launch_slots(lora_as, launched),
-            part,
-            *_launch_slots(planes, launched),
-            m,
-            k,
-            rank,
-            rows.stride(0),
-            span,
-            count,
-            first,
-            draw.scale * scale,
-            *draws[first].kernel_args(),
-            *_launch_offsets(draws, launched),
-            RANK=_rank_block(rank),
-            BLOCK_M=block_m,
-            BLOCK_K=block_k,
-            STORE_BITS=bits is not None,
-            num_warps=warps,
-        )
-    _sum_splits(part, down[0], m, rank, out_linear, out_row, 1.0)
-    return down
+    if rank != 64 or block_k != 64 or rows.dtype != torch.bfloat16 or k % block_k != 0:
+        return False
+    if torch.cuda.get_device_capability(rows.device) != (9, 0):
+        return False
+    if rows.data_ptr() % 16 != 0 or rows.stride(0) % 8 != 0 or rows.stride(1) != 1:
+        return False
+    return all(a.dtype == torch.bfloat16 and a.data_ptr() % 16 == 0 and a.stride() == (k, 1) for a in lora_as)
 
 
 def _down_launch(m: int, k: int, adapters: int) -> tuple[int, int, int, int]:
@@ -996,6 +1162,68 @@ def _out_strides(outs: Sequence[torch.Tensor], m: int, rank: int) -> tuple[int, 
             f"before; got shapes {[tuple(out.shape) for out in outs]} and strides {[out.stride() for out in outs]}."
         )
     return (next(iter(gaps)) if gaps else 0), row
+
+
+def _dropout_down(
+    rows: torch.Tensor,
+    lora_as: Sequence[torch.Tensor],
+    draws: Sequence[DropoutDraw],
+    scale: float = 1.0,
+    into: Sequence[torch.Tensor] | None = None,
+    bits: torch.Tensor | None = None,
+) -> Sequence[torch.Tensor]:
+    """``scale * dropout(rows) @ lora_a.T`` for each adapter of ``lora_as``, all of one rank, on its draw of ``draws``,
+    all of one rate on ``rows``' generator state, the scale taken before the one rounding; as ``[adapters, rows,
+    rank]``, or written into ``into``, one ``[rows, rank]`` view per adapter, row-major at one row stride and one
+    distance apart. ``rows`` is row-major, its rows possibly apart by more than its width. With ``bits``, ``[adapters,
+    rows, width // 8]`` uint8 of :func:`_mask_bits`, also stores each adapter's mask there as
+    :func:`dropout_keep_bits` packs it. Up to three adapters a launch, one each grid row. Raises ``ValueError`` on
+    adapters of two ranks, or draws of two rates or generator states."""
+    m, k = rows.shape
+    count, rank = len(lora_as), lora_as[0].shape[0]
+    _check_group(rank, lora_as, draws, "_dropout_down")
+    draw = draws[0]
+    block_m, block_k, warps, splits = _down_launch(m, k, count)
+    tiles = triton.cdiv(k, block_k)
+    span = triton.cdiv(tiles, splits)
+    splits = triton.cdiv(tiles, span)
+    part = torch.empty(splits, count, m, rank, device=rows.device, dtype=torch.float32)
+    down = into if into is not None else torch.empty(count, m, rank, device=rows.device, dtype=rows.dtype)
+    out_linear, out_row = _out_strides(down, m, rank)
+    takes_gluon = bits is not None and _supports_gluon_down(rows, lora_as, rank, block_k)
+    gluon = _gluon_down_launch(m, k, count) if takes_gluon else None
+    kernel, meta = _dropout_down_kernel, {"RANK": _rank_block(rank), "BLOCK_K": block_k}
+    if gluon is not None:
+        (block_m, warps), kernel, meta = gluon, _dropout_down_gluon_kernel, {}
+    row_tiles = triton.cdiv(m, block_m)
+    # Without bits the kernel reads none: the partial sums stand in, one buffer at one alignment.
+    planes = [part] * count if bits is None else list(bits)
+    for launched in _launches(count):
+        first = launched[0]
+        launch(
+            kernel,
+            (row_tiles, splits, len(launched)),
+            rows,
+            *_launch_slots(lora_as, launched),
+            part,
+            *_launch_slots(planes, launched),
+            m,
+            k,
+            rank,
+            rows.stride(0),
+            span,
+            count,
+            first,
+            draw.scale * scale,
+            *draws[first].kernel_args(),
+            *_launch_offsets(draws, launched),
+            **meta,
+            BLOCK_M=block_m,
+            STORE_BITS=bits is not None,
+            num_warps=warps,
+        )
+    _sum_splits(part, down[0], m, rank, out_linear, out_row, 1.0)
+    return down
 
 
 def _grad_launch(m: int, k: int, adapters: int) -> tuple[int, int, int, int]:

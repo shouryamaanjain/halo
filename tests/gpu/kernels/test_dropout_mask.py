@@ -29,6 +29,18 @@ HIGH_WORD_OFFSET = 4 * (2**32 - 3)
 # (rows, width, adapters) of backward calls the Gluon kernel takes on Hopper: the reference row's q, k and v and its gate
 # and up at its eager points' row counts, and rows ending mid-tile.
 GLUON_SHAPES = ((4096, 6656, 3), (6144, 6656, 2), (3000, 6656, 3), (2049, 6656, 2))
+# (rows, width, adapters) of forward calls the Gluon kernel takes on Hopper: the reference row's q, k and v, gate and up,
+# o and down, on rows ending mid-tile.
+# The last two: rows under one row tile at one column tile a split, and sixteen splits of which the last runs 12
+# tiles where the others run 20.
+GLUON_FORWARD_SHAPES = (
+    (1000, 6656, 3),
+    (2049, 6656, 2),
+    (1000, 4096, 1),
+    (3000, 19968, 1),
+    (40, 128, 2),
+    (1000, 19968, 1),
+)
 # Each output's partial sums over the kernels' eight splits. Added in split order, each 2**-24 rounds away in fp32 and
 # the sum rounds to 1 in bf16; added two of them first, as in reverse order, it rounds up to 1 + 2**-7.
 SPLIT_SUMS = (1.0, 2.0**-8, *[2.0**-24] * 6)
@@ -257,21 +269,150 @@ def test_a_captured_gluon_backward_replays_the_eager_masks() -> None:
         assert generator.get_offset() == after, f"seed {seed}: the replay left the generator elsewhere"
 
 
+def _gluon_forward_runs(launches) -> int:
+    return sum(call.args[0] is lora_linear._dropout_down_gluon_kernel for call in launches.call_args_list)
+
+
+def _triton_forward_runs(launches) -> int:
+    return sum(call.args[0] is lora_linear._dropout_down_kernel for call in launches.call_args_list)
+
+
+def _forward_case(rows: int, width: int, adapters: int):
+    """:func:`_rank64_case`'s input, A's and draws, the same input in a buffer 128 columns wider at column 64, where a
+    fold of a gate and up pair lays it out, and the adapter and row indices of the activations that must be NaN. Row
+    ``r`` holds an inf, a -inf or a NaN in turn at a column where adapter ``r % adapters``'s mask drops it, so that
+    adapter's activations of the row are NaN only where the kernel multiplies a dropped element by 0, as torch does."""
+    x, _, lora_as, _, draws = _rank64_case(rows, width, adapters)
+    _generator().set_offset(HIGH_WORD_OFFSET)
+    keeps = torch.stack([torch.native_dropout(x, 0.05, True)[1] for _ in range(adapters)])
+    at = torch.arange(rows, device="cuda")
+    dropped = ~keeps[at % adapters, at]
+    held = at[dropped.any(dim=1)]
+    assert len(held) >= rows // 2, f"only {len(held)} of {rows} rows drop an element"
+    values = torch.tensor([float("inf"), -float("inf"), float("nan")], device="cuda", dtype=x.dtype)
+    x[held, dropped[held].int().argmax(dim=1)] = values[held % 3]
+    padded = torch.zeros(rows, width + 128, device="cuda", dtype=x.dtype)
+    padded[:, 64 : 64 + width] = x
+    return x, padded[:, 64 : 64 + width], lora_as, draws, (held % adapters, held)
+
+
+def test_the_gluon_forward_is_the_triton_kernels(rows: int, width: int, adapters: int) -> None:
+    """A forward the Gluon kernel takes against the Triton kernel on the same column tiles and splits: the low-rank
+    activations equal bit for bit on the input alone and in a wider buffer, and so do the masks' bits where the call
+    stores them. A row's activations come out NaN for the adapter whose mask drops its inf or NaN. On Hopper a call
+    storing bits runs the Gluon kernel, once, and one storing none runs the Triton kernel, as the reference does."""
+    x, padded, lora_as, draws, nan_rows = _forward_case(rows, width, adapters)
+    for rows_in, stored in itertools.product((x, padded), (False, True)):
+        where = f"{rows}x{width}, {adapters} adapters, {'padded' if rows_in is padded else 'alone'}, bits {stored}"
+        bits = [torch.full((adapters, rows, width // 8), 7, device="cuda", dtype=torch.uint8) for _ in range(2)]
+        with mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as launches:
+            got = _dropout_down(rows_in, lora_as, draws, 2.0, bits=bits[0] if stored else None)
+        runs = int(_hopper() and stored)
+        assert _gluon_forward_runs(launches) == runs, f"{where}: the Gluon kernel ran other than {runs} times"
+        no_gluon = mock.patch.object(lora_linear, "_gluon_down_launch", lambda m, k, adapters: None)
+        with no_gluon, mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as reference:
+            want = _dropout_down(rows_in, lora_as, draws, 2.0, bits=bits[1] if stored else None)
+        assert _gluon_forward_runs(reference) == 0 < _triton_forward_runs(reference), (
+            f"{where}: the reference ran other than the Triton kernel"
+        )
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), f"{where}: the activations differ"
+        assert got[nan_rows].isnan().all(), f"{where}: a row whose mask drops an inf or NaN came out finite"
+        if stored:
+            assert torch.equal(bits[0], bits[1]), f"{where}: the stored bits differ"
+
+
+def test_the_gluon_forward_stores_torchs_masks() -> None:
+    """One, two and three adapters at rank 64 over 2,112 rows, which the Gluon kernel takes on Hopper, store as bits
+    the masks torch draws one after another, from an offset whose draws carry into Philox's high counter word; from an
+    offset a draw later the comparison fails."""
+    x = torch.randn(2112, 6656, device="cuda", dtype=torch.bfloat16)
+    shifts = torch.arange(8, device="cuda", dtype=torch.int32)
+    lora_a = torch.zeros(64, 6656, device="cuda", dtype=torch.bfloat16)
+
+    def stored(draws: list[dropout_mask.DropoutDraw]) -> list[torch.Tensor]:
+        bits = torch.empty(len(draws), 2112, 6656 // 8, device="cuda", dtype=torch.uint8)
+        _dropout_down(x, [lora_a] * len(draws), draws, bits=bits)
+        return [((plane.to(torch.int32)[..., None] >> shifts) & 1).reshape(x.shape).bool() for plane in bits]
+
+    generator = _generator()
+    for count in (1, 2, 3):
+        generator.set_offset(HIGH_WORD_OFFSET)
+        draws = [dropout_mask.draw_dropout(x, 0.5) for _ in range(count)]
+        generator.set_offset(HIGH_WORD_OFFSET)
+        masks = [torch.native_dropout(x, 0.5, True)[1] for _ in range(count)]
+        with mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as launches:
+            got = stored(draws)
+        assert _gluon_forward_runs(launches) == int(_hopper()), (
+            f"{count} adapters: the Gluon kernel ran other than once"
+        )
+        for index, (keep, want) in enumerate(zip(got, masks, strict=True)):
+            assert torch.equal(keep, want), (
+                f"{count} adapters, adapter {index}: {(keep != want).sum().item()} of {want.numel()} elements differ"
+            )
+        later = [dataclasses.replace(draw, offset=draw.offset + 4) for draw in draws]
+        assert not torch.equal(stored(later)[0], masks[0]), "a later draw stored the same mask"
+
+
+def test_a_captured_gluon_forward_replays_the_eager_masks() -> None:
+    """The Gluon forward in a captured graph reads the draw state from the graph's buffer: replayed from two generator
+    states, it stores the bits and gives the activations the eager calls give from each, and the replay leaves the
+    generator where they do."""
+    x = torch.randn(2112, 6656, device="cuda", dtype=torch.bfloat16)
+    lora_as = [(torch.randn(64, 6656, device="cuda") / 32).to(torch.bfloat16) for _ in range(2)]
+    bits = torch.empty(2, 2112, 6656 // 8, device="cuda", dtype=torch.uint8)
+    eager_bits = torch.empty_like(bits)
+
+    def forward(into: torch.Tensor) -> torch.Tensor:
+        return _dropout_down(x, lora_as, [dropout_mask.draw_dropout(x, 0.5) for _ in range(2)], 2.0, bits=into)
+
+    forward(bits)
+    buffer = torch.zeros(2, dtype=torch.int64, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as launches:
+        with torch.cuda.stream(stream), drawing_into_graph(buffer) as scope:
+            graph.capture_begin()
+            captured = forward(bits)
+            graph.capture_end()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert _gluon_forward_runs(launches) == int(_hopper()), "the captured call ran the Gluon kernel other than once"
+    generator = _generator()
+    for seed in (11, 12):
+        generator.manual_seed(seed)
+        eager = forward(eager_bits)
+        after = generator.get_offset()
+        generator.manual_seed(seed)
+        offset = fill_draw_buffer(buffer)
+        graph.replay()
+        finish_graph_draws(buffer, offset, scope.drawn)
+        assert torch.equal(bits, eager_bits), f"seed {seed}: other bits"
+        assert torch.equal(captured.view(torch.int16), eager.view(torch.int16)), f"seed {seed}: other activations"
+        assert generator.get_offset() == after, f"seed {seed}: the replay left the generator elsewhere"
+
+
 def test_the_warm_up_compiles_every_gluon_kernel_a_call_takes() -> None:
-    """After the warm-up for an input 6,656 wide at rank 64, calls of two and three adapters over 2,049 to 6,144 rows,
-    fresh and added into, compile no binary of the Gluon kernel."""
+    """After the warm-up for an input 6,656 wide at rank 64, backward calls of two and three adapters over 2,049 to
+    6,144 rows, fresh and added into, and forward calls of one to three adapters over 1,000 to 6,144 rows, storing
+    bits and not, compile no binary of either Gluon kernel."""
     device = torch.cuda.current_device()
-    lora_linear._dropout_grad_gluon_kernel.device_caches.clear()
+    kernels = (lora_linear._dropout_grad_gluon_kernel, lora_linear._dropout_down_gluon_kernel)
+    for kernel in kernels:
+        kernel.device_caches.clear()
     triton_launch._compiled.clear()
     lora_linear.warm_lora_linear_kernels(torch.device("cuda", device), torch.bfloat16, 6656, 64)
-    warm = len(lora_linear._dropout_grad_gluon_kernel.device_caches[device][0])
-    assert warm > 0 or not _hopper(), "the warm-up compiled nothing of the Gluon kernel"
+    warm = [len(kernel.device_caches[device][0]) for kernel in kernels]
+    assert min(warm) > 0 or not _hopper(), f"the warm-up compiled {warm} binaries of the Gluon kernels"
     for rows, adapters in itertools.product((2049, 3000, 6144), (2, 3)):
         x, gs, lora_as, held, draws = _rank64_case(rows, 6656, adapters)
         for into in (None, held):
             _dropout_grads(gs, lora_as, x, draws, 2.0, into)
-    compiled = len(lora_linear._dropout_grad_gluon_kernel.device_caches[device][0]) - warm
-    assert compiled == 0, f"{compiled} binaries of the Gluon kernel compiled after the warm-up"
+    for rows, adapters in itertools.product((1000, 2049, 6144), (1, 2, 3)):
+        x, _, lora_as, _, draws = _rank64_case(rows, 6656, adapters)
+        for bits in (None, torch.empty(adapters, rows, 6656 // 8, device="cuda", dtype=torch.uint8)):
+            _dropout_down(x, lora_as, draws, 2.0, bits=bits)
+    compiled = [len(kernel.device_caches[device][0]) - count for kernel, count in zip(kernels, warm, strict=True)]
+    assert compiled == [0, 0], f"{compiled} binaries of the Gluon backward and forward compiled after the warm-up"
 
 
 def _in_split_order(values) -> torch.Tensor:
@@ -451,6 +592,14 @@ def run(ctx) -> dict:
         )
     record_check(checks, "gluon_backward_torchs_masks", test_the_gluon_backward_draws_torchs_masks)
     record_check(checks, "gluon_captured_graph", test_a_captured_gluon_backward_replays_the_eager_masks)
+    for rows, width, adapters in GLUON_FORWARD_SHAPES:
+        record_check(
+            checks,
+            f"gluon_forward_is_triton[{rows}x{width}, {adapters} adapters]",
+            lambda r=rows, w=width, a=adapters: test_the_gluon_forward_is_the_triton_kernels(r, w, a),
+        )
+    record_check(checks, "gluon_forward_torchs_masks", test_the_gluon_forward_stores_torchs_masks)
+    record_check(checks, "gluon_forward_captured_graph", test_a_captured_gluon_forward_replays_the_eager_masks)
     record_check(checks, "gluon_kernel_warm", test_the_warm_up_compiles_every_gluon_kernel_a_call_takes)
     record_check(checks, "split_sums_in_split_order", test_split_sums_add_in_split_order)
     record_check(checks, "no_draw", test_no_draw_where_torch_runs_another_kernel)
