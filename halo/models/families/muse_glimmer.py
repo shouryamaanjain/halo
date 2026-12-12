@@ -522,7 +522,9 @@ def _decoder_layer_forward(
     )
     attention_kwargs = {"position_ids": position_ids, **kwargs}
     folded = _attention_folded_input(self.self_attn, hidden_states, position_embeddings, attention_kwargs)
-    normed = sandwich_norm(hidden_states, norm.weight, norm.eps, folded)
+    # The norm passes its input on to the residual add after the attention, so its backward sums the input's two
+    # gradients.
+    normed, hidden_states = sandwich_norm(hidden_states, norm.weight, norm.eps, folded, passes_input=True)
     modules = _stash_modules(self, normed, position_embeddings, attention_kwargs)
     count = 0
     if not known and cache is None:

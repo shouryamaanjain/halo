@@ -860,6 +860,37 @@ def test_the_norm_writes_into_a_wider_buffer():
         raise AssertionError(f"the norm wrote into a buffer of shape {tuple(bad.shape)} at strides {bad.stride()}")
 
 
+def test_the_norm_passing_its_input_sums_both_gradients():
+    """A sandwich norm that passes its input on hands on the input's own memory, and its backward sums the gradient of
+    what it passed into the input's gradient bit for bit as autograd adds a norm's gradient and the input's own, written
+    alone or into a wider buffer. Without the passed gradient the input's would differ."""
+    generator = torch.Generator(device="cuda").manual_seed(9)
+    x, cotangent, passed = (
+        torch.randn(2, 48, 136, generator=generator, device="cuda").to(torch.bfloat16) for _ in range(3)
+    )
+    weight = (torch.randn(136, generator=generator, device="cuda") / 4).to(torch.bfloat16)
+    for wide in (False, True):
+        buffers = [torch.empty(2, 48, 136 + 24, device="cuda", dtype=torch.bfloat16)[..., :136] for _ in range(2)]
+        inputs, reference = (x.detach().clone().requires_grad_() for _ in range(2))
+        grad = cotangent
+        if wide:
+            # Laid out as the projections after the norm read a wider buffer.
+            grad = torch.zeros(2, 48, 136 + 40, device="cuda", dtype=torch.bfloat16)[..., 16:152]
+            grad.copy_(cotangent)
+        normed, handed_on = sandwich_norm.sandwich_norm(
+            inputs, weight, 1e-6, buffers[0] if wide else None, passes_input=True
+        )
+        assert handed_on.data_ptr() == inputs.data_ptr() and torch.equal(handed_on, x), "the norm passed on a copy"
+        torch.autograd.backward((normed, handed_on), (grad, passed))
+        want = sandwich_norm.sandwich_norm(reference, weight, 1e-6, buffers[1] if wide else None)
+        torch.autograd.backward((want, reference), (grad, passed))
+        assert torch.equal(normed, want), f"wide={wide}: the norm differs passing its input on"
+        assert torch.equal(inputs.grad, reference.grad), f"wide={wide}: the input's summed gradient differs"
+        alone = x.detach().clone().requires_grad_()
+        sandwich_norm.sandwich_norm(alone, weight, 1e-6).backward(cotangent)
+        assert not torch.equal(alone.grad, inputs.grad), "the passed gradient changed nothing: the check is blind"
+
+
 def test_the_next_norm_writes_into_a_wider_buffer():
     """The next norm of a sandwich residual written into a view of a wider buffer equals it written alone bit for bit,
     and so do the gradients, the next norm's taken as laid out in a wider buffer too."""
@@ -969,6 +1000,7 @@ def run(ctx) -> dict:
     record_check(checks, "fold_relays_in_address_order", test_the_fold_relays_every_frozen_weight_in_address_order)
     record_check(checks, "relay_refusals", test_the_relay_refuses_a_weight_twice_or_a_trainable_one)
     record_check(checks, "fold_b_copies", test_the_fold_copies_each_b_beside_its_weight)
+    record_check(checks, "norm_passing_input_sums_gradients", test_the_norm_passing_its_input_sums_both_gradients)
     record_check(checks, "norm_into_wider_buffer", test_the_norm_writes_into_a_wider_buffer)
     record_check(checks, "next_norm_into_wider_buffer", test_the_next_norm_writes_into_a_wider_buffer)
     record_check(checks, "sigmoid_gate_into_wider_buffer", test_the_sigmoid_gate_writes_into_a_wider_buffer)
