@@ -64,7 +64,14 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.layer_graphs import build_graphed_forward
-from halo.models.parked_weights import is_parked, lookup_rows, park_weights, restore_weights, uses_weight_parking
+from halo.models.parked_weights import (
+    is_parked,
+    lookup_rows,
+    park_row_map,
+    park_weights,
+    restore_weights,
+    uses_weight_parking,
+)
 from halo.models.recompute_stash import (
     plan_stash,
     stash_output,
@@ -97,6 +104,13 @@ _GLU_ATTR = "_halo_glu_combine"
 # On a MuseGlimmerModel: whether its vision modules are parked; ``False`` once they came back, never to park again.
 # A parked input embedding stays parked: every call reads it.
 _PARKED_ATTR = "_halo_vision_parked"
+# On a parked MuseGlimmerTextNormedEmbedding: its normed rows, parked too, with the weight's address and the norm's eps
+# they were made for.
+_NORMED_ATTR = "_halo_normed_rows"
+# torch reduces each row of the weightless norm in one warp wherever a call holds 16 rows or more, so each row rounds
+# alike in any such call and in the normed rows' chunks of 4,096 (both checked as the rows are made).
+_NORMED_MIN_TOKENS = 16
+_NORMED_CHUNK_ROWS = 4096
 _FOLDED_ATTR = "_halo_lora_folded"
 # The caching allocator serves requests of up to this many bytes from its small pool, apart from the memory of the
 # large weights the fold packs, so the fold leaves weights this small where they are.
@@ -864,12 +878,70 @@ def _park_frozen_weights(composite: nn.Module) -> None:
     vision = _vision_parameters(model)
     park_weights(composite, [*vision, *_input_embedding_weights(model)])
     model.__dict__[_PARKED_ATTR] = any(is_parked(p) for p in vision)
+    _park_normed_rows(model.get_input_embeddings())
+
+
+def _takes_normed_rows(embedding: nn.Module) -> bool:
+    """Whether ``embedding`` is upstream's normed embedding over a parked weight, its norm the hook-free weightless
+    ``MuseGlimmerRMSNorm``, so each token's normed row is a function of the weight's row alone."""
+    norm = getattr(embedding, "embed_norm", None)
+    return (
+        type(embedding) is glimmer.MuseGlimmerTextNormedEmbedding
+        and embedding.max_norm is None
+        and is_parked(embedding.weight)
+        and type(norm) is glimmer.MuseGlimmerRMSNorm
+        and not norm.with_scale
+        and not _has_hooks(norm)
+        and not _has_global_hooks()
+    )
+
+
+def _park_normed_rows(embedding: nn.Module) -> None:
+    """Park the normed rows of a parked normed embedding with Halo's kernels on, so a call of 16 tokens or more reads
+    each token's normed row and runs no norm: seven launches fewer at the head of each step, whose host time the step
+    waits on. Each row is made in a chunk of 4,096 rows by the norm itself; a check that some rows read back as a call
+    of 16, 1,000 and 4,133 tokens normalizes them leaves the rows unused where any differs by a bit. The peak memory
+    statistics restart after, as parking's do."""
+    if not uses_muse_glimmer_kernels() or not _takes_normed_rows(embedding):
+        return
+    weight, norm = embedding.weight, embedding.embed_norm
+    rows = park_row_map(weight, norm, _NORMED_CHUNK_ROWS)
+    generator = torch.Generator(device=weight.device).manual_seed(0)
+    differs = None
+    for tokens in (_NORMED_MIN_TOKENS, 1000, _NORMED_CHUNK_ROWS + 37):
+        ids = torch.randint(weight.shape[0], (1, tokens), device=weight.device, generator=generator)
+        with torch.no_grad():
+            if differs is None and not torch.equal(lookup_rows(rows, ids), norm(lookup_rows(weight, ids))):
+                differs = tokens
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    if differs is not None:
+        if is_global_main_process():
+            logger.warning(f"The normed embedding rows differ from the norm's own on {differs} tokens: unused.")
+        return
+    embedding.__dict__[_NORMED_ATTR] = (rows, weight.data_ptr(), norm.eps)
+    if is_global_main_process():
+        logger.info(
+            f"Parked the input embedding's normed rows ({rows.nbytes / 2**30:.2f} GiB) in pinned host memory: a call of "
+            f"{_NORMED_MIN_TOKENS} tokens or more reads them and runs no norm."
+        )
 
 
 def _normed_embedding_forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-    """Upstream's, reading each distinct token's row of a parked weight from the host once."""
+    """Upstream's, reading each distinct token's row of a parked weight from the host once: its normed row (see
+    :func:`_park_normed_rows`) for a call of 16 tokens or more, while the weight and the norm are those it was made
+    for."""
     if not is_parked(self.weight) or self.max_norm is not None:
         return UPSTREAM_NORMED_EMBEDDING_FORWARD(self, input_ids)
+    normed = self.__dict__.get(_NORMED_ATTR)
+    if (
+        normed is not None
+        and uses_muse_glimmer_kernels()
+        and input_ids.numel() >= _NORMED_MIN_TOKENS
+        and normed[1:] == (self.weight.data_ptr(), self.embed_norm.eps)
+        and _takes_normed_rows(self)
+    ):
+        return lookup_rows(normed[0], input_ids)
     return self.embed_norm(lookup_rows(self.weight, input_ids))
 
 

@@ -4,7 +4,8 @@ forward and its gradients, a clone, a concatenation, a copy to the host and the 
 its restart of the stash's measurement and the layer graphs' count. Muse Glimmer's frozen vision weights and input
 embedding parked by a text row's training forward, its losses and gradients unchanged, the vision weights brought back
 by an image row for good while the embedding stays, the embedding reading each distinct token's row once, and both kept
-on the device across ranks, with the knob off, outside a training forward and while trained."""
+on the device across ranks, with the knob off, outside a training forward and while trained. The embedding's normed
+rows read in place of its norm, bit for bit."""
 
 import copy
 import os
@@ -15,7 +16,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 
-from halo.models import layer_graphs, recompute_stash
+from halo.models import layer_graphs, parked_weights, recompute_stash
 from halo.models.families import muse_glimmer as family
 from halo.models.parked_weights import is_parked, park_weights, restore_weights
 from tests.common.composite_rows import composite_model_and_rows
@@ -198,6 +199,48 @@ def test_a_parked_embedding_reads_each_distinct_row_once() -> None:
     assert read == [ids.unique().numel()] and read[0] < ids.numel(), read
 
 
+def test_a_parked_normed_embedding_reads_its_normed_rows() -> None:
+    """Glimmer's input embedding, parked with its normed rows, runs no norm on a call of 16 tokens or more and returns
+    what it returned on the device, bit for bit, the rows of the last, overlapping chunk too; a shorter call or one
+    whose norm has a hook runs the norm. Rows that differ from the norm's own by a bit stay unused."""
+    torch.manual_seed(0)
+    embedding = glimmer.MuseGlimmerTextNormedEmbedding(5000, WIDTH, padding_idx=0).to("cuda", torch.bfloat16)
+    embedding.requires_grad_(False)
+    calls = {(1, 15): [15], (1, 16): [], (2, 300): [], (1, 4133): []}
+    ids = {shape: torch.randint(5000, shape, device="cuda") for shape in calls}
+    ids[(1, 16)][0, :8] = torch.arange(4992, 5000, device="cuda")
+    want = {shape: embedding(tokens) for shape, tokens in ids.items()}
+    twin = copy.deepcopy(embedding)
+    park_weights(embedding, [embedding.weight])
+    with mock.patch.dict(os.environ, {"HALO_MUSE_GLIMMER_KERNELS": "1"}):
+        family._park_normed_rows(embedding)
+    assert family._NORMED_ATTR in embedding.__dict__
+    norm_forward, ran = glimmer.MuseGlimmerRMSNorm.forward, []
+
+    def counting(self, hidden_states):
+        ran.append(hidden_states.shape[:-1].numel())
+        return norm_forward(self, hidden_states)
+
+    with mock.patch.object(glimmer.MuseGlimmerRMSNorm, "forward", counting):
+        for shape, tokens in ids.items():
+            ran.clear()
+            assert torch.equal(embedding(tokens), want[shape]), shape
+            assert ran == calls[shape], (shape, ran)
+        handle = embedding.embed_norm.register_forward_hook(lambda *args: None)
+        ran.clear()
+        assert torch.equal(embedding(ids[(2, 300)]), want[(2, 300)]) and ran == [600], ran
+        handle.remove()
+    park_weights(twin, [twin.weight])
+    row_map = parked_weights.park_row_map
+
+    def off_by_a_bit(weight, transform, chunk_rows):
+        return row_map(weight, lambda rows: transform(rows) * 1.01, chunk_rows)
+
+    with mock.patch.object(family, "park_row_map", off_by_a_bit):
+        family._park_normed_rows(twin)
+    assert family._NORMED_ATTR not in twin.__dict__, "rows that differ from the norm's were taken"
+
+
 @gpu_test_main(exact_world_size=1, prefix="parked_weights", partial_state=False)
 def run(ctx) -> dict:
     family.apply_muse_glimmer_patches()
@@ -206,6 +249,7 @@ def run(ctx) -> dict:
     record_check(checks, "restore_restarts_counts", test_a_restore_restarts_the_stash_and_graph_counts)
     record_check(checks, "glimmer_parks_frozen_through_text", test_glimmer_parks_its_frozen_weights_through_text_rows)
     record_check(checks, "parked_embedding_distinct_rows", test_a_parked_embedding_reads_each_distinct_row_once)
+    record_check(checks, "parked_normed_embedding_rows", test_a_parked_normed_embedding_reads_its_normed_rows)
     record_check(
         checks,
         "glimmer_parks_only_frozen_single_rank_training",

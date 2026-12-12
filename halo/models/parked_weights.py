@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -58,6 +58,32 @@ def lookup_rows(weight: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
         return F.embedding(indices, weight)
     distinct, inverse = torch.unique(indices, return_inverse=True)
     return F.embedding(distinct, weight)[inverse]
+
+
+@torch.no_grad()
+def park_row_map(
+    weight: torch.Tensor, transform: Callable[[torch.Tensor], torch.Tensor], chunk_rows: int
+) -> torch.Tensor:
+    """``transform`` of ``weight``'s rows, in pinned host memory that the GPU reads in place, as a CUDA tensor that
+    :func:`lookup_rows` reads as it reads a parked weight. Each chunk ``transform`` takes holds ``chunk_rows`` rows,
+    the last one ending at the last row and so overlapping the one before, or every row where there are fewer; it must
+    hand back rows of the chunk's shape and dtype."""
+    rows = weight.shape[0]
+    height = min(chunk_rows, rows)
+    host = torch.empty(weight.nbytes, dtype=torch.uint8, pin_memory=True)
+    table = host.view(weight.dtype).view(weight.shape)
+    starts = [*range(0, rows - height, height), rows - height]
+    for start in starts:
+        chunk = transform(weight[start : start + height])
+        if chunk.shape != (height, *weight.shape[1:]) or chunk.dtype != weight.dtype:
+            raise ValueError(
+                f"a row map hands back rows of its chunk's shape and dtype: got {chunk.dtype} {tuple(chunk.shape)} "
+                f"for {weight.dtype} rows of shape {(height, *weight.shape[1:])}"
+            )
+        table[start : start + height].copy_(chunk)
+    mapped = torch.as_tensor(_HostBytes(host), device=weight.device).view(weight.dtype).view(weight.shape)
+    mapped.__dict__[_HOST_ATTR] = host
+    return mapped
 
 
 def _parkable(root: nn.Module, parameters: Sequence[nn.Parameter]) -> list[nn.Parameter]:
