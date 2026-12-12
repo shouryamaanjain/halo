@@ -15,6 +15,8 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 
 from halo.env import env_flag
 
@@ -328,3 +330,88 @@ def dropout_word_keep(words_ptr, rows, row_ok, words_per_row, BLOCK_N: tl.conste
     whose element type is that word."""
     word = tl.load(words_ptr + rows.to(tl.int64) * words_per_row + tl.program_id(0), mask=row_ok, other=0)
     return ((word[:, None] >> tl.arange(0, BLOCK_N).to(word.dtype)[None, :]) & 1) != 0
+
+
+@gluon.jit
+def _gluon_word_pair(lo, hi):
+    return (hi.to(gl.uint32).to(gl.uint64) << 32) | lo.to(gl.uint32).to(gl.uint64)
+
+
+@gluon.jit
+def gluon_dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, offset_hi):
+    """:func:`dropout_state` in a Gluon kernel."""
+    seed = _gluon_word_pair(seed_lo, seed_hi)
+    offset = _gluon_word_pair(offset_lo, offset_hi)
+    if from_buffer != 0:
+        seed = gl.load(buffer_ptr).to(gl.uint64, bitcast=True)
+        offset += gl.load(buffer_ptr + 1).to(gl.uint64, bitcast=True)
+    return seed, offset >> 2
+
+
+@gluon.jit
+def _gluon_philox(seed, c0, c1, c2, c3):
+    """:func:`_philox` in a Gluon kernel."""
+    k0 = (seed & 0xFFFFFFFF).to(gl.uint32)
+    k1 = ((seed >> 32) & 0xFFFFFFFF).to(gl.uint32)
+    for _ in gl.static_range(10):
+        b = c2.to(gl.uint64) * 0xCD9E8D57
+        a = c0.to(gl.uint64) * 0xD2511F53
+        c0 = (b >> 32).to(gl.uint32) ^ c1 ^ k0
+        c1 = b.to(gl.uint32)
+        c2 = (a >> 32).to(gl.uint32) ^ c3 ^ k1
+        c3 = a.to(gl.uint32)
+        k0 = k0 + 0x9E3779B9
+        k1 = k1 + 0xBB67AE85
+    return c0, c1, c2, c3
+
+
+@gluon.jit
+def gluon_dropout_words(
+    row0,
+    width,
+    word_index,
+    threads,
+    seed,
+    counter,
+    threshold,
+    ROWS: gl.constexpr,
+    WORD_BITS: gl.constexpr,
+    LAYOUT: gl.constexpr,
+):
+    """Where torch's vectorized dropout keeps elements ``[word_index * WORD_BITS, ...)`` of rows ``row0`` to
+    ``row0 + ROWS`` of a contiguous tensor ``width`` wide, as the words :func:`dropout_keep_bits` stores for them, bit
+    ``b`` for element ``b`` of the word's span: ``[ROWS]`` int32 or int64 words in ``gl.SliceLayout(1, LAYOUT)``, a 2-D
+    layout over ``[ROWS, WORD_BITS // 8]`` vectors. The flags come as :func:`_keeps` draws them."""
+    VECTORS: gl.constexpr = WORD_BITS // 8
+    WORD: gl.constexpr = gl.int64 if WORD_BITS == 64 else gl.int32
+    rows = row0 + gl.arange(0, ROWS, layout=gl.SliceLayout(1, LAYOUT))
+    first = rows * (width // 8)
+    passes = first // threads
+    thread0 = first - passes * threads
+    vectors = word_index * VECTORS + gl.arange(0, VECTORS, layout=gl.SliceLayout(0, LAYOUT))
+    thread = gl.expand_dims(thread0, 1) + gl.expand_dims(vectors, 0)
+    wrapped = thread >= threads
+    thread = gl.where(wrapped, thread - threads, thread).to(gl.uint32)
+    step = ((gl.expand_dims(passes, 1) + wrapped.to(gl.int32)) * 2).to(gl.uint32)
+    counter_lo = (counter & 0xFFFFFFFF).to(gl.uint32)
+    c0 = counter_lo + step
+    c1 = (counter >> 32).to(gl.uint32) + (c0 < counter_lo).to(gl.uint32)
+    d0 = c0 + 1
+    d1 = c1 + (d0 < c0).to(gl.uint32)
+    zero = gl.zeros_like(c0)
+    limit = threshold.to(gl.uint32)
+    r0, r1, r2, r3 = _gluon_philox(seed, c0, c1, thread, zero)
+    r4, r5, r6, r7 = _gluon_philox(seed, d0, d1, thread, zero)
+    byte = (
+        (r0 < limit).to(gl.int32)
+        | ((r1 < limit).to(gl.int32) << 1)
+        | ((r2 < limit).to(gl.int32) << 2)
+        | ((r3 < limit).to(gl.int32) << 3)
+        | ((r4 < limit).to(gl.int32) << 4)
+        | ((r5 < limit).to(gl.int32) << 5)
+        | ((r6 < limit).to(gl.int32) << 6)
+        | ((r7 < limit).to(gl.int32) << 7)
+    )
+    # The bytes' bits are apart, so their sum is the word they make.
+    shifts = (gl.arange(0, VECTORS, layout=gl.SliceLayout(0, LAYOUT)) * 8).to(WORD)
+    return gl.sum(byte.to(WORD) << gl.expand_dims(shifts, 0), axis=1)

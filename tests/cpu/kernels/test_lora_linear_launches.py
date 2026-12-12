@@ -10,20 +10,27 @@ from halo.kernels import lora_linear
 # The reference row's input widths, 6,656 to q, k, v, gate and up, 4,096 to o and 19,968 to down, and the tiny
 # model's.
 _WIDTHS = (128, 256, 4096, 6656, 19968)
-_LAUNCHES = (lora_linear._grad_launch, lora_linear._down_launch)
+_LAUNCHES = (lora_linear._grad_launch, lora_linear._down_launch, lora_linear._gluon_launch)
+
+
+def _tiles(pick, m: int, k: int, adapters: int):
+    """A launch's row tile, column tile and warps, or the Gluon kernel's column tile, warps and ring depth."""
+    picked = pick(m, k, adapters)
+    return None if picked is None else picked[:3]
 
 
 @pytest.mark.parametrize("adapters", (1, 2, 3))
 @pytest.mark.parametrize("k", _WIDTHS)
 def test_the_warm_up_takes_every_tile_a_launch_takes(k: int, adapters: int) -> None:
     """The warm-up launches 16 rows once as itself and once past each of ``_TILE_ROW_BOUNDS``; on 1 to 32,768 rows
-    every launch's row tile, column tile and warps are among those, so no launch compiles after it."""
+    every launch's row tile, column tile and warps, and the Gluon kernel's column tile, warps and ring depth, are among
+    those, so no launch compiles after it."""
     warmed = set()
     for rows in (None, *(bound + 1 for bound in lora_linear._TILE_ROW_BOUNDS)):
         with lora_linear._picking_tiles_for(rows):
-            warmed.update((pick, pick(16, k, adapters)[:3]) for pick in _LAUNCHES)
+            warmed.update((pick, _tiles(pick, 16, k, adapters)) for pick in _LAUNCHES)
     for m, pick in itertools.product(range(1, 32769), _LAUNCHES):
-        assert (pick, pick(m, k, adapters)[:3]) in warmed, (pick.__name__, m, k, adapters)
+        assert (pick, _tiles(pick, m, k, adapters)) in warmed, (pick.__name__, m, k, adapters)
 
 
 @pytest.mark.parametrize("k", (*_WIDTHS, 4097, 16384, 16385))
