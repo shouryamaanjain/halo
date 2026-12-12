@@ -193,8 +193,12 @@ def test_split_sums_add_in_split_order() -> None:
     want = _in_split_order(SPLIT_SUMS)
     assert want != _in_split_order(reversed(SPLIT_SUMS)), "the partial sums round alike in reverse order"
     rank, k = 16, 1000
-    # The forward splits the columns in eight, the backward the rows in eight pinned below: 64 rows each.
-    span = lora_linear._DOWN_BLOCK_K * triton.cdiv(triton.cdiv(k, lora_linear._DOWN_BLOCK_K), lora_linear._DOWN_SPLITS)
+    # The forward splits the columns in eight at this shape on 64-column tiles, the backward the rows in eight pinned
+    # below: 64 rows each.
+    for count in (1, 2, 3):
+        _, block_k, _, splits = lora_linear._down_launch(300, k, count)
+        assert (block_k, splits) == (64, len(SPLIT_SUMS)), "the forward splits this shape other than in eight"
+    span = 64 * triton.cdiv(triton.cdiv(k, 64), len(SPLIT_SUMS))
     rows, draw = _one_kept_element_a_split((300, k), 0, span, 0.5)
     grad_rows, grad_draw = _one_kept_element_a_split((8 * 64, k), 1, 64, 0.5)
     real = lora_linear._grad_launch

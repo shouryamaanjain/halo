@@ -6,7 +6,9 @@ computes only what its backward reads, and given its low-rank activation too, a 
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import contextlib
+import itertools
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -29,11 +31,11 @@ from halo.kernels.dropout_mask import (
 from halo.kernels.projection_gemm import folds_lora_at, projection_product
 from halo.kernels.triton_launch import launch
 
-# Tiles of the fused dropout and A product. Its column tile and split count set the order its sums run in, so they
-# are fixed: every call on a shape rounds alike, whichever passes run it.
-_DOWN_BLOCK_M = 64
-_DOWN_BLOCK_K = 64
-_DOWN_SPLITS = 8
+# The row counts past which a launch of the fused backward or the fused dropout and A product takes other tiles; the
+# warm-up compiles each range's.
+_TILE_ROW_BOUNDS = (1024, 2048)
+# The row count whose tiles _grad_launch picks in place of a call's own, set only while the warm-up compiles them.
+_tile_rows: int | None = None
 # The largest adapter rank the fused kernels hold in registers.
 _MAX_FUSED_RANK = 128
 # Elements of the splits' partial sums each program of _sum_splits_kernel adds.
@@ -592,13 +594,14 @@ def _dropout_down(
     count, rank = len(lora_as), lora_as[0].shape[0]
     _check_group(rank, lora_as, draws, "_dropout_down")
     draw = draws[0]
-    tiles = triton.cdiv(k, _DOWN_BLOCK_K)
-    span = triton.cdiv(tiles, _DOWN_SPLITS)
+    block_m, block_k, warps, splits = _down_launch(m, k, count)
+    tiles = triton.cdiv(k, block_k)
+    span = triton.cdiv(tiles, splits)
     splits = triton.cdiv(tiles, span)
     part = torch.empty(splits, count, m, rank, device=rows.device, dtype=torch.float32)
     down = into if into is not None else torch.empty(count, m, rank, device=rows.device, dtype=rows.dtype)
     out_linear, out_row = _out_strides(down, m, rank)
-    row_tiles = triton.cdiv(m, _DOWN_BLOCK_M)
+    row_tiles = triton.cdiv(m, block_m)
     # Without bits the kernel reads none: the partial sums stand in, one buffer at one alignment.
     planes = [part] * count if bits is None else list(bits)
     for launched in _launches(count):
@@ -621,13 +624,42 @@ def _dropout_down(
             *draws[first].kernel_args(),
             *_launch_offsets(draws, launched),
             RANK=_rank_block(rank),
-            BLOCK_M=_DOWN_BLOCK_M,
-            BLOCK_K=_DOWN_BLOCK_K,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
             STORE_BITS=bits is not None,
-            num_warps=8,
+            num_warps=warps,
         )
     _sum_splits(part, down[0], m, rank, out_linear, out_row, 1.0)
     return down
+
+
+def _down_launch(m: int, k: int, adapters: int) -> tuple[int, int, int, int]:
+    """Row tile, column tile, warps and column splits of a launch of the fused dropout and A product over ``adapters``
+    adapters of an input ``m`` rows ``k`` wide. The column tile and split count set the order its sums run in, so they
+    follow from the input's shape alone: every call on a shape rounds alike, whichever passes run it and however many
+    adapters share its launch. Every launch takes 64-column tiles. An input up to 4,096 wide, as the attention's output
+    projection's is, splits eight times up to 2,048 rows and four times above; one up to 16,384 wide, as the 6,656-wide
+    input to q, k, v, gate and up is, eight times up to 1,024 rows and four times above; a wider one, as the MLP's down
+    projection's is, sixteen times up to 1,024 rows and eight times above. A launch of one adapter up to 4,096 wide
+    takes 32-row tiles on four warps, and so do one of one adapter over 16,384 wide and one of two adapters up to 2,048
+    rows; the rest take 64-row tiles on eight warps. On an H100 at the reference row's widths over 1,024 to 6,144 rows,
+    among tiles 32 to 128 rows or columns on four or eight warps and 2 to 16 splits, each config is the fastest a call
+    or within 1% of it, measured as :func:`_grad_launch`'s were. Against 64 x 64 tiles on eight warps split eight
+    times, the output projection's launches took 3% to 10% less time a call, gate and up's 6% less at 1,024 rows and 2%
+    to 3% less at 2,048 and 4,096, and the down projection's 17% less at 1,024 rows and 2% less at 2,048; over 1,024
+    rows eight splits of the 6,656-wide input fell outside the six fastest configs. The tiles are those of
+    ``_tile_rows`` rows where the warm-up sets it."""
+    rows = m if _tile_rows is None else _tile_rows
+    if k <= 4096:
+        splits = 8 if m <= 2048 else 4
+    elif k <= 16384:
+        splits = 8 if m <= 1024 else 4
+    else:
+        splits = 16 if m <= 1024 else 8
+    if adapters == 1 and k <= 4096:
+        return 32, 64, 4, splits
+    narrow = rows <= 2048 and (adapters == 2 or (adapters == 1 and k > 16384))
+    return (32, 64, 4, splits) if narrow else (64, 64, 8, splits)
 
 
 def _out_strides(outs: Sequence[torch.Tensor], m: int, rank: int) -> tuple[int, int]:
@@ -650,27 +682,47 @@ def _out_strides(outs: Sequence[torch.Tensor], m: int, rank: int) -> tuple[int, 
     return (next(iter(gaps)) if gaps else 0), row
 
 
-def _grad_splits(m: int, k: int) -> int:
-    """Row splits of the fused backward, the fastest of 1 to 16 on an H100 at the reference row's input widths, 4,096,
-    6,656 and 19,968, over 1,024 to 8,192 rows: four on a narrow input, two on a short batch or a wide input under
-    4,096 rows, five otherwise."""
-    if k <= 4096:
-        return 4
-    return 2 if m <= 1024 or (k > 16384 and m < 4096) else 5
-
-
 def _grad_launch(m: int, k: int, adapters: int) -> tuple[int, int, int, int]:
     """Row tile, column tile, warps and row splits of a launch of the fused backward over ``adapters`` adapters of an
-    input ``m`` rows ``k`` wide. One adapter takes 64 x 64 tiles on eight warps and :func:`_grad_splits`. Each adapter of
-    a launch holds its A tile and the sums of its gradient in registers, so two adapters take 32-row tiles and three
-    32-column tiles, on four warps, split once or twice up to 1,024 rows and five times above: the fastest of tiles 32
-    to 128 rows or columns, four or eight warps and 1 to 8 splits on an H100, timed by CUDA graph replay at the
-    reference row's 6,656-wide input over 1,024 to 8,192 rows."""
+    input ``m`` rows ``k`` wide. Each adapter of a launch holds its A tile and the sums of its gradient in registers.
+    One adapter up to 4,096 wide, the attention's output projection, takes 64 x 32 tiles on four warps split three
+    times, 10% to 17% faster a call than 64 x 64 tiles on eight warps split four times. One over 16,384 wide, the MLP's
+    down projection, takes 32 x 64 tiles on four warps unsplit up to 2,048 rows and 64 x 32 tiles split three times up
+    to 4,096 rows and five times above, 16% to 21% faster than 64 x 64 tiles on eight warps split twice or five times;
+    one between keeps 64 x 64 tiles on eight warps, split twice up to 1,024 rows and five times above. Two adapters
+    take 64 x 64 tiles on eight warps unsplit up to 1,024 rows, 6% faster than 32 x 64 tiles on four warps split
+    twice, and those split five times above. Three take 64 x 64 tiles on eight warps unsplit up to 1,024 rows, 4%
+    faster than 64 x 32 tiles on four warps, 32 x 64 tiles on four warps split five times up to 2,048 rows, 14% faster
+    than 64 x 32 tiles split five times, and those 64 x 32 tiles above. On an H100 at the reference row's widths over
+    1,024 to 6,144 rows, among tiles 32 to 128 rows or columns on four or eight warps and 1 to 8 splits, each config
+    is the fastest a call or within 1.2% of it, but for one adapter up to 4,096 wide on 1,025 to 2,048 rows, where 128
+    x 64 tiles on eight warps split twice ran 5% faster (CUDA graph replay, each config sustained on its own, the three
+    fastest of a screen against the earlier config in six paired rounds). The tiles are those of ``_tile_rows`` rows
+    where the warm-up sets it."""
+    rows = m if _tile_rows is None else _tile_rows
     if adapters == 1:
-        return 64, 64, 8, _grad_splits(m, k)
+        if k <= 4096:
+            return 64, 32, 4, 3
+        if k > 16384:
+            return (32, 64, 4, 1) if rows <= 2048 else (64, 32, 4, 3 if m <= 4096 else 5)
+        return 64, 64, 8, 2 if m <= 1024 else 5
     if adapters == 2:
-        return 32, 64, 4, 2 if m <= 1024 else 5
-    return 64, 32, 4, 1 if m <= 1024 else 5
+        return (64, 64, 8, 1) if rows <= 1024 else (32, 64, 4, 5)
+    if rows <= 1024:
+        return 64, 64, 8, 1
+    return (32, 64, 4, 5) if rows <= 2048 else (64, 32, 4, 5)
+
+
+@contextlib.contextmanager
+def _picking_tiles_for(rows: int | None) -> Iterator[None]:
+    """Inside, :func:`_grad_launch` picks the tiles of ``rows`` rows, whatever a call's own count, so that the warm-up
+    compiles every tile a later call takes."""
+    global _tile_rows
+    saved, _tile_rows = _tile_rows, rows
+    try:
+        yield
+    finally:
+        _tile_rows = saved
 
 
 def _dropout_grads(
@@ -1324,51 +1376,60 @@ def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_featur
     buffer = torch.zeros(2, dtype=torch.int64, device=device)
     draw = DropoutDraw(seed=0, offset=0, buffer=buffer, from_buffer=False, threads=4096, threshold=1 << 31, scale=2.0)
     lora_a = torch.zeros(rank, in_features, **options)
-    for store in (False, True) if in_features % _BITS_ALIGN == 0 else (False,):
+    stores = (False, True) if in_features % _BITS_ALIGN == 0 else (False,)
+    # Each launch also on the tiles launches over more rows than the warm-up's take, which their launches pick by rows.
+    for store, tile_rows in itertools.product(stores, (None, *(bound + 1 for bound in _TILE_ROW_BOUNDS))):
+        with _picking_tiles_for(tile_rows):
 
-        def bits(m: int, count: int, store: bool = store) -> torch.Tensor | None:
-            return torch.zeros(count, m, in_features // 8, device=device, dtype=torch.uint8) if store else None
+            def bits(m: int, count: int, store: bool = store) -> torch.Tensor | None:
+                return torch.zeros(count, m, in_features // 8, device=device, dtype=torch.uint8) if store else None
 
-        _dropout_down(rows, [lora_a], [draw], bits=bits(16, 1))
-        # Adapters a launch takes together sit a row count's ranks apart, a distance the kernel specializes on: under a
-        # rank that is no multiple of 16, an odd row count runs another binary.
-        _dropout_down(torch.zeros(17, in_features, **options), [lora_a] * 2, [draw] * 2, bits=bits(17, 2))
-        # The fold's layouts: the input beside its adapters' low-rank activations in one wider buffer, and their input
-        # gradients read from and added into another.
-        trailing = (_trailing_layout(in_features, rank, count) for count in range(1, _LAUNCH_ADAPTERS + 1))
-        for layout in (_pair_layout(in_features, rank), *trailing):
-            count = len(layout.slots)
-            padded, grads = torch.zeros(16, layout.total, **options), torch.zeros(16, layout.total, **options)
-            window = slice(layout.lead, layout.lead + in_features)
-            slots = [slice(column, column + rank) for column in layout.slots]
-            stored = bits(16, count)
-            _dropout_down(
-                padded[:, window], [lora_a] * count, [draw] * count, 2.0, [padded[:, slot] for slot in slots], stored
-            )
-            # Each B beside its base weight, as a folded call copies it, into a buffer as wide as the weight's window.
-            targets = [
-                torch.zeros(16, stop - start, **options)[:, column - start : column - start + rank]
-                for (start, stop), column in zip(layout.windows, layout.slots, strict=True)
-            ]
-            copy_into_folds([torch.zeros(16, rank, **options)] * count, targets)
-            _dropout_grads(
-                [grads[:, slot] for slot in slots],
-                [lora_a] * count,
-                padded[:, window],
-                [draw] * count,
-                2.0,
-                grads[:, window],
-                stored,
-            )
-        # Each count of adapters a launch takes, alone and adding into the input gradient of the linears before it.
-        for adapters in range(1, _LAUNCH_ADAPTERS + 1):
-            for into in (None, torch.zeros_like(rows)):
-                _dropout_grads(
-                    [torch.zeros(16, rank, **options)] * adapters,
-                    [lora_a] * adapters,
-                    rows,
-                    [draw] * adapters,
+            _dropout_down(rows, [lora_a], [draw], bits=bits(16, 1))
+            # Adapters a launch takes together sit a row count's ranks apart, a distance the kernel specializes on:
+            # under a rank that is no multiple of 16, an odd row count runs another binary.
+            _dropout_down(torch.zeros(17, in_features, **options), [lora_a] * 2, [draw] * 2, bits=bits(17, 2))
+            # The fold's layouts: the input beside its adapters' low-rank activations in one wider buffer, and their
+            # input gradients read from and added into another.
+            trailing = (_trailing_layout(in_features, rank, count) for count in range(1, _LAUNCH_ADAPTERS + 1))
+            for layout in (_pair_layout(in_features, rank), *trailing):
+                count = len(layout.slots)
+                padded, grads = torch.zeros(16, layout.total, **options), torch.zeros(16, layout.total, **options)
+                window = slice(layout.lead, layout.lead + in_features)
+                slots = [slice(column, column + rank) for column in layout.slots]
+                stored = bits(16, count)
+                _dropout_down(
+                    padded[:, window],
+                    [lora_a] * count,
+                    [draw] * count,
                     2.0,
-                    into,
-                    bits(16, adapters),
+                    [padded[:, slot] for slot in slots],
+                    stored,
                 )
+                # Each B beside its base weight, as a folded call copies it, into a buffer as wide as the weight's
+                # window.
+                targets = [
+                    torch.zeros(16, stop - start, **options)[:, column - start : column - start + rank]
+                    for (start, stop), column in zip(layout.windows, layout.slots, strict=True)
+                ]
+                copy_into_folds([torch.zeros(16, rank, **options)] * count, targets)
+                _dropout_grads(
+                    [grads[:, slot] for slot in slots],
+                    [lora_a] * count,
+                    padded[:, window],
+                    [draw] * count,
+                    2.0,
+                    grads[:, window],
+                    stored,
+                )
+            # Each count of adapters a launch takes, alone and adding into the input gradient of the linears before it.
+            for adapters in range(1, _LAUNCH_ADAPTERS + 1):
+                for into in (None, torch.zeros_like(rows)):
+                    _dropout_grads(
+                        [torch.zeros(16, rank, **options)] * adapters,
+                        [lora_a] * adapters,
+                        rows,
+                        [draw] * adapters,
+                        2.0,
+                        into,
+                        bits(16, adapters),
+                    )

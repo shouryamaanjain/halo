@@ -465,6 +465,7 @@ def _clear_kernel_caches() -> None:
 
 
 def test_no_compile_after_the_warm_up():
+    lengths = (1, 37, 512, 1000, 1500, 2100)
     model = _tiny_model(torch.bfloat16)
     model.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     _clear_kernel_caches()
@@ -475,14 +476,15 @@ def test_no_compile_after_the_warm_up():
     assert not cold, f"the warm-up compiled nothing of {cold}"
     warm = _compiled_binaries()
     # Each step also inside storing_dropout_bits, as a layer graph captures it, whose checkpoint recomputes inside it.
-    for length in (1, 37, 512, 1000):
+    # Over 1,024 and over 2,048 tokens the dropout's launches take other tiles.
+    for length in lengths:
         _model_run(model, "1", _tokens(length))
         with storing_dropout_bits():
             _model_run(model, "1", _tokens(length))
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
     # The q, k, v, o, gate and up projections folded, laid out as a composite's first training forward lays them out.
     assert family._fold_layers(model) == 6 * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
-    for length in (1, 37, 512, 1000):
+    for length in lengths:
         _model_run(model, "1", _tokens(length))
         with storing_dropout_bits():
             _model_run(model, "1", _tokens(length))
