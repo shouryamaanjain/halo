@@ -539,11 +539,13 @@ transformers' `training_step` calls `model.train()` at every micro-step. Once a 
 `apply_run_model_policies`, `PreTrainedModel.train` is Halo's (`halo/models/train_mode.py`), which writes no flag when
 every module under the model is already in the requested mode. A module out of the mode sends the call to transformers'
 `train`. So does a module with a `train` of its own, from its class or bound on it, so that `train` still runs on every
-call. On Muse Glimmer 30B under LoRA, a tree of 5,149 modules, the call takes 1.4 ms of host time where transformers'
-takes 10.9 ms (medians of 50 calls on an AMD EPYC 7R13).
-Those medians read a tree in the host's caches. At a step's start, after the last step's launches, the reads come
-from memory, so `TrainCheckWarmupCallback` repeats them at the step's end, while the device still runs it
-([Callbacks](../training-methods/callbacks.md#traincheckwarmupcallback)).
+call. On Muse Glimmer 30B under LoRA, a tree of 5,149 modules, the call takes 1.1 ms of host time where transformers'
+takes 11.0 ms (medians of 100 and 50 calls on an AMD EPYC 7R13). After a 64 MB sweep of the host's caches, as at a
+step's start, they take 2.3 ms and 12.5 ms. So `TrainCheckWarmupCallback` runs the reads at each step's end, while the
+device still runs the step ([Callbacks](../training-methods/callbacks.md#traincheckwarmupcallback)). The next step's
+call then returns in about 3 µs, unless a `train` call or a submodule registration comes in between. `nn.Module.train`
+is Halo's too, so that a PEFT model's call, which reaches the transformers model through `nn.Module`'s, returns at
+once and any other call drops the check.
 
 ## SFT loss and metrics
 

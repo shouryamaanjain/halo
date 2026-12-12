@@ -1,7 +1,9 @@
 """``patch_pretrained_model_train``: ``train()`` and ``eval()`` leave a PEFT-wrapped model's modules in the modes
 transformers' ``PreTrainedModel.train`` would, return the model, set no flag on a tree already in the mode, and still
-run a module's own ``train``, from its class or bound on it, on every call. The step-end warm-up of that check reads
-the tree, changes nothing and stands down where the device has finished or ``HALO_WARM_TRAIN_CHECK=0``."""
+run a module's own ``train``, from its class or bound on it, on every call. The step-end check reads the tree, changes
+nothing, lets the next call return without reading it, and is dropped by any train call or module registration in
+between and by the call it serves; the callback stands down where the device has finished or
+``HALO_WARM_TRAIN_CHECK=0``."""
 
 import copy
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ import pytest
 import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
+from torch.nn.modules.module import register_module_module_registration_hook
 from transformers import PreTrainedModel
 
 from halo.callbacks.factory import build_run_callbacks
@@ -18,7 +21,7 @@ from halo.callbacks.train_check_warmup import TrainCheckWarmupCallback
 from halo.model_loading.model_preparation import apply_run_model_policies
 from halo.models import train_mode
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
-from halo.models.train_mode import UPSTREAM_PRETRAINED_TRAIN, train, warm_train_check
+from halo.models.train_mode import UPSTREAM_MODULE_TRAIN, UPSTREAM_PRETRAINED_TRAIN, check_train_mode, train
 from tests.common.tiny_models import TINY_DENSE_FAMILY, tiny_family_model
 
 _STEPS = (
@@ -84,9 +87,26 @@ def _modes(model: nn.Module) -> list[bool]:
 
 
 @pytest.fixture
-def patched(monkeypatch) -> None:
-    """``PreTrainedModel.train`` is Halo's for the test and transformers' own again after it."""
+def patched(monkeypatch):
+    """``PreTrainedModel.train`` and ``nn.Module.train`` are Halo's for the test, a module registration drops the
+    step-end check, and all is as before after it."""
     monkeypatch.setattr(PreTrainedModel, "train", train)
+    monkeypatch.setattr(nn.Module, "train", train_mode._module_train)
+    monkeypatch.setattr(train_mode, "_checked", None)
+    handle = register_module_module_registration_hook(train_mode._drop_check)
+    yield
+    handle.remove()
+
+
+@pytest.fixture
+def reads(monkeypatch) -> list[tuple[nn.Module, bool]]:
+    """Every ``(root, mode)`` whose tree a train call or a step-end check reads while the test runs."""
+    calls: list[tuple[nn.Module, bool]] = []
+    is_in_mode = train_mode._is_in_mode
+    monkeypatch.setattr(
+        train_mode, "_is_in_mode", lambda root, mode: calls.append((root, mode)) or is_in_mode(root, mode)
+    )
+    return calls
 
 
 @pytest.fixture
@@ -175,37 +195,106 @@ def test_a_shallow_copy_switches_its_own_root(patched):
 
 def test_every_load_takes_the_patch(monkeypatch):
     monkeypatch.setattr(PreTrainedModel, "train", UPSTREAM_PRETRAINED_TRAIN)
+    monkeypatch.setattr(nn.Module, "train", UPSTREAM_MODULE_TRAIN)
     torch.manual_seed(0)
     model = tiny_family_model(TINY_DENSE_FAMILY)
     apply_run_model_policies(model, model.config, sinks_policy=SinksPolicy.NEUTRALIZED, attn_implementation="eager")
     assert type(model).train is train
+    assert nn.Module.train is train_mode._module_train
+    assert train_mode._drop_check in torch.nn.modules.module._global_module_registration_hooks.values()
 
 
 @pytest.mark.parametrize("mode", [True, False], ids=["train", "eval"])
-def test_the_warm_up_reads_the_tree_and_changes_nothing(patched, flag_writes, mode):
+def test_the_step_end_check_reads_the_tree_and_changes_nothing(patched, flag_writes, reads, mode):
     model = _model()
     model.train(mode)
     model.base_model.model.model.layers[0].mlp.train(not mode)
     modes = _modes(model)
     flag_writes.clear()
-    reads = []
-    is_in_mode = train_mode._is_in_mode
-    with mock.patch.object(train_mode, "_is_in_mode", lambda root, m: reads.append((root, m)) or is_in_mode(root, m)):
-        assert warm_train_check(model) is None
+    reads.clear()
+    assert check_train_mode(model) is None
     assert reads == [(model, mode)]
     assert flag_writes == []
     assert _modes(model) == modes
+    assert train_mode._checked is None
+
+
+@pytest.mark.parametrize("mode", [True, False], ids=["train", "eval"])
+def test_a_checked_tree_skips_the_next_calls_reads_once(patched, flag_writes, reads, mode):
+    model = _model()
+    model.train(mode)
+    check_train_mode(model)
+    reads.clear()
+    flag_writes.clear()
+    assert model.train(mode) is model
+    assert reads == [] and flag_writes == []
+    assert train_mode._checked is None
+    # The next call, with no check before it, reads the tree under the PEFT wrappers again.
+    assert model.train(mode) is model
+    assert reads == [(model.base_model.model, mode)]
+    assert all(m is mode for m in _modes(model))
+
+
+def test_a_train_call_after_the_check_drops_it(patched, reads):
+    model = _model()
+    model.train()
+    # A call that changes nothing drops the check too, so the model's call reads the tree.
+    check_train_mode(model)
+    model.base_model.model.model.layers[1].train()
+    reads.clear()
+    assert model.train() is model
+    assert reads == [(model.base_model.model, True)]
+    # One that leaves a module off the mode sends the model's call to put it back.
+    check_train_mode(model)
+    model.base_model.model.model.layers[0].self_attn.eval()
+    assert model.train() is model
+    assert all(_modes(model))
+
+
+@pytest.mark.parametrize("register", ["add_module", "setattr"])
+def test_a_module_registered_after_the_check_drops_it(patched, register):
+    """A module put in the tree off the mode after the check, with no train call of its own, is reset by the model's
+    call."""
+    model = _model()
+    probe = nn.Linear(4, 4).eval()
+    model.train()
+    check_train_mode(model)
+    layer = model.base_model.model.model.layers[0]
+    if register == "add_module":
+        layer.add_module("probe", probe)
+    else:
+        layer.probe = probe
+    assert model.train() is model
+    assert probe.training and all(_modes(model))
+
+
+def test_modes_follow_transformers_train_through_step_end_checks(monkeypatch, patched):
+    """The sequence of calls above, a step-end check before each, leaves each module in transformers' mode."""
+    monkeypatch.setattr(PreTrainedModel, "train", UPSTREAM_PRETRAINED_TRAIN)
+    monkeypatch.setattr(nn.Module, "train", UPSTREAM_MODULE_TRAIN)
+    stock = _model()
+    expected = []
+    for step in _STEPS:
+        step(stock)
+        expected.append(_modes(stock))
+    monkeypatch.setattr(PreTrainedModel, "train", train)
+    monkeypatch.setattr(nn.Module, "train", train_mode._module_train)
+    fast = _model()
+    for step, modes in zip(_STEPS, expected, strict=True):
+        check_train_mode(fast)
+        step(fast)
+        assert _modes(fast) == modes
 
 
 def _step_end(callback: TrainCheckWarmupCallback, model) -> list:
-    """The models the callback's step end warmed the check of."""
-    warmed = []
-    with mock.patch("halo.callbacks.train_check_warmup.warm_train_check", warmed.append):
+    """The models the callback's step end checked."""
+    checked = []
+    with mock.patch("halo.callbacks.train_check_warmup.check_train_mode", checked.append):
         callback.on_step_end(None, None, None, model=model)
-    return warmed
+    return checked
 
 
-def test_the_step_end_warms_the_check_while_the_device_runs(monkeypatch):
+def test_the_step_end_checks_the_tree_while_the_device_runs(monkeypatch):
     model = _model()
     callback = TrainCheckWarmupCallback()
     assert _step_end(callback, model) == [model]

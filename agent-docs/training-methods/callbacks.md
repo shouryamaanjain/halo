@@ -10,7 +10,7 @@ Scripts assemble them in `configure_balancing_and_build_callbacks(...)` (`halo/e
 |---|---|---|
 | `DeferredOptimizerStepCallback` | Launches each `AdamWBF16` step's kernels at the next step's begin, where the device would otherwise wait for the host | Always, on toolkit scripts whose trainer pushes no weights to a generator; `HALO_DEFER_OPTIMIZER_STEP=0` turns it off |
 | `ParameterStatsCallback` | Param counts, modules, dtypes at train begin | Always, on toolkit scripts |
-| `TrainCheckWarmupCallback` | Reads the module tree the next step's `model.train()` checks while the device still runs the step | Always, on toolkit scripts; `HALO_WARM_TRAIN_CHECK=0` turns it off |
+| `TrainCheckWarmupCallback` | Checks the module tree the next step's `model.train()` reads while the device still runs the step, so the call can skip the reads | Always, on toolkit scripts; `HALO_WARM_TRAIN_CHECK=0` turns it off |
 | `GenerateExamplesCallback` | Eval-time sample generations | `generate_eval_examples: true` |
 | `EfficiencyCallback` | tokens/s/GPU, step time, memory | `enable_efficiency_metrics: true` |
 | `MoEMetricsCallback` | `moe/*` per-expert load | `enable_moe_metrics: true` (default) |
@@ -32,7 +32,7 @@ Prints parameter counts, a per-module breakdown (numeric layer indices collapsed
 
 ### TrainCheckWarmupCallback
 
-transformers' `training_step` calls `model.train()` at every micro-step, and Halo's `PreTrainedModel.train` reads every module's flag, `train` method and children to skip a call that would change nothing ([Training loop integration](../reference/trainer-architecture.md#training-loop-integration)). A step's launches push those reads out of the host's caches. At each step's end, while the device still runs the step and the host would only wait for it, the callback runs the same reads, so the next step's call finds them cached. It skips them where the device has already finished, since there they would cost the host about what they save. In nsys traces of Muse Glimmer 30B LoRA at 1,024 × 1 on one H100, the call at a step's start took 1.8 to 2.4 ms after the warm-up and 2.8 to 3.0 ms without it, and the warm-up's reads took 1.5 to 1.6 ms while the device ran the step (one trace each).
+transformers' `training_step` calls `model.train()` at every micro-step, and Halo's `PreTrainedModel.train` reads every module's flag, `train` method and children to skip a call that would change nothing ([Training loop integration](../reference/trainer-architecture.md#training-loop-integration)). At each step's end, while the device still runs the step and the host would only wait for it, the callback runs the same reads (`check_train_mode`). Where every module is in the model's mode, the next `train` call returns at once if it is the model's in that mode. Any other `train` call and any submodule registration in between drop that finding. The call it serves drops it too, so each step's call rests on a check made at the end of the step before. A flag written outside `train`, or a module placed in a tree without registering it, between the check and the call goes unseen. The callback skips the check where the device has already finished, since there the reads would cost the host what they save. In kit runs on the H100 under an A/B hook, a step took the same time with the check as with `HALO_WARM_TRAIN_CHECK=0` at 1,024 × 1. At 4,096 × 1 it took 0.1% and 0.5% less (two runs each, steps 6 to 25).
 
 ### GenerateExamplesCallback
 

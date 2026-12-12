@@ -56,7 +56,7 @@ Leaf modules keep those imports one-way, each holding a contract several layers 
 | `halo/models/mtp/spec.py` | each family's released MTP head, one `MtpHeadSpec`, or the reason it is refused, and the objective a run asks of it |
 | `halo/models/external_tables.py` | the external-table contract the loaders and the gathered writers share: a frozen table held outside the module state as views of its checkpoint parts, its part keys and the files it was last read from or written to |
 | `halo/models/head_transform.py` | the head-path contract: each family's declared transform around `lm_head` (scale, softcap, vocabulary cut), verified against its own forward on a meta-device shell |
-| `halo/models/train_mode.py` | Halo's `PreTrainedModel.train`, which writes no flag on a tree already in the requested mode |
+| `halo/models/train_mode.py` | Halo's `PreTrainedModel.train` and `nn.Module.train`, which write no flag on a tree already in the requested mode and skip the reads where a step-end check found it so |
 | `halo/models/layer_graphs.py` | CUDA graphs of a checkpointed decoder layer's forward and backward, captured once three optimizer steps made the same calls and replayed through one autograd function, keeping activations or stashing outputs as memory allows; a family opts its layer forward in with a key |
 | `halo/models/recompute_stash.py` | the outputs a checkpointed layer's forward keeps for its recompute, within the memory the first steps' reserved peak leaves free; a family plans, stashes and takes them back |
 | `halo/models/parked_weights.py` | frozen weights parked in pinned host memory the GPU reads in place, and brought back to the device; a family names the weights and when |
