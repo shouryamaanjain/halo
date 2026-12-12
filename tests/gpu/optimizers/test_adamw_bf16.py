@@ -678,9 +678,9 @@ def test_reads_of_the_state_launch_a_deferred_step_first():
 
 
 def test_the_callback_launches_a_deferred_step_before_its_weights_are_read():
-    """Under accelerate's wrapper the callback defers from the run's start and launches a pending step at the next
-    step's begin, at a step's end that a save, an evaluation or the stop follows, at an epoch's end and at the run's
-    end. A plain step's end leaves it pending. ``HALO_DEFER_OPTIMIZER_STEP=0`` steps at once."""
+    """Under accelerate's wrapper the callback defers from the run's start and launches a pending step at the step's
+    log, at the next step's begin, at a step's end that a save, an evaluation or the stop follows, at an epoch's end and
+    at the run's end. A plain step's end leaves it pending. ``HALO_DEFER_OPTIMIZER_STEP=0`` steps at once."""
     torch.manual_seed(0)
     p = nn.Parameter(torch.randn(4099, device="cuda", dtype=torch.bfloat16))
     wrapped = SimpleNamespace(optimizer=AdamWBF16([("p", p)], lr=1e-2))
@@ -703,6 +703,7 @@ def test_the_callback_launches_a_deferred_step_before_its_weights_are_read():
     assert not launched("on_step_end"), "a plain step's end launched the deferred step"
     callback.on_step_begin(None, None, TrainerControl(), optimizer=wrapped)
     assert launched("on_step_begin"), "the next step's begin left the deferred step pending"
+    assert launched("on_log"), "the step's log left the deferred step pending"
     for flag in ("should_save", "should_evaluate", "should_training_stop"):
         assert launched("on_step_end", TrainerControl(**{flag: True})), f"a step's end before {flag} left it pending"
     assert launched("on_epoch_end"), "an epoch's end left the deferred step pending"

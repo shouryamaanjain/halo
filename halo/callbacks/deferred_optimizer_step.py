@@ -1,9 +1,9 @@
-"""Launches each optimizer step's fused AdamWBF16 kernels at the next step's begin. Hugging Face's loop steps the
-optimizer before ``on_step_end``, where the efficiency callback and the step's loss read for the log wait for the
-device; the host then logs, fetches the next batch and runs the next forward's preamble while the device has nothing
-queued. Deferred, the launches run in that stretch instead. The parameters take the same update from the same
-gradients, hyperparameters and seeds, bit for bit, before the next forward reads them. ``HALO_DEFER_OPTIMIZER_STEP=0``
-launches them inside the step."""
+"""Launches each optimizer step's fused AdamWBF16 kernels after the loop has read what the step's log needs. Hugging
+Face's loop steps the optimizer before ``on_step_end``, where the efficiency callback and the step's loss read for the
+log wait for the device; the host then logs, fetches the next batch and runs the next forward's preamble while the
+device has nothing queued. Deferred, the launches run in that stretch instead. The parameters take the same update from
+the same gradients, hyperparameters and seeds, bit for bit, before the next forward reads them.
+``HALO_DEFER_OPTIMIZER_STEP=0`` launches them inside the step."""
 
 from transformers import TrainerCallback
 
@@ -17,16 +17,21 @@ def _adamw_bf16(optimizer) -> AdamWBF16 | None:
 
 
 class DeferredOptimizerStepCallback(TrainerCallback):
-    """Turns the deferral on at the run's start and launches what a step deferred: at the next step's begin, after the
-    batch fetch, whose blocking copy would otherwise wait for the launches; at a step's end that a save, an evaluation
-    or the run's stop follows, each of which reads the parameters; at each epoch's end; and at the run's end. Only for
-    a trainer that pushes no weights to an external generator, which reads them right after the step."""
+    """Turns the deferral on at the run's start and launches what a step deferred: at the step's log, once the loop has
+    read the loss and gradient norm it logs, which would otherwise wait for the launches; at the next step's begin,
+    where a step logs nothing; at a step's end that a save, an evaluation or the run's stop follows, each of which reads
+    the parameters; at each epoch's end; and at the run's end. Only for a trainer that pushes no weights to an external
+    generator, which reads them right after the step."""
 
     def on_train_begin(self, args, state, control, optimizer=None, **kwargs):
         if (target := _adamw_bf16(optimizer)) is not None:
             target.defer_steps(uses_deferred_optimizer_step())
 
     def on_step_begin(self, args, state, control, optimizer=None, **kwargs):
+        if (target := _adamw_bf16(optimizer)) is not None:
+            target.flush()
+
+    def on_log(self, args, state, control, optimizer=None, **kwargs):
         if (target := _adamw_bf16(optimizer)) is not None:
             target.flush()
 
