@@ -29,7 +29,13 @@ from halo.kernels.cross_entropy import (
     warm_softcapped_head_kernels,
 )
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
-from halo.kernels.gated_attention import qk_norm_rope, sigmoid_gate, warm_gated_attention_kernels
+from halo.kernels.gated_attention import (
+    qk_norm_rope,
+    rotary_tables,
+    sigmoid_gate,
+    takes_rotary_tables,
+    warm_gated_attention_kernels,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import (
     LinearWeights,
@@ -80,6 +86,7 @@ UPSTREAM_MLP_FORWARD = glimmer.MuseGlimmerTextMLP.forward
 UPSTREAM_COMPOSITE_FORWARD = glimmer.MuseGlimmerForConditionalGeneration.forward
 UPSTREAM_GET_IMAGE_FEATURES = glimmer.MuseGlimmerModel.get_image_features
 UPSTREAM_NORMED_EMBEDDING_FORWARD = glimmer.MuseGlimmerTextNormedEmbedding.forward
+UPSTREAM_ROTARY_FORWARD = glimmer.MuseGlimmerTextRotaryEmbedding.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # The fused head makes the hidden states' gradient in its forward, at the loss's 1/divisor scale. fp16's range
@@ -866,6 +873,17 @@ def _normed_embedding_forward(self, input_ids: torch.Tensor) -> torch.Tensor:
     return self.embed_norm(lookup_rows(self.weight, input_ids))
 
 
+def _rotary_forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Upstream's tables, from one kernel (:func:`rotary_tables`) where upstream's default rope makes them with Halo's
+    kernels on: one launch in place of nine at the head of each step, whose host time the step waits on."""
+    if self.rope_type != "default" or type(self.attention_scaling) is not float or not uses_muse_glimmer_kernels():
+        return UPSTREAM_ROTARY_FORWARD(self, x, position_ids)
+    inv_freq = self.inv_freq.to(device=x.device, dtype=torch.float)
+    if not takes_rotary_tables(position_ids, inv_freq, x.dtype):
+        return UPSTREAM_ROTARY_FORWARD(self, x, position_ids)
+    return rotary_tables(position_ids, inv_freq, self.attention_scaling, x.dtype)
+
+
 def _get_image_features(self, pixel_values: torch.Tensor, image_grid_thw: torch.LongTensor, **kwargs):
     """Upstream's, its vision weights brought back to the device first where they were parked."""
     if self.__dict__.get(_PARKED_ATTR):
@@ -1118,6 +1136,7 @@ def apply_muse_glimmer_patches() -> None:
     image_parameters = ("self", "pixel_values", "image_grid_thw", "kwargs")
     verify_upstream_parameters(glimmer.MuseGlimmerModel.get_image_features, image_parameters, patch)
     verify_upstream_parameters(glimmer.MuseGlimmerTextNormedEmbedding.forward, ("self", "input_ids"), patch)
+    verify_upstream_parameters(glimmer.MuseGlimmerTextRotaryEmbedding.forward, ("self", "x", "position_ids"), patch)
     for forward in (_graphed_decoder_layer_forward, _attention_forward, _mlp_forward):
         setattr(forward, _FORWARD_ATTR, True)
     patch_layer_forward(attention_cls, _attention_forward)
@@ -1128,4 +1147,5 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(glimmer.MuseGlimmerForConditionalGeneration, _composite_forward)
     glimmer.MuseGlimmerModel.get_image_features = _get_image_features
     patch_layer_forward(glimmer.MuseGlimmerTextNormedEmbedding, _normed_embedding_forward)
+    patch_layer_forward(glimmer.MuseGlimmerTextRotaryEmbedding, _rotary_forward)
     register_kernel_warmup(warm_muse_glimmer_kernels)

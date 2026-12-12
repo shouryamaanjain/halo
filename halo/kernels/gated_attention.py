@@ -1,6 +1,7 @@
 """Triton kernels around a gated attention's core: the weightless per-head RMS norm of the queries and keys, the query
 scale and the rotary embedding before it, and the ``x * sigmoid(gate)`` output gate after it. Each is one autograd
-function whose roundings to the input's dtype are the eager form's, so its outputs and gradients match that form's."""
+function whose roundings to the input's dtype are the eager form's, so its outputs and gradients match that form's. The
+rotary tables themselves come from one kernel too, bit for bit those of upstream's default rope."""
 
 from __future__ import annotations
 
@@ -10,10 +11,13 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra import libdevice
 
 from halo.kernels.triton_launch import launch
 
 _GATE_ROWS = 2
+# Tokens a program of the rotary tables' kernel writes.
+_ROTARY_ROWS = 16
 _GATE_BLOCK = 1024
 # Off, so no rounded product fuses into the add after it: contraction would skip a rounding the eager form takes.
 _EAGER_ROUNDING = {"enable_fp_fusion": False}
@@ -269,6 +273,68 @@ def _sigmoid_gate_bwd_kernel(
     tl.store(dgate_ptr + offsets, (_round(dgated * _round(1.0 - gate, dtype), dtype) * gate).to(dtype), mask=mask)
 
 
+@triton.jit(do_not_specialize=["tokens"])
+def _rotary_tables_kernel(
+    positions_ptr, inv_freq_ptr, cos_ptr, sin_ptr, tokens, scaling, ROWS: tl.constexpr, HALF: tl.constexpr
+):
+    """Each token's position times each inverse frequency, its cosine and sine scaled and rounded to the tables' dtype,
+    the two halves of a row alike: torch's ops for upstream's default rope, which round there too."""
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, HALF)
+    in_rows = rows < tokens
+    positions = tl.load(positions_ptr + rows, mask=in_rows, other=0).to(tl.float32)
+    freqs = positions[:, None] * tl.load(inv_freq_ptr + cols)[None, :]
+    cos = (libdevice.cos(freqs) * scaling).to(cos_ptr.dtype.element_ty)
+    sin = (libdevice.sin(freqs) * scaling).to(sin_ptr.dtype.element_ty)
+    offsets = rows[:, None].to(tl.int64) * (2 * HALF) + cols[None, :]
+    mask = in_rows[:, None]
+    tl.store(cos_ptr + offsets, cos, mask=mask)
+    tl.store(cos_ptr + offsets + HALF, cos, mask=mask)
+    tl.store(sin_ptr + offsets, sin, mask=mask)
+    tl.store(sin_ptr + offsets + HALF, sin, mask=mask)
+
+
+def rotary_tables(
+    position_ids: torch.Tensor, inv_freq: torch.Tensor, scaling: float, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The cos and sin tables, ``[*position_ids.shape, 2 * len(inv_freq)]`` in ``dtype``, of upstream's default rope:
+    ``emb = cat((freqs, freqs), -1)`` for ``freqs = position_ids[..., None].float() * inv_freq`` (fp32), then
+    ``(emb.cos() * scaling).to(dtype)`` and the same with ``sin``. ``position_ids`` is int64 on CUDA and ``inv_freq`` a
+    contiguous fp32 vector there, both 16-byte aligned."""
+    positions = position_ids.contiguous()
+    shape = (*positions.shape, 2 * inv_freq.numel())
+    cos = torch.empty(shape, dtype=dtype, device=positions.device)
+    sin = torch.empty(shape, dtype=dtype, device=positions.device)
+    tokens = positions.numel()
+    launch(
+        _rotary_tables_kernel, (triton.cdiv(tokens, _ROTARY_ROWS),),
+        positions, inv_freq, cos, sin, tokens, scaling, ROWS=_ROTARY_ROWS, HALF=inv_freq.numel(), **_EAGER_ROUNDING,
+    )  # fmt: skip
+    return cos, sin
+
+
+def takes_rotary_tables(position_ids: torch.Tensor, inv_freq: torch.Tensor, dtype: torch.dtype) -> bool:
+    """Whether :func:`rotary_tables` takes these: some int64 positions and a contiguous fp32 vector of a power-of-two
+    count of inverse frequencies on one CUDA device, each starting 16-byte aligned, as the warm-up compiled for, and
+    tables in bf16, fp16 or fp32."""
+    half = inv_freq.numel()
+    return (
+        position_ids.is_cuda
+        and position_ids.numel() > 0
+        and position_ids.dtype == torch.long
+        and position_ids.is_contiguous()
+        and position_ids.data_ptr() % 16 == 0
+        and inv_freq.device == position_ids.device
+        and inv_freq.dtype == torch.float32
+        and inv_freq.dim() == 1
+        and inv_freq.is_contiguous()
+        and inv_freq.data_ptr() % 16 == 0
+        and half > 0
+        and half & (half - 1) == 0
+        and dtype in (torch.bfloat16, torch.float16, torch.float32)
+    )
+
+
 def _gate_launch(x: torch.Tensor) -> tuple[tuple[int, int], dict]:
     n_rows, width = x.shape
     return (triton.cdiv(n_rows, _GATE_ROWS), triton.cdiv(width, _GATE_BLOCK)), {
@@ -355,8 +421,11 @@ def warm_gated_attention_kernels(
 ) -> None:
     """Compile the forward and backward of both kernels, the q/k one with and without the rotary embedding, and the
     gate's into rows and from gradient rows each rank of ``fold_ranks`` wider, as the fold of the projection after it
-    lays them out. Rank-local."""
+    lays them out, and the rotary tables' kernel for ``head_dim``. Rank-local."""
     options = {"device": device, "dtype": dtype}
+    rotary_tables(
+        torch.zeros(16, dtype=torch.long, device=device), torch.ones(head_dim // 2, device=device), 1.0, dtype
+    )
     q = torch.zeros(1, 16, q_heads, head_dim, requires_grad=True, **options)
     k = torch.zeros(1, 16, k_heads, head_dim, requires_grad=True, **options)
     cos = torch.ones(1, 16, head_dim, **options)

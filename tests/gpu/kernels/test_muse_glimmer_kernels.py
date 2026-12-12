@@ -5,7 +5,8 @@ pair, q, k and v beside a frozen gate and a lone projection with their LoRA B pr
 them unfolded, the norm, the next norm and the attention's sigmoid gate written into a wider buffer against each
 written alone, the tiny text model with the kernels on and off under LoRA dropout, both checkpointing modes and an adapted gate beside a dropping
 attention, a hooked module left to upstream's forward, nothing compiling after the warm-up, and the composite handing
-its text model under a flash backend the masks upstream would build, without building them."""
+its text model under a flash backend the masks upstream would build, without building them. The rotary tables match
+upstream's bit for bit."""
 
 import contextlib
 import copy
@@ -61,6 +62,7 @@ _KERNELS = (
     lora_kernels._dropout_grad_kernel,
     lora_kernels._sum_splits_kernel,
     lora_kernels._fold_b_copy_kernel,
+    gated_attention._rotary_tables_kernel,
 )
 _ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "shared_input_linears")
 
@@ -462,6 +464,40 @@ def _clear_kernel_caches() -> None:
     for kernel in _KERNELS:
         kernel.device_caches.clear()
     triton_launch._compiled.clear()
+
+
+def test_the_rotary_tables_match_upstreams_bit_for_bit():
+    """The family's rotary forward hands back upstream's default-rope tables bit for bit, from the kernel: every
+    position up to past the reference row's 131,072, a packed batch's restarting positions, tables in bf16 and fp32,
+    and inverse frequencies held in fp32 or rounded to bf16 as a model cast to bf16 holds them. Positions that start
+    off a 16-byte boundary take upstream's forward."""
+    release = {"head_dim": 128, "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0}}
+    rope = glimmer.MuseGlimmerTextRotaryEmbedding(
+        MuseGlimmerTextConfig(**{**TINY_MUSE_GLIMMER_TEXT_CONFIG, **release, "max_position_embeddings": 131072})
+    ).to("cuda")
+    positions = [
+        torch.arange(140_000, device="cuda").view(1, -1),
+        torch.randint(1024, (6, 1024), device="cuda"),
+        torch.arange(37, device="cuda").view(1, -1),
+    ]
+    with knob("1"), mock.patch.object(family, "rotary_tables", wraps=family.rotary_tables) as kernel:
+        for held in (torch.float32, torch.bfloat16):
+            rope.inv_freq = rope.inv_freq.float().to(held)
+            for dtype in (torch.bfloat16, torch.float32):
+                x = torch.zeros(1, device="cuda", dtype=dtype)
+                for position_ids in positions:
+                    want = family.UPSTREAM_ROTARY_FORWARD(rope, x, position_ids)
+                    got = family._rotary_forward(rope, x, position_ids)
+                    assert all(g.shape == w.shape and torch.equal(g, w) for g, w in zip(got, want, strict=True)), (
+                        f"tables differ for {tuple(position_ids.shape)} positions in {dtype} from {held} frequencies"
+                    )
+        assert kernel.call_count == 12, kernel.call_count
+        offset = torch.arange(1025, device="cuda")[1:].view(1, -1)
+        got = family._rotary_forward(rope, x, offset)
+        assert kernel.call_count == 12, "positions off a 16-byte boundary reached the kernel"
+        assert all(
+            torch.equal(g, w) for g, w in zip(got, family.UPSTREAM_ROTARY_FORWARD(rope, x, offset), strict=True)
+        )
 
 
 def test_no_compile_after_the_warm_up():
@@ -1003,6 +1039,7 @@ def run(ctx) -> dict:
     record_check(checks, "relay_refusals", test_the_relay_refuses_a_weight_twice_or_a_trainable_one)
     record_check(checks, "fold_b_copies", test_the_fold_copies_each_b_beside_its_weight)
     record_check(checks, "norm_passing_input_sums_gradients", test_the_norm_passing_its_input_sums_both_gradients)
+    record_check(checks, "rotary_tables_match_upstream", test_the_rotary_tables_match_upstreams_bit_for_bit)
     record_check(checks, "norm_into_wider_buffer", test_the_norm_writes_into_a_wider_buffer)
     record_check(checks, "next_norm_into_wider_buffer", test_the_next_norm_writes_into_a_wider_buffer)
     record_check(checks, "sigmoid_gate_into_wider_buffer", test_the_sigmoid_gate_writes_into_a_wider_buffer)
