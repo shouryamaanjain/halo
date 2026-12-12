@@ -16,6 +16,7 @@ import triton.language as tl
 from torch import Tensor
 
 from halo.env import env_flag
+from halo.kernels import triton_launch
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -288,6 +289,30 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
     return index, hparams, num_programs
 
 
+class _PreparedLaunch(NamedTuple):
+    """A fused launch's operands: the first update's tensors, which the index table counts from, how many updates the
+    tables hold, the tables, the program count and the divisibility flags the updates share. It holds no update, so a
+    deferred step drops its updates when it prepares them and keeps only their gradients."""
+
+    tensors: tuple[Tensor, Tensor, Tensor, Tensor]
+    count: int
+    index: Tensor
+    hparams: Tensor
+    num_programs: int
+    specialization: dict[str, bool]
+
+
+class _DeferredStep(NamedTuple):
+    """What a deferred :meth:`AdamWBF16.step` leaves for :meth:`AdamWBF16.flush`, with the gradients its launches read,
+    which Hugging Face's ``zero_grad`` drops from the parameters before the flush."""
+
+    launches: list[_PreparedLaunch]
+    grad_scale: Tensor | None
+    skip: Tensor | None
+    params: list[Tensor]
+    grads: list[Tensor]
+
+
 def _launch_fused(
     updates: Sequence[_FusedUpdate],
     index: Tensor,
@@ -297,20 +322,28 @@ def _launch_fused(
     skip: Tensor | None,
     table_size: int,
 ) -> None:
-    if len(updates) > table_size or table_size & (table_size - 1):
+    _launch_prepared(_prepared(updates, index, hparams, num_programs), grad_scale, skip, table_size)
+
+
+def _launch_prepared(
+    prepared: _PreparedLaunch, grad_scale: Tensor | None, skip: Tensor | None, table_size: int
+) -> None:
+    if prepared.count > table_size or table_size & (table_size - 1):
         raise ValueError(
             f"a fused AdamWBF16 launch searches a power-of-two table no smaller than its tensors: got a table of "
-            f"{table_size} for {len(updates)} tensors"
+            f"{table_size} for {prepared.count} tensors"
         )
-    p, grad, exp_avg, exp_avg_sq = updates[0].tensors
-    _adam_bf16_sr_kernel[(num_programs,)](
+    p, grad, exp_avg, exp_avg_sq = prepared.tensors
+    triton_launch.launch(
+        _adam_bf16_sr_kernel,
+        (prepared.num_programs,),
         p,
         grad,
         exp_avg,
         exp_avg_sq,
-        index,
-        hparams,
-        len(updates),
+        prepared.index,
+        prepared.hparams,
+        prepared.count,
         grad_scale if grad_scale is not None else grad,
         skip if skip is not None else grad,
         HAS_GRAD_SCALE=grad_scale is not None,
@@ -320,7 +353,7 @@ def _launch_fused(
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_NUM_WARPS,
         maxnreg=_ADAM_MAX_REGISTERS,
-        **_specialization(update.divisible for update in updates),
+        **prepared.specialization,
     )
 
 
@@ -331,50 +364,34 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
-class _PreparedLaunch(NamedTuple):
-    """A fused launch whose tables went to the device behind the work queued before it."""
-
-    updates: list[_FusedUpdate]
-    index: Tensor
-    hparams: Tensor
-    num_programs: int
+def _prepared(updates: Sequence[_FusedUpdate], index: Tensor, hparams: Tensor, num_programs: int) -> _PreparedLaunch:
+    specialization = _specialization(update.divisible for update in updates)
+    return _PreparedLaunch(updates[0].tensors, len(updates), index, hparams, num_programs, specialization)
 
 
-class _DeferredStep(NamedTuple):
-    """What a deferred :meth:`AdamWBF16.step` leaves for :meth:`AdamWBF16.flush`."""
-
-    launches: list[_PreparedLaunch]
-    grad_scale: Tensor | None
-    skip: Tensor | None
-    params: list[Tensor]
-
-
-def _prepare_fused_launch(updates: Sequence[_FusedUpdate]) -> _PreparedLaunch:
-    """Non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, with their launch tables."""
+def _device_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
+    """:func:`_launch_tables` on the device, behind the work queued before them."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
     # A pageable copy would synchronize the stream at the step's head.
     index = index.pin_memory().to(device, non_blocking=True)
     hparams = hparams.pin_memory().to(device, non_blocking=True)
-    return _PreparedLaunch(list(updates), index, hparams, num_programs)
+    return index, hparams, num_programs
+
+
+def _prepare_fused_launch(updates: Sequence[_FusedUpdate]) -> _PreparedLaunch:
+    """Non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, with their launch tables."""
+    return _prepared(updates, *_device_tables(updates))
 
 
 def _run_fused_launch(launch: _PreparedLaunch, grad_scale: Tensor | None, skip: Tensor | None) -> None:
-    device = launch.updates[0].tensors[0].device
-    _launch_fused(
-        launch.updates,
-        launch.index,
-        launch.hparams,
-        launch.num_programs,
-        grad_scale,
-        skip,
-        _tensors_per_launch(device),
-    )
+    _launch_prepared(launch, grad_scale, skip, _tensors_per_launch(launch.tensors[0].device))
 
 
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    _run_fused_launch(_prepare_fused_launch(updates), grad_scale, skip)
+    device = updates[0].tensors[0].device
+    _launch_fused(updates, *_device_tables(updates), grad_scale, skip, _tensors_per_launch(device))
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -516,6 +533,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         prepared: list[_PreparedLaunch] = []
         fused_params = []
+        held_grads = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -537,6 +555,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
+                    if self._defers:
+                        held_grads.append(update.tensors[1])
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
                         if self._defers:
                             prepared.append(_prepare_fused_launch(launch))
@@ -591,7 +611,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             elif launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)
         if self._defers and fused_params:
-            self._deferred = _DeferredStep(prepared, grad_scale, skip, fused_params)
+            self._deferred = _DeferredStep(prepared, grad_scale, skip, fused_params, held_grads)
         elif fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

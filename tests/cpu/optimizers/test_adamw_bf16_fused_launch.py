@@ -444,15 +444,11 @@ def test_a_changing_set_of_gradients_compiles_one_variant_per_specialization(mon
     launches: list[tuple[int, int, tuple]] = []
     step = 0
 
-    class _Launcher:
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                _, specialization, options = bind(*args, **kwargs)
-                launches.append((step, args[count_arg], (tuple(specialization), tuple(sorted(options.items())))))
+    def launch(_kernel, _grid, *args, **kwargs):
+        _, specialization, options = bind(*args, **kwargs)
+        launches.append((step, args[count_arg], (tuple(specialization), tuple(sorted(options.items())))))
 
-            return launch
-
-    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _Launcher())
+    monkeypatch.setattr(adamw_bf16, "triton_launch", types.SimpleNamespace(launch=launch))
     sizes = [32] * 300 + [33] * 5
     params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in sizes]
     optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)

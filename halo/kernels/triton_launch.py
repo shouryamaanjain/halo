@@ -16,7 +16,11 @@ _compiled: dict[tuple, object] = {}
 
 def launch(kernel: JITFunction, grid: tuple[int, ...], *args, **kwargs) -> None:
     """``kernel[grid](*args, **kwargs)``. The first call of each specialization, and every call while a launch hook
-    or a pre-run hook is registered, goes through ``run``, which compiles or loads the kernel and calls the hooks."""
+    or a pre-run hook is registered, goes through ``run``, which compiles or loads the kernel and calls the hooks, and
+    so does each call of a kernel that Triton's interpreter (``TRITON_INTERPRET=1``) made, which has no JIT caches."""
+    if not isinstance(kernel, JITFunction):
+        kernel[grid](*args, **kwargs)
+        return
     device = driver.active.get_current_device()
     bound_args, specialization, options = kernel.device_caches[device][4](*args, **kwargs)
     key = (kernel, device, *specialization, *options.items())
