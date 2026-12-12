@@ -121,17 +121,21 @@ A text-only run never reads the vision tower, adapter or projection, and it read
 
 ## Step time on the reference row
 
-On one H100 80GB, the LoRA reference row `muse-glimmer-30b-sft-lora-1gpu` (rank 64, dropout 0.05, gradient checkpointing) runs at these step times. Each is the mean of steps 6 to 25 of one run, timed between CUDA-synchronized step ends as the kit's recording times them. Halo 1.3.0's times at 1,024 and 4,096 tokens are the kit's `compare.py measure` of it, the others the same timing of its tree.
+On one H100 80GB, the LoRA reference row `muse-glimmer-30b-sft-lora-1gpu` (rank 64, dropout 0.05, gradient checkpointing) runs at these step times in the kit's preview of commit 94d6dd4c against Halo 1.3.0 (`competition/relaxed_repeats.py preview run`, one launch a side). Each is the mean of steps 6 to 25, timed between CUDA-synchronized step ends.
 
 | Length × rows | Halo 1.3.0 | With every lever above | Speedup |
 |---|---:|---:|---:|
-| 1,024 × 1 | 0.873 s | 0.234 s | 3.73× |
-| 2,048 × 1 | 1.074 s | 0.466 s | 2.31× |
-| 4,096 × 1 | 1.886 s | 1.024 s | 1.84× |
-| 1,024 × 6 | 2.793 s | 1.538 s | 1.82× |
-| 2,048 × 3 | 2.800 s | 1.556 s | 1.80× |
+| 1,024 × 1 | 0.870 s | 0.212 s | 4.10× |
+| 2,048 × 1 | 1.089 s | 0.420 s | 2.59× |
+| 4,096 × 1 | 1.909 s | 0.869 s | 2.20× |
+| 1,024 × 6 | 2.818 s | 1.290 s | 2.19× |
+| 2,048 × 3 | 2.839 s | 1.301 s | 2.18× |
+| 8,192 × 1 | does not fit | 1.938 s | — |
+| 16,384 × 1 | does not fit | 4.595 s | — |
 
-None of the levers changes the training. With `FLASH_ATTENTION_DETERMINISTIC=1`, a run with all of them and a run with none give the same loss at each of 25 steps, the same float64 sum of squares of the gradients before each optimizer step and the same trained adapter weights, bit for bit, at 1,024 × 1, 1,024 × 6 and 4,096 × 1 (one pair of runs each). At 8,192 × 1, which the kit runs on the head only, a step takes 2.249 s, its peak 71.0 GiB allocated.
+At 32,768 × 1 neither side fits, and the head runs out of memory in its first step. The head's peak allocation was 65.8 GiB at 1,024 × 1 and between 75.1 and 75.9 GiB at every other length.
+
+The losses are not bit-identical to Halo 1.3.0's. Four launches of Halo 1.3.0 at 1,024 × 1 gave the same loss at the first step and differed from each other by up to 0.019 at a later one. In the preview the head's first-step loss was within 0.001 of the base's at the five points both sides fit, and its loss stayed within 0.015 of the base's at every step. Every check the kit's report runs at those points passed (`finite_loss`, `batch_digests`, `order`, `data`, `step1_loss` and `loss_band`).
 
 ## Parallelism
 
