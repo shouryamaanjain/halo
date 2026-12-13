@@ -1,14 +1,7 @@
-"""A lossless 12-bit form of bf16 tensors for copies from host to device. Each element keeps its sign and seven mantissa
-bits as one byte and its exponent as four bits above a base, the lowest of the sixteen consecutive exponents that hold
-the most of the tensor's elements. An element whose exponent falls outside those sixteen is kept apart with all its 16
-bits. Trained weights' exponents sit in a narrow band: in Muse Glimmer's frozen projections 1.2e-4 of the elements fall
-outside, so a tensor's planes take 0.75 of its bytes plus 10 bytes for each such element. A copy of the planes moves 4/3
-as many weights over the host link in the same time, and a kernel on the device rebuilds every bit of them.
-
-The copy and the decode are queued apart: :func:`stage_planes` on a side stream, ahead of time, and
-:func:`decode_staged` on the stream that reads the tensor, once that stream has waited for the copy. A decode queued on
-a side stream to wait there for its copy would stall every kernel queued after it on any stream, since the image runs
-CUDA with one hardware queue (``CUDA_DEVICE_MAX_CONNECTIONS=1``)."""
+"""A lossless 12-bit form of bf16 tensors for copies from host to device: each element's sign and seven mantissa bits
+as one byte and its exponent as four bits above a per-tensor base, an element outside those sixteen exponents kept
+apart whole. :func:`stage_planes` queues the copy on a side stream, and :func:`decode_staged` rebuilds every bit on the
+stream that reads the tensor."""
 
 from __future__ import annotations
 
@@ -92,7 +85,9 @@ def stage_planes(encoded: Bf16Planes, buffer: torch.Tensor) -> None:
 
 def decode_staged(buffer: torch.Tensor, encoded: Bf16Planes, target: torch.Tensor) -> None:
     """Rebuild into ``target``, a contiguous bf16 tensor of ``encoded.numel`` elements at a 16-byte aligned address, the
-    tensor :func:`stage_planes` copied into ``buffer``, on the current stream, which must have waited for that copy."""
+    tensor :func:`stage_planes` copied into ``buffer``, on the current stream, which must have waited for that copy. A
+    decode queued on a side stream to wait there for its copy would stall every kernel queued after it on any stream,
+    since the image runs CUDA with one hardware queue (``CUDA_DEVICE_MAX_CONNECTIONS=1``)."""
     if target.dtype != torch.bfloat16 or not target.is_contiguous() or target.numel() != encoded.numel:
         raise ValueError(f"Planes of {encoded.numel} elements decode into as many contiguous bf16 elements.")
     if target.data_ptr() % _ALIGN:

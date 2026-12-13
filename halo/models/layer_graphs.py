@@ -1,10 +1,7 @@
 """CUDA graphs of a checkpointed decoder layer's training step. A family whose layer forward is graph-safe hands it to
 :func:`build_graphed_forward` with a key saying when a call is. Once three optimizer steps made the same calls, each
-layer's forward and backward are captured and replayed through one autograd function. As memory allows, a layer keeps
-the activations its forward wrote for its backward, or recomputes them from a graph that takes back the outputs its
-forward stashed (``halo/models/recompute_stash.py``), or replays its forward. Where the first layer's activations do not
-fit and the eager stash runs, no layer is captured: the eager stash holds more of the outputs a recompute reads than
-recompute graphs beside their pool. ``HALO_LAYER_GRAPHS=0`` turns it off."""
+layer's forward and backward are captured and replayed through one autograd function, which keeps, recomputes or
+replays the forward's activations for the backward as memory allows. ``HALO_LAYER_GRAPHS=0`` turns it off."""
 
 from __future__ import annotations
 

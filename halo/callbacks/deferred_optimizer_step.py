@@ -1,9 +1,7 @@
-"""Launches each optimizer step's fused AdamWBF16 kernels after the loop has read what the step's log needs. Hugging
-Face's loop steps the optimizer before ``on_step_end``, where the efficiency callback and the step's loss read for the
-log wait for the device; the host then logs, fetches the next batch and runs the next forward's preamble while the
-device has nothing queued. Deferred, the launches run in that stretch instead. The parameters take the same update from
-the same gradients, hyperparameters and seeds, bit for bit, before the next forward reads them.
-``HALO_DEFER_OPTIMIZER_STEP=0`` launches them inside the step."""
+"""Launches each optimizer step's fused AdamWBF16 kernels after the loop has read what the step's log needs, in the
+stretch where the host logs, fetches the next batch and runs the next forward's preamble while the device has nothing
+queued. The parameters take the same update from the same gradients, hyperparameters and seeds, bit for bit, before the
+next forward reads them. ``HALO_DEFER_OPTIMIZER_STEP=0`` launches them inside the step."""
 
 from transformers import TrainerCallback
 

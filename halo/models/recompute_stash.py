@@ -1,16 +1,8 @@
 """Outputs a gradient-checkpointed layer's forward keeps for the recompute in its backward, which then skips the work
-that made them. A family's layer forward plans a stash under the call's input, the tensor its checkpoint saves, from the
-sizes of its outputs ordered by the recompute each saves per byte, stashes the leading ones the plan allows, and the
-recompute takes them back. Stashing starts after three optimizer steps and fills the memory the largest of their reserved
-peaks leaves free beyond a headroom. ``HALO_RECOMPUTE_STASH=0`` turns it off.
-
-Where that memory leaves most calls of a forward only their first output, the earliest calls also hold the frozen weights
-their family names in pinned host memory from the end of their forward to their recompute, and the stash fills the
-device memory those leave. The latest calls then keep all their outputs, which the backward takes first, and the
-weights come back, latest call first, as it frees their room. A forward holds as many calls' weights as the link copies
-back in a share of the measured backward. ``HALO_HOST_WEIGHTS=0`` keeps every weight on the device. The copies back move
-each bf16 weight as 12-bit planes (:mod:`halo.kernels.weight_codec`), so the link brings back 4/3 as many weights in that
-share, and the layer's next call decodes them on its own stream; ``HALO_HOST_WEIGHT_CODEC=0`` copies their raw bytes."""
+that made them, in the memory three optimizer steps' reserved peaks leave free. Where that leaves most calls their
+first output alone, the earliest calls also hold their family's frozen weights in pinned host memory until their
+recompute, copied back as 12-bit planes (:mod:`halo.kernels.weight_codec`). ``HALO_RECOMPUTE_STASH=0``,
+``HALO_HOST_WEIGHTS=0`` and ``HALO_HOST_WEIGHT_CODEC=0`` turn off the stash, the held weights and their planes."""
 
 from __future__ import annotations
 

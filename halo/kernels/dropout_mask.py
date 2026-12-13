@@ -1,9 +1,7 @@
 """torch's CUDA dropout mask, rebuilt inside a kernel from the generator state ``torch.native_dropout`` draws it from,
 so a kernel makes the mask where it reads it instead of loading a stored one. :func:`draw_dropout` advances the
-generator as that call would and returns the state; a draw during a CUDA graph capture inside :func:`drawing_into_graph`
-reads the state from a buffer the graph's owner fills before each replay. Inside :func:`storing_dropout_bits`, a forward
-whose saved tensors last to its backward stores the masks it rebuilds as bits, one per element, for its backward to
-read in place of drawing them again."""
+generator as that call would; under :func:`drawing_into_graph` a captured draw reads the state from a buffer, and under
+:func:`storing_dropout_bits` a forward stores the masks it rebuilds as bits for its backward."""
 
 from __future__ import annotations
 

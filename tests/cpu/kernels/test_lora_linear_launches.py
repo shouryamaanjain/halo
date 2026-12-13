@@ -46,3 +46,7 @@ def test_the_forwards_column_tile_and_splits_follow_from_the_shape(k: int) -> No
     for m in range(1, 32769):
         orders = {lora_linear._down_launch(m, k, adapters)[1::2] for adapters in (1, 2, 3)}
         assert len(orders) == 1, (m, k, orders)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
