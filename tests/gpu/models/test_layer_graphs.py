@@ -43,8 +43,11 @@ HEAD_DIM = 64
 RANK = 8
 # A layer's stashed outputs at LENGTH tokens in the stash's order: the MLP's down, gate and up projections, then the
 # attention's q, k, v, gate and o, the first stashed with the low-rank activations of the seven LoRA projections and
-# the last norm's reciprocal standard deviations.
+# the last norm's reciprocal standard deviations, the last with the attention's output and log-sum-exp.
 _LOW_RANK_BYTES = 7 * LENGTH * RANK * torch.bfloat16.itemsize + family._rstd_bytes(LENGTH)
+_ATTENTION_BYTES = (
+    LENGTH * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_attention_heads"] * (HEAD_DIM * torch.bfloat16.itemsize + 4)
+)
 _WIDTHS = (
     TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
     TINY_MUSE_GLIMMER_TEXT_CONFIG["intermediate_size"],
@@ -56,7 +59,8 @@ _WIDTHS = (
     TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
 )
 STASH_SIZES = tuple(
-    LENGTH * width * torch.bfloat16.itemsize + _LOW_RANK_BYTES * (i == 0) for i, width in enumerate(_WIDTHS)
+    LENGTH * width * torch.bfloat16.itemsize + _LOW_RANK_BYTES * (i == 0) + _ATTENTION_BYTES * (i == len(_WIDTHS) - 1)
+    for i, width in enumerate(_WIDTHS)
 )
 FIRST_STASH_BYTES, FULL_STASH_BYTES = STASH_SIZES[0], sum(STASH_SIZES)
 REST_STASH_BYTES = FULL_STASH_BYTES - FIRST_STASH_BYTES
@@ -448,8 +452,9 @@ def test_each_capture_recomputes_around_the_outputs_it_stashed(model) -> None:
     counts = [graphs.stashed_count for graphs in _graphs_of(graphed[2])]
     assert counts == [1 + index % len(STASH_SIZES) for index in range(LAYERS)], counts
     # The low-rank activations and the last norm's reciprocal standard deviations close each stash, in the first
-    # output's bytes.
-    assert [len(graphs.stashed) for graphs in _graphs_of(graphed[2])] == [count + 2 for count in counts]
+    # output's bytes, and the attention's output and log-sum-exp follow o's, in its bytes.
+    closing = [count + 2 + 2 * (count == len(STASH_SIZES)) for count in counts]
+    assert [len(graphs.stashed) for graphs in _graphs_of(graphed[2])] == closing
     want = sum(sum(STASH_SIZES[:count]) for count in counts)
     assert live[CAPTURE_STEP] == want, f"the captures hold {live[CAPTURE_STEP]} bytes in their pool, not {want}"
     _same_run(_eager(model, steps), graphed)
@@ -955,17 +960,37 @@ def test_a_stashing_recompute_launches_no_last_norm(model) -> None:
     _same_run(eager, run)
 
 
+def test_a_recompute_given_o_runs_no_attention_forward(model) -> None:
+    """From the fourth step each layer's recompute takes the attention's output and log-sum-exp its forward stashed
+    beside o's output and runs no FA3 forward, so a step runs one a layer, not two, bit for bit."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps)
+    fwd, calls = torch.ops.flash_attn_3.fwd, []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return fwd(*args, **kwargs)
+
+    totals = [0]
+    with mock.patch.object(torch.ops.flash_attn_3, "fwd", counted):
+        run = _train(copy.deepcopy(model), steps, graphs=False, watch=lambda *_: totals.append(len(calls)))
+    counts = [after - before for before, after in zip(totals, totals[1:], strict=False)]
+    assert counts == [2 * LAYERS] * STASH_STEP + [LAYERS] * 2, counts
+    _same_run(eager, run)
+
+
 def test_the_eager_budget_leaves_each_later_layer_its_first_output(model) -> None:
     """A budget of one layer's eight outputs beside every other layer's first stashes all eight in the first layer and
     the first in each other, where stashing all eight in each layer while they fit would leave the last ones nothing; a
-    byte less stashes all but the last in the first layer. Two layers' first outputs stash in two layers. Bit for bit
-    each time."""
+    byte less stashes all but the last in the first layer, and in the second as many of its next outputs as the last
+    one's bytes hold. Two layers' first outputs stash in two layers. Bit for bit each time."""
     steps = _batches(STASH_STEP + 2)
     eager = _eager(model, steps)
     whole = FULL_STASH_BYTES + (LAYERS - 1) * FIRST_STASH_BYTES
+    partial = max(n for n in range(len(STASH_SIZES) - 1) if sum(STASH_SIZES[1 : 1 + n]) < STASH_SIZES[-1])
     for limit, known in (
         (whole, len(STASH_SIZES) + LAYERS - 1),
-        (whole - 1, len(STASH_SIZES) - 1 + LAYERS - 1),
+        (whole - 1, len(STASH_SIZES) - 1 + LAYERS - 1 + partial),
         (2 * FIRST_STASH_BYTES, 2),
     ):
         with mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, headroom, limit=limit: limit):
@@ -1671,6 +1696,9 @@ def run(ctx) -> dict:
     record_check(checks, "negative_control", lambda: test_another_dropout_draw_fails_the_comparison(model))
     record_check(checks, "eager_stash_skips", lambda: test_the_eager_stash_skips_the_stashed_projections(model))
     record_check(checks, "recompute_skips_last_norm", lambda: test_a_stashing_recompute_launches_no_last_norm(model))
+    record_check(
+        checks, "recompute_skips_attention", lambda: test_a_recompute_given_o_runs_no_attention_forward(model)
+    )
     record_check(
         checks,
         "eager_budget_reserves_firsts",

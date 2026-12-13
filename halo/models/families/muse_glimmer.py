@@ -6,6 +6,7 @@ cannot take runs upstream's forward, saved here as the reference."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections import Counter
 from dataclasses import dataclass
@@ -66,6 +67,11 @@ from halo.kernels.sandwich_norm import (
 )
 from halo.kernels.weight_codec import warm_weight_codec_kernels
 from halo.log import warn_once
+from halo.models.attention.fa3_varlen import (
+    direct_varlen_installed,
+    given_attention_outputs,
+    keeping_attention_outputs,
+)
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
@@ -511,16 +517,39 @@ def _stash_modules(layer: nn.Module, x: torch.Tensor, position_embeddings, kwarg
     return modules
 
 
-def _stash_sizes(modules: list[nn.Module], x: torch.Tensor) -> tuple[int, ...]:
+def _stash_sizes(modules: list[nn.Module], x: torch.Tensor, attention: int = 0) -> tuple[int, ...]:
     """Bytes of the outputs of ``modules`` on ``x``, the first with the low-rank activations of the LoRA ones and the
     last norm's reciprocal standard deviations, which a stashing call keeps whatever else it stashes: they spare its
-    recompute the dropout and the A product of each, and the last norm."""
+    recompute the dropout and the A product of each, and the last norm. The last with the ``attention`` bytes of the
+    attention's output and log-sum-exp, which o's stash keeps beside it to spare the recompute FA3's forward."""
     rows = x.numel() // x.shape[-1]
     sizes = [rows * module.out_features * x.element_size() for module in modules]
     if sizes:
         ranks = (module.r[module.active_adapters[0]] for module in modules if type(module) is lora_layer.Linear)
         sizes[0] += sum(rows * rank * x.element_size() for rank in ranks) + _rstd_bytes(rows)
+        sizes[-1] += attention
     return tuple(sizes)
+
+
+def _attention_stash_bytes(
+    attn: nn.Module, x: torch.Tensor, attention_mask: torch.Tensor | None, kwargs: dict, modules: list[nn.Module]
+) -> int:
+    """Bytes of the output and softmax log-sum-exp of ``attn``'s FA3 forward on ``x``, which a call stashing o's output
+    keeps beside it, where ``modules`` hold all eight projections, o last, and the attention runs FA3's direct varlen
+    call on every row, the one call that keeps and takes them: no softcap or sink, which leave it to FA3's entry; else
+    0."""
+    if (
+        len(modules) != 8
+        or attention_mask is not None
+        or attn.config._attn_implementation != "flash_attention_3"
+        or any(kwargs.get(name) is None for name in _VARLEN_KWARGS)
+        or kwargs.get("softcap")
+        or kwargs.get("s_aux") is not None
+        or not direct_varlen_installed()
+    ):
+        return 0
+    rows, heads = x.numel() // x.shape[-1], attn.config.num_attention_heads
+    return rows * heads * (attn.head_dim * x.element_size() + torch.float32.itemsize)
 
 
 def _rstd_bytes(rows: int) -> int:
@@ -641,18 +670,30 @@ def _decoder_layer_forward(
     # gradients.
     normed, hidden_states = sandwich_norm(hidden_states, norm.weight, norm.eps, folded, passes_input=True)
     modules = _stash_modules(self, normed, position_embeddings, attention_kwargs)
-    count = 0
+    count, attention = 0, 0
     if not known and cache is None:
-        count = plan_stash(self, layer_input, _stash_sizes(modules, normed), _frozen_weights(self))
-    # The stash holds the outputs, the MLP's three projections before the attention's five, then the low-rank
-    # activations of every LoRA projection among the modules and the last norm's reciprocal standard deviations.
+        attention = _attention_stash_bytes(self.self_attn, normed, attention_mask, attention_kwargs, modules)
+        count = plan_stash(self, layer_input, _stash_sizes(modules, normed, attention), _frozen_weights(self))
+    # The stash holds the outputs, the MLP's three projections before the attention's five, with o's the attention's
+    # output and log-sum-exp, then the low-rank activations of every LoRA projection among the modules and the last
+    # norm's reciprocal standard deviations.
     outputs, stashed_low_ranks, stashed_rstd = (known[:-2], known[-2], known[-1]) if known else ((), None, None)
+    outputs, given_attention = outputs[:8], tuple(outputs[8:])
+    kept_attention = [] if count == 8 and attention else None
     low_ranks = _LowRanks(modules, stashed_low_ranks, record=count > 0)
     mlp_projections = _Projections(outputs[:3], min(count, 3), low_ranks)
     attention_projections = _Projections(outputs[3:], max(count - 3, 0), low_ranks)
     if len(modules) > 3 and (known or count):
         attn_output, _ = _attention_parts(
-            self.self_attn, normed, position_embeddings, attention_mask, cache, attention_projections, attention_kwargs
+            self.self_attn,
+            normed,
+            position_embeddings,
+            attention_mask,
+            cache,
+            attention_projections,
+            attention_kwargs,
+            kept_attention,
+            given_attention,
         )
     else:
         attn_output, _ = self.self_attn(
@@ -678,7 +719,7 @@ def _decoder_layer_forward(
         kept = (*mlp_projections.kept, *attention_projections.kept)
         # Its first rows written by the last norm below, after the stash took the buffer.
         buffer = torch.empty(_rstd_bytes(rows) // torch.float32.itemsize, device=normed.device, dtype=torch.float32)
-        stash_output(self, layer_input, (*kept, low_ranks.buffer(normed), buffer))
+        stash_output(self, layer_input, (*kept, *(kept_attention or ()), low_ranks.buffer(normed), buffer))
         rstd = buffer[:rows]
     low_ranks.verify_taken()
     if stashed_rstd is not None:
@@ -703,10 +744,14 @@ def _attention_parts(
     cache,
     project: _Projections,
     kwargs: dict,
+    kept_attention: list[torch.Tensor] | None = None,
+    given_attention: tuple[torch.Tensor, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The kernel attention's output and weights, its q, k, v, gate and o projections at places 0 to 4 of ``project``:
     q, k and v in one call, with the gate where it runs on the kernels and draws nothing, since only then does running
-    it before the attention, not after as upstream does, leave every dropout draw and hook in upstream's order."""
+    it before the attention, not after as upstream does, leave every dropout draw and hook in upstream's order. Given
+    ``kept_attention``, the FA3 forward's output and log-sum-exp go into it; given ``given_attention``, an earlier
+    forward's, FA3 runs no forward."""
     input_shape = hidden_states.shape[:-1]
     head_shape = (*input_shape, -1, self.head_dim)
     cos, sin = position_embeddings if position_embeddings is not None else (None, None)
@@ -724,17 +769,27 @@ def _attention_parts(
     attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
         self.config._attn_implementation, glimmer.eager_attention_forward
     )
-    attn_output, attn_weights = attention_interface(
-        self,
-        query.transpose(1, 2),
-        key,
-        value,
-        attention_mask,
-        dropout=self.attention_dropout if self.training else 0.0,
-        scaling=self.scaling,
-        sliding_window=self.sliding_window,
-        **kwargs,
-    )
+    keeping = keeping_attention_outputs() if kept_attention is not None else contextlib.nullcontext([])
+    giving = given_attention_outputs([given_attention]) if given_attention else contextlib.nullcontext()
+    with keeping as kept, giving:
+        attn_output, attn_weights = attention_interface(
+            self,
+            query.transpose(1, 2),
+            key,
+            value,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            **kwargs,
+        )
+    if kept_attention is not None:
+        if len(kept) != 1:
+            raise RuntimeError(
+                f"{type(self).__name__}'s stash planned the attention's output beside o's, but the call ran "
+                f"{len(kept)} forwards of FA3's direct varlen call, not one."
+            )
+        kept_attention.extend(kept[0])
     (gate,) = gate if early_gate else project(hidden_states, (self.gate_proj, 3))
     attn_output = attn_output.reshape(*input_shape, -1)
     (out,) = project(sigmoid_gate(attn_output, gate, _lone_folded_input(self.o_proj, attn_output)), (self.o_proj, 4))

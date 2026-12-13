@@ -128,6 +128,47 @@ def test_a_softcapped_call_runs_fa3s_entry(entry):
     assert not torch.equal(got[0], _vjp(entry, CASES[0])[0]), "the softcap did not reach the kernel"
 
 
+def test_given_outputs_stand_in_for_the_forward():
+    """The installed direct call handed the output and log-sum-exp a call on the same inputs kept runs no FA3
+    forward, returns that output, and gives that call's gradients bit for bit, leaving the handed tensors without
+    autograd history. An output of another shape, a log-sum-exp laid out tokens first, a pair left untaken and a nested
+    hand-over or keep raise."""
+    direct = flash_utils._flash_varlen_fn
+    with fa3_varlen.keeping_attention_outputs() as kept:
+        expected = _vjp(direct, CASES[0])
+    assert len(kept) == 1 and torch.equal(kept[0][0], expected[0]), len(kept)
+    with (
+        mock.patch.object(torch.ops.flash_attn_3, "fwd", wraps=torch.ops.flash_attn_3.fwd) as forwards,
+        fa3_varlen.given_attention_outputs(kept),
+    ):
+        got = _vjp(direct, CASES[0])
+    assert forwards.call_count == 0, f"{forwards.call_count} FA3 forwards ran given the outputs"
+    assert got[0].data_ptr() == kept[0][0].data_ptr(), "the call returned another output than the one given"
+    assert kept[0][0].grad_fn is None and not kept[0][0].requires_grad, "the call gave the handed output a history"
+    _assert_identical(got, expected, "given outputs")
+    out, lse = kept[0]
+    refusals = (
+        (ValueError, lambda: _vjp(direct, CASES[0]), [(out[1:], lse)]),
+        (ValueError, lambda: _vjp(direct, CASES[0]), [(out, lse.t().contiguous().t())]),
+        (RuntimeError, lambda: None, kept),
+    )
+    for error, call, given in refusals:
+        try:
+            with fa3_varlen.given_attention_outputs(given):
+                call()
+        except error:
+            continue
+        raise AssertionError(f"given_attention_outputs raised no {error.__name__}")
+    for nested in (fa3_varlen.keeping_attention_outputs, lambda: fa3_varlen.given_attention_outputs([])):
+        with nested():
+            try:
+                with nested():
+                    pass
+            except RuntimeError:
+                continue
+        raise AssertionError("a keep or hand-over nested inside another")
+
+
 @gpu_test_main(exact_world_size=1, prefix="fa3_direct_varlen", partial_state=False)
 def run(ctx) -> dict:
     if not is_hopper_gpu():
@@ -149,6 +190,7 @@ def run(ctx) -> dict:
     record_check(checks, "negative_control", lambda: test_a_wrong_argument_fails_the_comparison(entry))
     record_check(checks, "transformers", test_transformers_reaches_the_direct_call)
     record_check(checks, "softcap", lambda: test_a_softcapped_call_runs_fa3s_entry(entry))
+    record_check(checks, "given_outputs", test_given_outputs_stand_in_for_the_forward)
     return {"checks": checks}
 
 

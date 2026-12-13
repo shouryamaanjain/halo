@@ -228,7 +228,10 @@ entry and 149 µs through the direct call. Its backward took 348 µs and 282 µs
 and 2 KV heads of width 128. A step of a short sequence waits on the host, so that time is step time there. FA3's own
 entry still runs a call under `torch.compile` and a call on tensors off CUDA. It also runs a call that passes an
 argument the function does not take: `seqused_*`, `qv`, descales, a softcap, `attention_chunk`, `num_splits`, `pack_gqa`, `sm_margin`,
-`return_attn_probs` or a keyword a later build adds. `HALO_FA3_DIRECT_VARLEN=0` keeps every call there
+`return_attn_probs` or a keyword a later build adds. Inside `keeping_attention_outputs` the direct call also hands its
+output and softmax log-sum-exp to a list, and inside `given_attention_outputs` it takes a pair an earlier call on the
+same inputs kept in place of running FA3's forward, which the Muse Glimmer recompute stash uses
+([Recompute stash](../models/muse-glimmer.md#recompute-stash)). `HALO_FA3_DIRECT_VARLEN=0` keeps every call there
 ([Environment variables](../reference/configuration-reference.md#environment-variables)).
 
 **Gradient checkpointing with EP.** EP MoE layers go through `enable_scoped_gradient_checkpointing`
