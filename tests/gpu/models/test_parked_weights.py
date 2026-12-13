@@ -3,7 +3,8 @@
 forward and its gradients, a clone, a concatenation, a copy to the host and the state dict, and a restore's bytes and
 its restart of the stash's measurement and the layer graphs' count. Muse Glimmer's frozen vision weights and input
 embedding parked by a text row's training forward, its losses and gradients unchanged, the vision weights brought back
-by an image row for good while the embedding stays, the embedding reading each distinct token's row once, and both kept
+by an image row for good while the embedding stays, the embedding reading each distinct token's row once with no
+host read, and NaN for a token off its table, and both kept
 on the device across ranks, with the knob off, outside a training forward and while trained. The embedding's normed
 rows read in place of its norm, bit for bit."""
 
@@ -12,10 +13,10 @@ import os
 from unittest import mock
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 
+from halo.kernels import row_gather
 from halo.models import layer_graphs, parked_weights, recompute_stash
 from halo.models.families import muse_glimmer as family
 from halo.models.parked_weights import is_parked, park_weights, restore_weights
@@ -179,24 +180,34 @@ def test_glimmer_parks_only_frozen_weights_in_a_single_rank_training_forward() -
 
 
 def test_a_parked_embedding_reads_each_distinct_row_once() -> None:
-    """Glimmer's input embedding, parked, reads each distinct token's row from the host once and returns what it
-    returned on the device, bit for bit."""
+    """Glimmer's input embedding, parked, reads each distinct token's row from the host once, with no host read, and
+    returns what it returned on the device, bit for bit; a token off its table gives a row of NaN."""
     torch.manual_seed(0)
     embedding = glimmer.MuseGlimmerTextNormedEmbedding(1000, WIDTH, padding_idx=0).to("cuda", torch.bfloat16)
     embedding.requires_grad_(False)
     ids = torch.randint(40, (2, 300), device="cuda")
     want = embedding(ids)
     park_weights(embedding, [embedding.weight])
-    read, lookup = [], F.embedding
+    named, launch = [], row_gather.launch
 
-    def counting(indices, weight, *args, **kwargs):
-        read.append(indices.numel())
-        return lookup(indices, weight, *args, **kwargs)
+    def keeping(kernel, grid, *args, **kwargs):
+        launch(kernel, grid, *args, **kwargs)
+        if kernel is row_gather._name_kernel:
+            named.append(args[1])
 
-    with mock.patch.object(F, "embedding", counting):
-        got = embedding(ids)
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        with mock.patch.object(row_gather, "launch", keeping):
+            got = embedding(ids)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
     assert is_parked(embedding.weight) and torch.equal(got, want)
-    assert read == [ids.unique().numel()] and read[0] < ids.numel(), read
+    flat = ids.reshape(-1)
+    readers = int((named[0][flat] == torch.arange(flat.numel(), device="cuda")).sum())
+    assert readers == ids.unique().numel() < ids.numel(), (readers, ids.unique().numel())
+    off = embedding(torch.tensor([[5, 1000]], device="cuda"))
+    assert off[0, 1].isnan().all() and not off[0, 0].isnan().any(), "a token off the table gave a row of numbers"
 
 
 def test_a_parked_normed_embedding_reads_its_normed_rows() -> None:

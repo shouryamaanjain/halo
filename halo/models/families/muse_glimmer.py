@@ -57,6 +57,7 @@ from halo.kernels.lora_linear import (
     warm_silu_glu_linear_kernels,
 )
 from halo.kernels.projection_gemm import warm_projection_gemm_kernels
+from halo.kernels.row_gather import warm_row_gather_kernels
 from halo.kernels.sandwich_norm import (
     MAX_SANDWICH_HIDDEN,
     sandwich_norm,
@@ -779,9 +780,8 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 takes_head = type(weight) is nn.Parameter and weight.shape[0] == vocab
                 if uses_fused_head() and takes_head and weight.dtype in _FUSED_HEAD_DTYPES:
                     warm_softcapped_head_kernels(weight)
-                # lookup_rows's distinct tokens, of a short and a long batch: torch's sort loads its kernels lazily.
-                for tokens in (16, 1 << 16):
-                    torch.unique(torch.arange(tokens, device=weight.device), return_inverse=True)
+                # lookup_rows's gather of the parked embedding's rows, as wide as the head's.
+                warm_row_gather_kernels(weight.device, weight.dtype, weight.shape[1])
     layouts = _glimmer_layouts(model)
     # The recompute stash encodes a layer's bf16 weights at their first hold and decodes them at each copy back.
     if uses_recompute_stash() and uses_host_weights() and uses_host_weight_codec():

@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from halo.env import env_flag
+from halo.kernels.row_gather import gather_rows
 from halo.models.layer_graphs import restart_capture_count
 from halo.models.recompute_stash import restart_peak_measurement
 from halo.runtime.ranks import is_global_main_process
@@ -52,10 +53,13 @@ def is_parked(parameter: torch.Tensor) -> bool:
 
 def lookup_rows(weight: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     """``weight``'s rows at ``indices``, as ``F.embedding`` reads them. A parked weight's distinct rows cross the host
-    link once each, since a batch of text repeats most of its tokens; the host waits to learn how many there are, so a
-    CUDA graph capture, which cannot wait, reads every row."""
+    link once each, since a batch of text repeats most of its tokens, with no host read for int64 indices
+    (:func:`gather_rows`); for others the host waits to learn how many there are. A CUDA graph capture reads every
+    row."""
     if not is_parked(weight) or torch.cuda.is_current_stream_capturing():
         return F.embedding(indices, weight)
+    if indices.dtype == torch.long:
+        return gather_rows(weight, indices)
     distinct, inverse = torch.unique(indices, return_inverse=True)
     return F.embedding(distinct, weight)[inverse]
 
