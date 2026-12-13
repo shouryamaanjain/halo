@@ -46,7 +46,7 @@ HEADROOM_FRACTION = 0.025
 # Share of a measured backward's time on the device that copying back the weights a forward held on the host may take,
 # at the link's measured rate: the first copies wait for the stash to free room, and the backward of a forward that
 # stashes more recomputes less than the measured one did.
-WEIGHT_COPY_SHARE = 0.6
+WEIGHT_COPY_SHARE = 0.64
 # Bytes the link's rate is timed over, and the alignment of each weight in pinned host memory.
 _PROBE_BYTES = 64 << 20
 _HOST_ALIGN = 4096
