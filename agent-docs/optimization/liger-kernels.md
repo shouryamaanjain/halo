@@ -222,7 +222,9 @@ One row-strided kernel pair (`halo/kernels/fused_glu.py`) serves every combine, 
 (`silu`, `gelu_tanh`, `clamped_silu`, `silu_then_clamp`, `gptoss`): the activation, the clamp placement and
 GptOss's `up + 1` are `tl.constexpr`, `alpha` and the bound runtime arguments. On a layer storing one fused
 `[gate | up]` projection, a latched `GluCombine` runs its packed form (`GluCombine.packed`), which reads
-both halves in place and writes one `[..., 2M]` gradient.
+both halves in place and writes one `[..., 2M]` gradient. A call given `into` writes its output into those rows of
+a wider buffer, as Muse Glimmer's down-projection fold lays out its input. The backward reads the output's gradient
+in whatever row layout it arrives.
 
 Each wrapped layer logs the executed path at construction (`grouped_mm=True, glu_combine=silu`, or
 `glu_combine=eager`, as every layer reads under `HALO_FUSED_GLU=0`); `tests/gpu/kernels/test_fused_glu.py`

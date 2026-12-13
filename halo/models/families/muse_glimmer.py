@@ -28,7 +28,7 @@ from halo.kernels.cross_entropy import (
     warm_fused_cross_entropy_kernels,
     warm_softcapped_head_kernels,
 )
-from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.gated_attention import (
     qk_norm_rope,
     rotary_tables,
@@ -507,10 +507,15 @@ def _lone_folded_input(module: nn.Module, like: torch.Tensor) -> torch.Tensor | 
 
 def _mlp_parts(mlp: nn.Module, x: torch.Tensor, project: _Projections) -> torch.Tensor:
     """``mlp``'s output on ``x``, its down, gate and up projections at places 0, 1 and 2 of ``project``, the gate and
-    up projections in one call."""
+    up projections in one call. The GLU kernel writes its output into the input the down projection's fold lays out,
+    where the fold takes it."""
     gate, up = project(x, (mlp.gate_proj, 1), (mlp.up_proj, 2))
     combine = _glu_combine(mlp)
-    hidden = combine(gate, up) if combine is not None else mlp.act_fn(gate) * up
+    if combine is None:
+        hidden = mlp.act_fn(gate) * up
+    else:
+        # The eager combine, under HALO_FUSED_GLU=0, returns a tensor of its own and writes no buffer.
+        hidden = combine(gate, up, _lone_folded_input(mlp.down_proj, gate) if fused_glu_enabled() else None)
     # An output the plan does not stash goes back to the allocator before the down projection allocates.
     del gate, up
     (out,) = project(hidden, (mlp.down_proj, 0))
@@ -712,11 +717,12 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
         hidden, intermediate, q_heads, kv_heads, head_dim, combine = layout
         widths = {hidden, intermediate, q_heads * head_dim, kv_heads * head_dim}
         # The fold's adapter ranks by input width: a gate and up pair's and q, k and v's on the hidden input, which the
-        # norms before write into the wider buffers, and o's on the attention's output, which the sigmoid gate does.
-        # Each folded GEMM's inner width is the input's and one to three ranks.
+        # norms before write into the wider buffers, o's on the attention's output, which the sigmoid gate does, and
+        # down's on the MLP's hidden activation, which the GLU does. Each folded GEMM's inner width is the input's and
+        # one to three ranks.
         fold_ranks = {
             width: {entry[3] for entry in layouts if len(entry) == 4 and entry[:3] == (device, dtype, width)}
-            for width in ((hidden, q_heads * head_dim) if uses_lora_fold() else ())
+            for width in ((hidden, q_heads * head_dim, intermediate) if uses_lora_fold() else ())
         }
         widths.update(
             width + count * rank for width, ranks in fold_ranks.items() for rank in ranks for count in (1, 2, 3)
@@ -732,6 +738,11 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
         if combine is not None:
             gate = torch.zeros(16, intermediate, device=device, dtype=dtype, requires_grad=True)
             combine(gate, torch.zeros_like(gate, requires_grad=True)).sum().backward()
+            # Into rows a rank wider, and from gradient rows as wide, as the down projection's fold lays them out.
+            for rank in sorted(fold_ranks.get(intermediate, ())):
+                wider = torch.zeros(16, intermediate + rank, device=device, dtype=dtype)
+                hidden_rows = combine(gate, torch.zeros_like(gate, requires_grad=True), wider[:, :intermediate])
+                hidden_rows.backward(torch.zeros_like(wider)[:, :intermediate])
 
 
 def _shifted_targets(
@@ -802,10 +813,10 @@ def _input_embedding_weights(model: nn.Module) -> list[nn.Parameter]:
 
 def _fold_layers(model: nn.Module) -> int:
     """Lay out the frozen base weights of each decoder layer in ``model`` for the fold of its LoRA projections, the
-    MLP's gate and up pair (see ``fold_base_weights``), the attention's q, k and v and its o projection (see
-    ``fold_trailing_weights``), and move them with each other frozen weight of ``model`` on the device that is past the
-    allocator's small pool and owns its storage alone, in the order their memory lies (see ``relay_weights``); returns
-    how many weights it laid out."""
+    MLP's gate and up pair (see ``fold_base_weights``), its down projection, the attention's q, k and v and its o
+    projection (see ``fold_trailing_weights``), and move them with each other frozen weight of ``model`` on the device
+    that is past the allocator's small pool and owns its storage alone, in the order their memory lies (see
+    ``relay_weights``); returns how many weights it laid out."""
     moves = []
     for layer in model.modules():
         if not isinstance(layer, glimmer.MuseGlimmerTextDecoderLayer):
@@ -816,6 +827,8 @@ def _fold_layers(model: nn.Module) -> int:
             rank = _adapter_rank(gate)
             if rank is not None and rank == _adapter_rank(up) and gate.active_adapters == up.active_adapters:
                 moves += plan_base_fold(gate.base_layer.weight, up.base_layer.weight, rank) or ()
+            if (rank := _adapter_rank(mlp.down_proj)) is not None:
+                moves += plan_trailing_fold([mlp.down_proj.base_layer.weight], rank) or ()
         if type(attn) is not glimmer.MuseGlimmerTextAttention:
             continue
         for group in ((attn.q_proj, attn.k_proj, attn.v_proj), (attn.o_proj,)):
@@ -864,8 +877,8 @@ def _fold_frozen_weights(composite: nn.Module) -> None:
         torch.cuda.reset_peak_memory_stats()
         if is_global_main_process():
             logger.info(
-                f"Laid out {folded} q, k, v, o, gate and up base weights of the decoder layers to fold their LoRA B "
-                "products into their GEMMs; HALO_LORA_FOLD=0 keeps them apart."
+                f"Laid out {folded} q, k, v, o, gate, up and down base weights of the decoder layers to fold their "
+                "LoRA B products into their GEMMs; HALO_LORA_FOLD=0 keeps them apart."
             )
 
 

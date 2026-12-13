@@ -127,6 +127,18 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
         (6144, QuackTile(256, 192)),
         (8192, None),
     ),
+    # The forward of down with its LoRA B product folded in, 20,032 wide, and its input gradient into the padded
+    # gradient, at the row counts the fold runs at: the fastest of 10 kernels each, timed as above at 1,024 and 2,048
+    # rows.
+    (6656, 20032, False): (
+        (1024, QuackTile(256, 208, cluster_m=1, cluster_n=2)),
+        (2048, QuackTile(256, 208)),
+        (3072, None),
+    ),
+    (20032, 6656, True): (
+        (1024, QuackTile(128, 256)),
+        (3072, None),
+    ),
     # The input gradients of q, k and v with their LoRA B products folded in, 6,720, 6,784 and 6,848 wide, into the
     # padded gradient. cuBLAS runs their forwards.
     (6720, 4096, True): (
@@ -152,10 +164,13 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
 # does not cover writing the input into the wider buffer. One trailing, the attention's o: its folded forward and
 # backward ran 11.9%, 8.9%, 8.4% and 6.2% faster at 1,024, 2,048, 4,096 and 6,144 rows. Three trailing, the attention's
 # q, k and v beside its frozen gate: their folded forward and backward, the gate on the input's window, ran 9.5%,
-# 7.1%, 2.6% and 4.3% faster at 1,024, 2,048, 4,096 and 6,144 rows, each GEMM on its fastest kernel.
+# 7.1%, 2.6% and 4.3% faster at 1,024, 2,048, 4,096 and 6,144 rows, each GEMM on its fastest kernel. One trailing on
+# an input 19,968 wide, the MLP's down: its folded GEMMs ran 13.3% and 4.8% faster at 1,024 and 2,048 rows, and 3.6%
+# and 1.1% slower at 4,096 and 6,144. A layout and input width take their own entry over the layout's.
 _FOLD_ROWS = {
     ("pair", 2): ((1, True), (3072, False), (5120, True), (8192, False)),
     ("trailing", 1): ((1, True), (8192, False)),
+    ("trailing", 1, 19968): ((1, True), (3072, False)),
     ("trailing", 3): ((1, True), (8192, False)),
 }
 
@@ -165,11 +180,12 @@ def uses_projection_gemm() -> bool:
     return env_flag("HALO_PROJECTION_GEMM", True)
 
 
-def folds_lora_at(rows: int, device: torch.device, layout: tuple[str, int]) -> bool:
-    """Whether the GEMMs of LoRA projections on one input run faster with their B products folded in, in the fold's
-    ``layout`` (its kind and how many it folds), at ``rows`` rows on ``device``: on the GPU the table was measured on,
-    with the table on, at the row counts ``_FOLD_ROWS`` names for that layout."""
-    entries = _FOLD_ROWS.get(layout)
+def folds_lora_at(rows: int, device: torch.device, layout: tuple[str, int], width: int) -> bool:
+    """Whether the GEMMs of LoRA projections on one input ``width`` wide run faster with their B products folded in, in
+    the fold's ``layout`` (its kind and how many it folds), at ``rows`` rows on ``device``: on the GPU the table was
+    measured on, with the table on, at the row counts ``_FOLD_ROWS`` names for that layout and width, or else for that
+    layout."""
+    entries = _FOLD_ROWS.get((*layout, width), _FOLD_ROWS.get(layout))
     if entries is None or device.type != "cuda" or not uses_projection_gemm():
         return False
     if not _on_table_gpu(device.index if device.index is not None else torch.cuda.current_device()):

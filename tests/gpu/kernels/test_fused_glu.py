@@ -101,6 +101,47 @@ def test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dty
         assert torch.equal(packed_in.grad, torch.cat([gate.grad, up.grad], dim=-1))
 
 
+def test_a_combine_into_wider_rows_is_its_own_output_bit_for_bit(combine):
+    """Written into rows of a wider buffer, as the down projection's fold lays out its input, the output is the one the
+    combine returns alone and the buffer's other columns keep their values; a gradient in rows as wide gives the same
+    gradients. A store or load at the output's width rather than its rows' stride puts rows over one another."""
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    shape, extra, sentinel = (3, 111, 704), 64, 7.0
+
+    def randn() -> torch.Tensor:
+        return torch.randn(*shape, generator=generator, device="cuda", dtype=torch.bfloat16) * 3
+
+    gate, up, grad = randn(), randn(), randn()
+    alone_gate, alone_up = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    alone = combine(alone_gate, alone_up)
+    alone.backward(grad)
+    width = shape[-1]
+    wider = torch.full((*shape[:-1], width + extra), sentinel, device="cuda", dtype=torch.bfloat16)
+    into_gate, into_up = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    out = combine(into_gate, into_up, wider[..., :width])
+    assert out.data_ptr() == wider.data_ptr() and out.stride() == wider[..., :width].stride()
+    assert torch.equal(out, alone)
+    assert bool((wider[..., width:] == sentinel).all()), "the combine wrote past its rows' width"
+    grad_rows = torch.full_like(wider, sentinel)
+    grad_rows[..., :width] = grad
+    out.backward(grad_rows[..., :width])
+    assert torch.equal(into_gate.grad, alone_gate.grad) and torch.equal(into_up.grad, alone_up.grad)
+
+
+def test_a_combine_refuses_a_buffer_of_another_layout():
+    gate = torch.zeros(4, 64, device="cuda", dtype=torch.bfloat16)
+    for into in (
+        torch.zeros(4, 65, device="cuda", dtype=torch.bfloat16)[:, :63],
+        torch.zeros(64, 4, device="cuda", dtype=torch.bfloat16).t(),
+        torch.zeros(4, 64, device="cuda", dtype=torch.float32),
+    ):
+        try:
+            GluCombine.silu()(gate, gate, into)
+        except ValueError:
+            continue
+        raise AssertionError(f"wrote into a {into.dtype} {tuple(into.shape)} buffer of strides {into.stride()}")
+
+
 def test_packed_glu_keeps_leading_dims():
     gate_up = torch.randn(2, 5, 2 * 64, device="cuda", requires_grad=True)
     out = GluCombine.gelu_tanh().packed(gate_up)
@@ -316,6 +357,15 @@ def run(ctx) -> dict:
                     f"packed_clamped_glu_is_bit_identical_to_the_separate_halves[{combine.name}-{dtype}-{width}]",
                     lambda: test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width),
                 )
+    for combine, _ in STANDARD_PAIRS:
+        record_check(
+            checks,
+            f"combine_into_wider_rows_is_its_own_output[{combine.name}]",
+            lambda: test_a_combine_into_wider_rows_is_its_own_output_bit_for_bit(combine),
+        )
+    record_check(
+        checks, "combine_refuses_a_buffer_of_another_layout", test_a_combine_refuses_a_buffer_of_another_layout
+    )
     record_check(checks, "packed_glu_keeps_leading_dims", test_packed_glu_keeps_leading_dims)
     record_check(checks, "gptoss_fp32_matches_eager", test_gptoss_fp32_matches_eager)
     record_check(checks, "gptoss_bf16_matches_eager", test_gptoss_bf16_matches_eager)

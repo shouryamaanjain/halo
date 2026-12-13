@@ -155,10 +155,10 @@ def _train(
     ``accumulate`` a backward each. Returns the losses, the adapter weights after and the session; ``watch(step,
     session)`` runs after each step, and ``before_backward(step)`` between a summed loss's forwards and its backward.
     ``host_weights`` lets the eager stash hold frozen weights on the host, copied back as 12-bit planes with ``codec``,
-    and ``fold`` lays out ``model``'s q, k, v, o, gate and up base weights for their fold first: a deepcopy lays them
-    out contiguous again."""
+    and ``fold`` lays out ``model``'s q, k, v, o, gate, up and down base weights for their fold first: a deepcopy
+    lays them out contiguous again."""
     if fold:
-        assert family._fold_layers(model) == 6 * LAYERS, "the fold laid out fewer than each layer's six projections"
+        assert family._fold_layers(model) == 7 * LAYERS, "the fold laid out fewer than each layer's seven projections"
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
     losses = []
     with _session(graphs, host_weights, codec) as session:
@@ -1118,9 +1118,9 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool
     off the budget keeps one layer's outputs whole. The codec copies back as 12-bit planes each held storage with few
     enough elements outside its sixteen exponents, and the rest raw: only copies run on the side stream, each stage
     behind a long copy there, and the layer's next call decodes the planes on its own stream once the copy is in, every
-    bit; with its knob off the weights come back raw. With ``fold`` the q, k, v, o, gate and up base weights sit in
-    the buffers of their fold, and the stash holds each buffer whole, its B columns too: the tiny k and v buffers' zero
-    columns come back raw."""
+    bit; with its knob off the weights come back raw. With ``fold`` the q, k, v, o, gate, up and down base weights sit
+    in the buffers of their fold, and the stash holds each buffer whole, its B columns too: the tiny k and v buffers'
+    zero columns come back raw."""
     steps = _batches(STASH_STEP + 2)
     eager = _eager(model, steps, fold=fold)
     probe = copy.deepcopy(model)
@@ -1231,8 +1231,8 @@ def _step_grads(model, batch, seed: int = 1234, fold: bool = False) -> tuple[tor
     """One step's loss and adapter gradients from the generator at ``seed``, nothing stashed."""
     with _session(graphs=False), mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}):
         if fold:
-            assert family._fold_layers(model) == 6 * LAYERS, (
-                "the fold laid out fewer than each layer's six projections"
+            assert family._fold_layers(model) == 7 * LAYERS, (
+                "the fold laid out fewer than each layer's seven projections"
             )
         torch.cuda.manual_seed(seed)
         loss = _loss(model, batch)
@@ -1247,16 +1247,16 @@ def _worst_step(candidate, reference) -> float:
 
 
 def test_folded_layers_give_the_unfolded_gradients(model) -> None:
-    """Every layer's q, k and v, its o projection and its gate and up pair run folded in its forward and its recompute,
-    and a step's loss and adapter gradients sit from the unfolded layers' at most 1.5 times as far as upstream's layers
-    (kernels off, the same masks) do, and a quarter as far as a step on other masks. The tiny step carries bf16 rounding
-    into its gradients at 10 to 20%, so rounding sets the bound."""
+    """Every layer's q, k and v, its o projection, its gate and up pair and its down projection run folded in its
+    forward and its recompute, and a step's loss and adapter gradients sit from the unfolded layers' at most 1.5 times
+    as far as upstream's layers (kernels off, the same masks) do, and a quarter as far as a step on other masks. The
+    tiny step carries bf16 rounding into its gradients at 10 to 20%, so rounding sets the bound."""
     batch = _batch(LENGTH, 0)
     plain = _step_grads(copy.deepcopy(model), batch)
     with mock.patch.object(lora_linear._Folded, "apply", wraps=lora_linear._Folded.apply) as calls:
         folded = _step_grads(copy.deepcopy(model), batch, fold=True)
-    # q, k and v, o, and the pair, in the forward and the recompute of each layer.
-    assert calls.call_count == 6 * LAYERS, f"{calls.call_count} folded calls in the forwards and recomputes"
+    # q, k and v, o, the pair and down, in the forward and the recompute of each layer.
+    assert calls.call_count == 8 * LAYERS, f"{calls.call_count} folded calls in the forwards and recomputes"
     with mock.patch.dict(os.environ, {"HALO_MUSE_GLIMMER_KERNELS": "0"}):
         upstream = _step_grads(copy.deepcopy(model), batch)
     other = _step_grads(copy.deepcopy(model), batch, seed=99)

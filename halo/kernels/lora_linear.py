@@ -1768,7 +1768,7 @@ def _fold_layout(like: torch.Tensor, linears: Sequence[LinearWeights]) -> tuple[
         )
         or not 0.0 < lora[0].dropout_p < 1.0
         or not supports_fused_dropout(rows, width, rank, like.dtype, like.device)
-        or not folds_lora_at(rows, like.device, layout.key)
+        or not folds_lora_at(rows, like.device, layout.key, width)
     ):
         return None
     return rank, layout

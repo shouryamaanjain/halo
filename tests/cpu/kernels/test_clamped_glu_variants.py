@@ -146,7 +146,8 @@ class _RecordedKernel:
     def __init__(self):
         self.calls: list[GluCombine] = []
 
-    def apply(self, gate: torch.Tensor, up: torch.Tensor, combine) -> torch.Tensor:
+    def apply(self, gate: torch.Tensor, up: torch.Tensor, combine, into: torch.Tensor | None) -> torch.Tensor:
+        assert into is None, "a combine called without a buffer handed the kernel one"
         self.calls.append(combine)
         return _combine_math(gate, up, combine)
 

@@ -212,6 +212,21 @@ def test_strided_operands_take_the_kernels() -> None:
         assert _built_kernels() == built, f"strided operands built {_built_kernels() - built} kernels past the warm-up"
 
 
+def test_the_fold_rows_go_by_width() -> None:
+    """On the H100 SXM a lone trailing fold looks its rows up by its input's width: Muse Glimmer's down projection,
+    19,968 wide, folds below 3,072 rows alone, and its output projection, 4,096 wide in that layout, at every row count
+    to 8,192."""
+    if not projection_gemm._on_table_gpu(torch.cuda.current_device()):
+        log("SKIP: the table was measured on the H100 SXM")
+        return
+    rows = (1, 1024, 3071, 3072, 4096, 6144, 8191)
+    trailing = ("trailing", 1)
+    down = [projection_gemm.folds_lora_at(m, DEVICE, trailing, 19968) for m in rows]
+    assert down == [True, True, True, False, False, False, False], down
+    o = [projection_gemm.folds_lora_at(m, DEVICE, trailing, 4096) for m in rows]
+    assert all(o), o
+
+
 def test_the_measured_table() -> None:
     """On the H100 SXM, each entry of the table runs its kernel, within one rounding of cuBLAS at its first row count
     on the epilogue its projections run, and the warm-up builds each one of a model's widths and none of another's."""
@@ -327,6 +342,7 @@ def run(ctx) -> dict:
     record_check(checks, "no_compile_after_the_warm_up", test_no_compile_after_the_warm_up)
     record_check(checks, "strided_operands", test_strided_operands_take_the_kernels)
     record_check(checks, "the_measured_table", test_the_measured_table)
+    record_check(checks, "fold_rows_by_width", test_the_fold_rows_go_by_width)
     record_check(checks, "shared_input_linears_run_it", test_shared_input_linears_run_it)
     return {"checks": checks}
 

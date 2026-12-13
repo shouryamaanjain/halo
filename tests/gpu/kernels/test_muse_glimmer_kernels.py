@@ -23,7 +23,7 @@ from transformers.masking_utils import create_causal_mask, create_sliding_window
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.kernels import gated_attention, sandwich_norm, triton_launch
+from halo.kernels import fused_glu, gated_attention, sandwich_norm, triton_launch
 from halo.kernels import lora_linear as lora_kernels
 from halo.kernels.dropout_mask import storing_dropout_bits
 from halo.kernels.lora_linear import LinearWeights, shared_input_linears
@@ -63,6 +63,8 @@ _KERNELS = (
     lora_kernels._sum_splits_kernel,
     lora_kernels._fold_b_copy_kernel,
     gated_attention._rotary_tables_kernel,
+    fused_glu._glu_fwd_kernel,
+    fused_glu._glu_bwd_kernel,
 )
 _ENTRY_POINTS = ("sandwich_norm", "sandwich_residual", "qk_norm_rope", "sigmoid_gate", "shared_input_linears")
 
@@ -518,8 +520,9 @@ def test_no_compile_after_the_warm_up():
         with storing_dropout_bits():
             _model_run(model, "1", _tokens(length))
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
-    # The q, k, v, o, gate and up projections folded, laid out as a composite's first training forward lays them out.
-    assert family._fold_layers(model) == 6 * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
+    # The q, k, v, o, gate, up and down projections folded, laid out as a composite's first training forward lays them
+    # out.
+    assert family._fold_layers(model) == 7 * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
     for length in lengths:
         _model_run(model, "1", _tokens(length))
         with storing_dropout_bits():
@@ -527,6 +530,21 @@ def test_no_compile_after_the_warm_up():
     assert _compiled_binaries() == warm, (
         f"{_compiled_binaries() - warm} binaries compiled for the fold after the warm-up"
     )
+
+
+def test_the_warm_up_builds_each_folded_gemms_width():
+    """The warm-up hands the projection GEMMs every width a folded GEMM reads: the hidden input's, the attention
+    output's and the GLU's, each one to three ranks wider, so a fold compiles nothing in a step where the table names a
+    kernel for those widths, as it does for the reference row's."""
+    config = TINY_MUSE_GLIMMER_TEXT_CONFIG
+    model = _tiny_model(torch.bfloat16)
+    with knob("1"), mock.patch.object(family, "warm_projection_gemm_kernels") as warm:
+        family.warm_muse_glimmer_kernels(model)
+    widths = set().union(*(set(call.args[2]) for call in warm.call_args_list))
+    inputs = (config["hidden_size"], config["num_attention_heads"] * config["head_dim"], config["intermediate_size"])
+    # The tiny model's adapters are rank 8.
+    want = {width + count * 8 for width in inputs for count in (1, 2, 3)}
+    assert want <= widths, f"the warm-up left out {sorted(want - widths)}"
 
 
 def test_a_removed_warm_up_is_caught_by_the_count():
@@ -600,12 +618,24 @@ def test_a_flash_composite_call_builds_no_masks():
 
 # (rows, in_features, the LoRA projections' out_features, rank) of folded projections, by the call that folds them:
 # the tiny model's widths, on cuBLAS, and the reference row's, on the GEMM table's tiles, of the MLP's gate and up pair,
-# the attention's q, k and v beside its frozen gate, whose out_features comes last, and the attention's o.
+# the attention's q, k and v beside its frozen gate, whose out_features comes last, the attention's o and the MLP's
+# down, which folds below 3,072 rows of its width.
 FOLD_SHAPES = {
     "gate_up": ((96, 128, (256, 256), 8), (1024, 6656, (19968, 19968), 64)),
     "qkv": ((96, 128, (128, 64, 64, 128), 8), (1024, 6656, (4096, 256, 256, 4096), 64)),
     "o": ((96, 128, (256,), 8), (1024, 4096, (6656,), 64)),
+    "down": ((96, 256, (128,), 8), (1024, 19968, (6656,), 64), (2048, 19968, (6656,), 64)),
 }
+
+
+def test_the_down_fold_stops_where_its_gemms_ran_slower():
+    """At the reference row's widths the down projection folds below 3,072 rows and o at every row count to 8,192."""
+    for kind, in_features in (("down", 19968), ("o", 4096)):
+        _, folded, _, _ = _fold_linears(kind, 16, in_features, (6656,), 64)
+        for rows in (1024, 2048, 3071, 3072, 4096, 6144):
+            like = torch.empty(rows, in_features, device="cuda", dtype=torch.bfloat16)
+            taken = lora_kernels.folded_input(like, folded) is not None
+            assert taken == (kind == "o" or rows < 3072), f"{kind} on {rows} rows: fold taken {taken}"
 
 
 def _fold_linears(kind: str, rows: int, in_features: int, outs: tuple[int, ...], rank: int):
@@ -810,7 +840,7 @@ def test_masks_stored_as_bits_change_no_result(kind: str, shape: tuple):
 
 
 def test_the_fold_relays_every_frozen_weight_in_address_order():
-    """The fold lays out the q, k, v, o, gate and up weights and copies each other frozen weight past the size it
+    """The fold lays out the q, k, v, o, gate, up and down weights and copies each other frozen weight past the size it
     leaves alone into a storage of its own, reading them in the order their memory lies, not the modules', each
     keeping its values; the adapters stay where they are."""
     model = _tiny_model(torch.bfloat16)
@@ -825,7 +855,7 @@ def test_the_fold_relays_every_frozen_weight_in_address_order():
     assert addresses != sorted(addresses), "the weights' memory lies in the modules' order, which tells nothing"
     adapters = {id(p): p.data_ptr() for p in model.parameters() if p.requires_grad}
     with mock.patch.object(family, "_SMALL_POOL_BYTES", 0), _CopyReads() as reads:
-        assert family._fold_layers(model) == 6 * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
+        assert family._fold_layers(model) == 7 * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
     assert reads.sources == sorted(addresses), "the relay read the weights out of the order their memory lies"
     for p, value, address in zip(frozen, values, addresses, strict=True):
         assert p.data_ptr() != address and torch.equal(p, value), "the relay left a weight or changed its values"
@@ -1013,6 +1043,9 @@ def run(ctx) -> dict:
             f"shared_input_linears[fused={fused}]",
             lambda: test_linears_on_one_input_match_each_alone(fused),
         )
+    record_check(
+        checks, "down_fold_stops_where_its_gemms_ran_slower", test_the_down_fold_stops_where_its_gemms_ran_slower
+    )
     for kind, shapes in FOLD_SHAPES.items():
         for shape in shapes:
             record_check(
@@ -1056,6 +1089,7 @@ def run(ctx) -> dict:
     record_check(checks, "adapted_gate_draw_order", test_an_adapted_gate_draws_after_the_attention)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up)
     record_check(checks, "no_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
+    record_check(checks, "warm_up_folded_widths", test_the_warm_up_builds_each_folded_gemms_width)
     record_check(checks, "flash_composite_builds_no_masks", test_a_flash_composite_call_builds_no_masks)
     return {"checks": checks}
 

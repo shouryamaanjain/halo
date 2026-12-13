@@ -1,6 +1,7 @@
 """Fused GLU combines for MoE expert compute: one row-strided Triton kernel pair serves SiLU, tanh-GELU and the clamped
 SwiGLU family. :meth:`GluCombine.packed` reads a fused ``[gate | up]`` projection in place and returns its gradient as
-one buffer, so the expert path copies on neither side of the activation."""
+one buffer, so the expert path copies on neither side of the activation. A combine can write its output into rows of a
+wider buffer, and the backward reads the output's gradient in whatever row layout it comes."""
 
 from __future__ import annotations
 
@@ -124,6 +125,7 @@ def _glu_fwd_kernel(
     width,
     stride_gate,
     stride_up,
+    stride_out,
     alpha,
     limit,
     ACTIVATION: tl.constexpr,
@@ -149,7 +151,7 @@ def _glu_fwd_kernel(
         else:
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+        tl.store(out_ptr + row * stride_out + cols, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -163,6 +165,7 @@ def _glu_bwd_kernel(
     width,
     stride_gate,
     stride_up,
+    stride_dout,
     stride_dgate,
     stride_dup,
     alpha,
@@ -181,7 +184,7 @@ def _glu_bwd_kernel(
         mask = col_mask & (row < n_rows)
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
+        dout = tl.load(dout_ptr + row * stride_dout + cols, mask=mask).to(tl.float32)
         if ACTIVATION == 0:
             sigmoid = tl.sigmoid(gate)
             activated = gate * sigmoid
@@ -206,9 +209,22 @@ def _glu_bwd_kernel(
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as ``[rows, width]``: a view where its rows lie in its own memory, possibly apart, otherwise a copy."""
     if t.stride(-1) != 1:
         t = t.contiguous()
     return t.reshape(-1, t.shape[-1])
+
+
+def _row_view(t: torch.Tensor, width: int) -> torch.Tensor | None:
+    """``t`` as a view of ``[rows, width]`` rows, possibly apart by more than ``width``; ``None`` where its layout has
+    none."""
+    if t.dim() < 2 or t.stride(-1) != 1:
+        return None
+    try:
+        rows = t.view(-1, width)
+    except RuntimeError:
+        return None
+    return rows if rows.stride(0) >= width else None
 
 
 def _kernel_args(combine: GluCombine) -> dict:
@@ -221,11 +237,17 @@ def _kernel_args(combine: GluCombine) -> dict:
     }
 
 
-def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+def _glu_forward(
+    gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """The combine of ``[rows, width]`` ``gate`` and ``up``, written into ``out`` rows where given."""
     n_rows, width = gate.shape
-    out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if out is None:
+        out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate, up, out, n_rows, width, gate.stride(0), up.stride(0), out.stride(0), **_kernel_args(combine), **tile
+    )
     return out
 
 
@@ -239,16 +261,18 @@ def _glu_backward(
 ) -> None:
     n_rows, width = gate.shape
     grid, tile = _glu_launch(n_rows, width)
+    grad_rows = _as_rows(grad_out)
     _glu_bwd_kernel[grid](
         gate,
         up,
-        grad_out.contiguous().view(n_rows, width),
+        grad_rows,
         dgate,
         dup,
         n_rows,
         width,
         gate.stride(0),
         up.stride(0),
+        grad_rows.stride(0),
         dgate.stride(0),
         dup.stride(0),
         **_kernel_args(combine),
@@ -258,12 +282,22 @@ def _glu_backward(
 
 class _FusedGLU(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    def forward(
+        ctx, gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, into: torch.Tensor | None
+    ) -> torch.Tensor:
         shape = gate.shape
         gate2d, up2d = _as_rows(gate), _as_rows(up)
+        out = None
+        if into is not None:
+            out = _row_view(into, shape[-1])
+            if into.shape != shape or into.dtype != gate.dtype or into.device != gate.device or out is None:
+                raise ValueError(
+                    f"A GLU combine writes into a buffer of its gate's shape, dtype and device whose rows are "
+                    f"row-major, not a {into.dtype} {tuple(into.shape)} one of strides {into.stride()}."
+                )
         ctx.save_for_backward(gate2d, up2d)
         ctx.combine, ctx.shape = combine, shape
-        return _glu_forward(gate2d, up2d, combine).view(shape)
+        return _glu_forward(gate2d, up2d, combine, out).view(shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -273,7 +307,7 @@ class _FusedGLU(torch.autograd.Function):
             torch.empty_like(up, memory_format=torch.contiguous_format),
         )
         _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine)
-        return dgate.view(ctx.shape), dup.view(ctx.shape), None
+        return dgate.view(ctx.shape), dup.view(ctx.shape), None, None
 
 
 class _FusedPackedGLU(torch.autograd.Function):
@@ -339,9 +373,11 @@ class GluCombine:
             return "gptoss"
         return "silu_then_clamp" if self.clamp_activated else "clamped_silu"
 
-    def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    def __call__(self, gate: torch.Tensor, up: torch.Tensor, into: torch.Tensor | None = None) -> torch.Tensor:
+        """The combine of ``gate`` and ``up``. On the kernel it is written into ``into`` where given, a view of
+        ``gate``'s shape whose rows may sit apart in a wider buffer; the eager combine returns a tensor of its own."""
         if gate.is_cuda and fused_glu_enabled():
-            return _FusedGLU.apply(gate, up, self)
+            return _FusedGLU.apply(gate, up, self, into)
         return self._eager(gate, up)
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
