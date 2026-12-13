@@ -234,6 +234,20 @@ class ScriptedDevice:
     def allocated(self, *args, **kwargs) -> int:
         return int(ALLOCATED_GIB[self.step] * GIB)
 
+    def reserved(self, *args, **kwargs) -> int:
+        return 2 * self.allocated()
+
+    def peak_allocated(self, *args, **kwargs) -> int:
+        return 3 * self.allocated() // 2
+
+    def memory_stats(self, *args, **kwargs) -> dict:
+        """The allocator's statistics as ``torch.cuda.memory_stats_as_nested_dict`` nests them, holding what the
+        counters return: no reserved peak, which reads 0 as the unscripted ``max_memory_reserved`` does."""
+        return {
+            "allocated_bytes": {"all": {"current": self.allocated(), "peak": self.peak_allocated()}},
+            "reserved_bytes": {"all": {"current": self.reserved()}},
+        }
+
     def event(self, *args, **kwargs) -> _ScriptedEvent:
         return _ScriptedEvent(self)
 
@@ -249,8 +263,9 @@ class ScriptedDevice:
                     "synchronize": lambda *args, **kwargs: None,
                     "reset_peak_memory_stats": lambda *args, **kwargs: None,
                     "memory_allocated": self.allocated,
-                    "memory_reserved": lambda *args, **kwargs: 2 * self.allocated(),
-                    "max_memory_allocated": lambda *args, **kwargs: 3 * self.allocated() // 2,
+                    "memory_reserved": self.reserved,
+                    "max_memory_allocated": self.peak_allocated,
+                    "memory_stats_as_nested_dict": self.memory_stats,
                 }
                 for name, call in calls.items():
                     stack.enter_context(patch.object(torch.cuda, name, call))
