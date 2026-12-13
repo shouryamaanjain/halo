@@ -1115,26 +1115,29 @@ def _host_link(limit: int, held_layers: float, measured: list):
 def _host_plan_known(weight_bytes: int, held_layers: int) -> int:
     """The projections a step's recomputes take stashed outputs for, under a budget of every layer's first output and
     one layer's other seven, with ``held_layers`` layers' weights away: the room they leave keeps the latest layers'
-    outputs whole, and one layer before them what is left."""
+    outputs but their last, one layer before them what is left of those, and the latest layers' last outputs with what
+    remains."""
     room = REST_STASH_BYTES + held_layers * weight_bytes
-    whole = room // REST_STASH_BYTES
-    spare = room - whole * REST_STASH_BYTES
-    partial = max(n for n in range(len(STASH_SIZES)) if sum(STASH_SIZES[1 : 1 + n]) <= spare)
-    return LAYERS - whole - 1 + 1 + partial + whole * len(STASH_SIZES)
+    inner = REST_STASH_BYTES - STASH_SIZES[-1]
+    whole = room // inner
+    spare = room - whole * inner
+    partial = max(n for n in range(len(STASH_SIZES) - 1) if sum(STASH_SIZES[1 : 1 + n]) <= spare)
+    lasts = min((spare - sum(STASH_SIZES[1 : 1 + partial])) // STASH_SIZES[-1], whole)
+    return LAYERS - whole + partial + whole * (len(STASH_SIZES) - 1) + lasts
 
 
 def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool = False) -> None:
     """A budget of every layer's first output and one layer's other seven, and a link that copies two layers' weights
     back in its share of the backward: the first two layers hold their frozen weights on the host from their forward to
     their recompute, reading the pinned copies in place meanwhile, and the room they leave keeps the latest layers'
-    outputs whole, where the budget alone keeps one layer's. The device holds the stash and gives up the weights' bytes,
-    every weight is back on the device after each step, and the steps match the eager ones bit for bit; with the knob
-    off the budget keeps one layer's outputs whole. The codec copies back as 12-bit planes each held storage with few
-    enough elements outside its sixteen exponents, and the rest raw: only copies run on the side stream, each stage
-    behind a long copy there, and the layer's next call decodes the planes on its own stream once the copy is in, every
-    bit; with its knob off the weights come back raw. With ``fold`` the q, k, v, o, gate, up and down base weights sit
-    in the buffers of their fold, and the stash holds each buffer whole, its B columns too: the tiny k and v buffers'
-    zero columns come back raw."""
+    outputs but their last, where the budget alone keeps one layer's outputs whole. The device holds the stash and
+    gives up the weights' bytes, every weight is back on the device after each step, and the steps match the eager ones
+    bit for bit; with the knob off the budget keeps one layer's outputs whole. The codec copies back as 12-bit planes
+    each held storage with few enough elements outside its sixteen exponents, and the rest raw: only copies run on the
+    side stream, each stage behind a long copy there, and the layer's next call decodes the planes on its own stream
+    once the copy is in, every bit; with its knob off the weights come back raw. With ``fold`` the q, k, v, o, gate, up
+    and down base weights sit in the buffers of their fold, and the stash holds each buffer whole, its B columns too:
+    the tiny k and v buffers' zero columns come back raw."""
     steps = _batches(STASH_STEP + 2)
     eager = _eager(model, steps, fold=fold)
     probe = copy.deepcopy(model)

@@ -213,14 +213,16 @@ class _Budget:
         return start.elapsed_time(end) / 1e3 * self.calls_per_forward / (self.calls_per_forward - 1)
 
     def _weight_plan(self, device: torch.device) -> tuple[tuple[int, bool], ...] | None:
-        """For each call of a forward, how many leading outputs it stashes and whether it holds its weights on the host.
-        Every call stashes its first output and the latest calls all of theirs, since the backward takes those back
-        first, and one call before them what is left. The earliest calls hold their weights: as many as the link copies
-        back in ``WEIGHT_COPY_SHARE`` of the last measured backward, as 12-bit planes where the codec is on and some of
-        the weights are bf16, and no more than leave every call but one its whole stash. ``None`` where all but one call keep their whole stash without, the measured
-        steps timed no backward, or no call would hold its weights; the budget then stashes what fits. A weight whose
-        planes would keep too many elements apart copies its raw bytes, more than the plan counted, and its recompute
-        may wait for it."""
+        """For each call of a forward, how many leading outputs it stashes and whether it holds its weights on the
+        host. Every call stashes its first output and the latest calls all but their last, since the backward takes
+        those back first, one call before them what is left of those, and the latest calls their last with what
+        remains: the family orders a call's outputs by the recompute each saves per byte, so the last saves the least.
+        The earliest calls hold their weights: as many as the link copies back in ``WEIGHT_COPY_SHARE`` of the last
+        measured backward, as 12-bit planes where the codec is on and some of the weights are bf16, and no more than
+        leave every call but one its whole stash. ``None`` where all but one call keep their whole stash without, the
+        measured steps timed no backward, or no call would hold its weights; the budget then stashes what fits. A
+        weight whose planes would keep too many elements apart copies its raw bytes, more than the plan counted, and
+        its recompute may wait for it."""
         calls, sizes, weights, limit = self.calls_per_forward, self.sizes, self.weight_bytes, self.limit
         if calls < 2 or len(sizes) < 2 or not weights or limit < calls * sizes[0]:
             return None
@@ -239,11 +241,16 @@ class _Budget:
             return None
         self.host = _HostWeights(device, held, rate, backward, codec)
         room = limit + held * weights - calls * sizes[0]
-        whole = min(room // rest, calls)
-        counts = [1] * (calls - whole) + [len(sizes)] * whole
+        inner = rest - sizes[-1]
+        whole = min(room // inner, calls) if inner else calls
+        counts = [1] * (calls - whole) + [len(sizes) - 1] * whole
+        spare = room - whole * inner
         if whole < calls:
-            spare = room - whole * rest
-            counts[calls - whole - 1] += resolve_stash_count(sizes[1:], 0, lambda nbytes: nbytes <= spare)
+            extra = resolve_stash_count(sizes[1:-1], 0, lambda nbytes: nbytes <= spare)
+            counts[calls - whole - 1] += extra
+            spare -= sum(sizes[1 : 1 + extra])
+        for index in range(calls - min(spare // sizes[-1], whole), calls):
+            counts[index] += 1
         return tuple((count, index < held) for index, count in enumerate(counts))
 
     def _on_optimizer_step(self, optimizer, args, kwargs) -> None:
