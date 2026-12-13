@@ -161,14 +161,13 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
 # By the output's width n and the inner size k, the tile of the product whose epilogue writes the SiLU GLU of the gate
 # and the product beside it (glu_epilogue), from each row count on, or None to run the combine's kernel after the
 # product: up with its LoRA B product folded in, at the row counts the pair fold runs at. Under CUDA graph replay on
-# the H100, the product writing the GLU took 361.5, 723.6 and 2,127.4 µs at 1,024, 2,048 and 6,144 rows, against 382.5,
-# 771.2 and 2,385.5 µs for the plain table's tile and the combine's kernel after it; each tile is the fastest of the 11
-# QuACK builds for it, median of 9 rounds.
+# the H100, the product writing the GLU took 361.5, 723.6, 1,435.5 and 2,127.4 µs at 1,024, 2,048, 4,096 and 6,144
+# rows, against 382.5, 771.2, 1,594.9 and 2,385.5 µs for the plain table's tile and the combine's kernel after it; each
+# tile is the fastest of the 11 QuACK builds for it, median of 9 rounds.
 _GLU_TABLE: dict[tuple[int, int], tuple[tuple[int, QuackTile | None], ...]] = {
     (19968, 6720): (
         (1024, QuackTile(128, 208, pingpong=True)),
-        (3072, None),
-        (6144, QuackTile(128, 192, pingpong=True)),
+        (3072, QuackTile(128, 192, pingpong=True)),
         (8192, None),
     ),
 }
@@ -176,15 +175,16 @@ _GLU_TABLE: dict[tuple[int, int], tuple[tuple[int, QuackTile | None], ...]] = {
 
 # From each row count on, whether lora_linear folds the LoRA B products of the projections on one input into their
 # GEMMs, by the layout it folds them in. A gate and up pair: their folded forward and backward, timed as the table
-# above, ran 6.4%, 4.3% and 5.4% faster at 1,024, 2,048 and 6,144 rows than the unfolded ones, and 0.1% at 4,096, which
-# does not cover writing the input into the wider buffer. One trailing, the attention's o: its folded forward and
-# backward ran 11.9%, 8.9%, 8.4% and 6.2% faster at 1,024, 2,048, 4,096 and 6,144 rows. Three trailing, the attention's
-# q, k and v beside its frozen gate: their folded forward and backward, the gate on the input's window, ran 9.5%,
-# 7.1%, 2.6% and 4.3% faster at 1,024, 2,048, 4,096 and 6,144 rows, each GEMM on its fastest kernel. One trailing on
-# an input 19,968 wide, the MLP's down: its folded GEMMs ran 13.3% and 4.8% faster at 1,024 and 2,048 rows, and 3.6%
-# and 1.1% slower at 4,096 and 6,144. A layout and input width take their own entry over the layout's.
+# above, ran 6.4%, 4.3%, 0.1% and 5.4% faster at 1,024, 2,048, 4,096 and 6,144 rows than the unfolded ones; the norm
+# before writes the input into the wider buffer, and up's folded GEMM writes the GLU (_GLU_TABLE). One trailing, the
+# attention's o: its folded forward and backward ran 11.9%, 8.9%, 8.4% and 6.2% faster at 1,024, 2,048, 4,096 and 6,144
+# rows. Three trailing, the attention's q, k and v beside its frozen gate: their folded forward and backward, the gate
+# on the input's window, ran 9.5%, 7.1%, 2.6% and 4.3% faster at 1,024, 2,048, 4,096 and 6,144 rows, each GEMM on its
+# fastest kernel. One trailing on an input 19,968 wide, the MLP's down: its folded GEMMs ran 13.3% and 4.8% faster at
+# 1,024 and 2,048 rows, and 3.6% and 1.1% slower at 4,096 and 6,144. A layout and input width take their own entry over
+# the layout's.
 _FOLD_ROWS = {
-    ("pair", 2): ((1, True), (3072, False), (5120, True), (8192, False)),
+    ("pair", 2): ((1, True), (8192, False)),
     ("trailing", 1): ((1, True), (8192, False)),
     ("trailing", 1, 19968): ((1, True), (3072, False)),
     ("trailing", 3): ((1, True), (8192, False)),
