@@ -24,7 +24,9 @@ from halo.env import env_flag
 from halo.kernels.cross_entropy import (
     fused_cross_entropy_sum,
     resolve_head_rows,
+    resolve_shifted_head_rows,
     softcapped_head_cross_entropy_sum,
+    takes_shifted_head_rows,
     warm_fused_cross_entropy_kernels,
     warm_softcapped_head_kernels,
 )
@@ -1094,13 +1096,13 @@ def _takes_fused_head(model: nn.Module, labels: torch.Tensor | None, logits_to_k
 
 
 def _flash_mask_mapping(
-    text_config, attention_mask: torch.Tensor | None, cache, tokens: torch.Size | None
+    text_config, attention_mask: torch.Tensor | None, cache, tokens: torch.Size | None, hides: bool | None = None
 ) -> dict | None:
     """With Halo's kernels on, the masks upstream's text model builds for a call with no cache under a flash backend,
     handed no mask or a mask of its ``tokens`` shape that hides none of them: no mask for any layer type. Handed in,
     they spare the text model building each mask type, each a host read whose answer a flash backend's mask ignores:
-    without a mask the check for packed rows, with one whether it hides a token, which this call reads once. ``None``
-    for any other call."""
+    without a mask the check for packed rows, with one whether it hides a token, which this call reads once unless
+    ``hides`` holds the answer the caller read. ``None`` for any other call."""
     if (
         not uses_muse_glimmer_kernels()
         or cache is not None
@@ -1110,7 +1112,9 @@ def _flash_mask_mapping(
     ):
         return None
     if attention_mask is not None and not (
-        type(attention_mask) is torch.Tensor and attention_mask.shape == tokens and bool(attention_mask.all())
+        type(attention_mask) is torch.Tensor
+        and attention_mask.shape == tokens
+        and (bool(attention_mask.all()) if hides is None else not hides)
     ):
         return None
     return dict.fromkeys(text_config.layer_types)
@@ -1143,7 +1147,21 @@ def _composite_forward(
         _park_frozen_weights(self)
         _fold_frozen_weights(self)
     tokens = input_ids.shape if input_ids is not None else None if inputs_embeds is None else inputs_embeds.shape[:2]
-    masks = _flash_mask_mapping(self.model.language_model.config, attention_mask, cache, tokens)
+    fused = _takes_fused_head(self, labels, logits_to_keep)
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    targets = rows = hides = None
+    if fused and takes_shifted_head_rows(labels, kwargs.get("shift_labels"), self.lm_head.weight.device):
+        # One kernel shifts the labels, orders the rows the head projects and counts the mask's zeros, and the host
+        # reads both counts at once, before the layers run, where the device has little queued to finish first.
+        reads_mask = (
+            type(attention_mask) is torch.Tensor
+            and attention_mask.shape == labels.shape
+            and attention_mask.dtype == torch.long
+            and attention_mask.device == labels.device
+            and attention_mask.is_contiguous()
+        )
+        targets, rows, hides = resolve_shifted_head_rows(labels, ignore_index, attention_mask if reads_mask else None)
+    masks = _flash_mask_mapping(self.model.language_model.config, attention_mask, cache, tokens, hides)
     inputs = {
         "input_ids": input_ids,
         "pixel_values": pixel_values,
@@ -1157,13 +1175,13 @@ def _composite_forward(
         "use_cache": use_cache,
         "mm_encoder_outputs": mm_encoder_outputs,
     }
-    if not _takes_fused_head(self, labels, logits_to_keep):
+    if not fused:
         return UPSTREAM_COMPOSITE_FORWARD(self, **inputs, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
-    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
     weight, text = self.lm_head.weight, self.config.text_config
-    targets = _shifted_targets(labels, kwargs.get("shift_labels"), ignore_index, weight.device)
-    # Read on the host before the layers run, where the device has little queued to finish first.
-    rows = resolve_head_rows(targets, ignore_index)
+    if targets is None:
+        targets = _shifted_targets(labels, kwargs.get("shift_labels"), ignore_index, weight.device)
+        # Read on the host before the layers run, where the device has little queued to finish first.
+        rows = resolve_head_rows(targets, ignore_index)
     outputs = self.model(**inputs, **kwargs)
     hidden = outputs.last_hidden_state
     fields = {

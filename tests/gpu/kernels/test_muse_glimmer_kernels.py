@@ -8,8 +8,8 @@ attention's sigmoid gate written into a wider buffer against each written alone,
 on and off under LoRA dropout, folded with the GLU from up's GEMM against the combine's kernel and with its down
 projections on the GLU's inputs against them on its output, both checkpointing modes and an adapted gate beside a
 dropping attention, a hooked module left to upstream's forward, nothing compiling after the warm-up, and the composite
-handing its text model under a flash backend the masks upstream would build, without building them. The rotary tables
-match upstream's bit for bit."""
+handing its text model under a flash backend the masks upstream would build, without building them, on the fused head
+reading its mask in the read of its targets' count. The rotary tables match upstream's bit for bit."""
 
 import contextlib
 import copy
@@ -38,6 +38,7 @@ from halo.kernels.dropout_mask import (
     storing_dropout_bits,
 )
 from halo.kernels.fused_glu import GluCombine
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import LinearWeights, shared_input_linears, shared_input_silu_glu
 from halo.kernels.projection_gemm import QuackTile
 from halo.models.families import muse_glimmer as family
@@ -674,6 +675,53 @@ def test_a_flash_composite_call_builds_no_masks():
     assert handed[1] is None and handed[2] is None and handed[4] is padded, handed[1:]
     assert upstream[0] == (None, None) and upstream[1] == (None, None), upstream[:2]
     assert all(built_mask is not None for built_mask in upstream[2]), upstream[2]
+
+
+def test_a_fused_head_call_reads_its_mask_with_its_targets():
+    """A training call of the composite on its fused head under a flash backend learns whether its mask hides a token
+    from the kernel that shifts its labels, in the host read of its targets' count, and reads the mask nowhere else: a
+    mask of ones hands the text model no mask, one hiding a token hands it on."""
+    torch.manual_seed(0)
+    model = TINY_MUSE_GLIMMER_FAMILY.build({}).to("cuda", torch.bfloat16).train()
+    model.lm_head.weight.requires_grad_(False)
+    text_config = model.model.language_model.config
+    tokens = torch.randint(text_config.vocab_size, (2, 64), generator=torch.Generator().manual_seed(5)).cuda()
+    labels = tokens.clone()
+    labels[:, :20] = LABEL_IGNORE_INDEX
+    mask = torch.ones_like(tokens)
+    padded = mask.clone()
+    padded[1, -8:] = 0
+    handed, reads, calls = [], [], []
+    every = torch.Tensor.all
+
+    def reached(self, *args, attention_mask=None, **kwargs):
+        handed.append(attention_mask)
+        raise _TextModelReached
+
+    def counted(self, *args, **kwargs):
+        if self is mask or self is padded:
+            reads.append(self)
+        return every(self, *args, **kwargs)
+
+    implementation = text_config._attn_implementation
+    text_config._attn_implementation = "flash_attention_3"
+    try:
+        for given in (mask, padded):
+            with (
+                knob("1"),
+                mock.patch.object(glimmer.MuseGlimmerTextModel, "forward", reached),
+                mock.patch.object(torch.Tensor, "all", counted),
+                mock.patch.object(family, "resolve_shifted_head_rows", wraps=family.resolve_shifted_head_rows) as one,
+                mock.patch.object(family, "resolve_head_rows", wraps=family.resolve_head_rows) as eager,
+                contextlib.suppress(_TextModelReached),
+            ):
+                model(input_ids=tokens, attention_mask=given, labels=labels, use_cache=False)
+            calls.append((one.call_count, eager.call_count))
+    finally:
+        text_config._attn_implementation = implementation
+    assert calls == [(1, 0), (1, 0)], calls
+    assert len(handed) == 2 and handed[0] == dict.fromkeys(text_config.layer_types) and handed[1] is padded, handed
+    assert not reads, f"the composite read its mask {len(reads)} more times"
 
 
 # (rows, in_features, the LoRA projections' out_features, rank) of folded projections, by the call that folds them:
@@ -1830,6 +1878,7 @@ def run(ctx) -> dict:
     record_check(checks, "no_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
     record_check(checks, "warm_up_folded_widths", test_the_warm_up_builds_each_folded_gemms_width)
     record_check(checks, "flash_composite_builds_no_masks", test_a_flash_composite_call_builds_no_masks)
+    record_check(checks, "fused_head_reads_mask_with_targets", test_a_fused_head_call_reads_its_mask_with_its_targets)
     return {"checks": checks}
 
 

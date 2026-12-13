@@ -6,7 +6,8 @@ transformers' ``ForCausalLMLoss`` computes it, a missing label shift caught. The
 head ahead of the kernel, bit for bit, with its argmax hits, in chunks of rows holding one chunk's plane, its gradient
 made in the forward and scaled by the one that arrives, projecting only the rows it is given and NaN where they leave
 out a scored one, alone and as the composite's head, which projects its scored rows. At the release's shapes, the
-head's products over 1,024 and 1,280 rows on the projection table's kernels, with cuBLAS's bits."""
+head's products over 1,024 and 1,280 rows on the projection table's kernels, with cuBLAS's bits. The one kernel ahead
+of the layers that shifts the labels, orders the head's rows and checks the mask, against the eager forms."""
 
 import copy
 import os
@@ -20,6 +21,7 @@ from halo.kernels import cross_entropy, projection_gemm
 from halo.kernels.cross_entropy import (
     fused_cross_entropy_sum,
     resolve_head_rows,
+    resolve_shifted_head_rows,
     softcapped_head_cross_entropy_sum,
     warm_fused_cross_entropy_kernels,
     warm_softcapped_head_kernels,
@@ -421,6 +423,40 @@ def test_softcapped_head_projects_only_its_rows() -> None:
     assert short.isnan() and leaf.grad.isnan().all(), (short.item(), int(leaf.grad.isnan().sum()))
 
 
+def test_shifted_head_rows_are_the_eager_ones() -> None:
+    """``resolve_shifted_head_rows``'s targets, row index and mask check, from one kernel, against
+    ``_shifted_targets``, ``resolve_head_rows`` and the mask's ``all``: batches of one and several rows, one past the
+    kernel's block, with every target scored, three quarters, a few and none, under no mask, a mask of ones and one
+    hiding a token, all on the warm-up's binaries; a mask of another dtype is refused."""
+    kernel = cross_entropy._head_targets_kernel
+    # Start from an empty cache so a call selecting its own binary shows as a new entry.
+    kernel.device_caches.clear()
+    warm_fused_cross_entropy_kernels(torch.device("cuda"), torch.bfloat16, VOCAB, LABEL_IGNORE_INDEX)
+    warm = _compiled_binaries(kernel)
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    for rows, length in ((1, 1024), (1, 2048), (3, 2048), (6, 1024), (2, 5003), (1, 17)):
+        labels = torch.randint(VOCAB, (rows, length), device="cuda", generator=generator)
+        hiding = torch.ones_like(labels)
+        hiding[-1, length // 2] = 0
+        for share in (1.0, 0.75, 0.01, 0.0):
+            given = labels.masked_fill(torch.rand(rows, length, device="cuda", generator=generator) >= share, -100)
+            want = family._shifted_targets(given, None, LABEL_IGNORE_INDEX, given.device)
+            want_rows = resolve_head_rows(want, LABEL_IGNORE_INDEX)
+            for mask in (None, torch.ones_like(labels), hiding):
+                targets, got_rows, hides = resolve_shifted_head_rows(given, LABEL_IGNORE_INDEX, mask)
+                case = (rows, length, share, None if mask is None else int(mask.all()))
+                assert torch.equal(targets, want), case
+                assert (got_rows is None) == (want_rows is None), case
+                assert got_rows is None or torch.equal(got_rows, want_rows), case
+                assert hides == (None if mask is None else mask is hiding), case
+    assert _compiled_binaries(kernel) == warm, "a call compiled a new binary"
+    try:
+        resolve_shifted_head_rows(labels, LABEL_IGNORE_INDEX, hiding.bool())
+    except ValueError:
+        return
+    raise AssertionError("a bool mask was taken")
+
+
 def test_a_zero_divisor_gives_the_eager_heads_zero_gradient() -> None:
     """Every target ignored and the sum divided by 0, as a step with no scored target divides it: the fused head under
     the infinite scale that divisor makes gives the hidden states the eager head's gradient of zeros, not NaN, and
@@ -580,6 +616,7 @@ def run(ctx) -> dict:
         checks, "softcapped_head_scales_its_gradient", test_softcapped_head_scales_its_gradient_in_the_backward
     )
     record_check(checks, "softcapped_head_projects_its_rows", test_softcapped_head_projects_only_its_rows)
+    record_check(checks, "shifted_head_rows_are_eager", test_shifted_head_rows_are_the_eager_ones)
     record_check(checks, "zero_divisor_gives_zero_gradient", test_a_zero_divisor_gives_the_eager_heads_zero_gradient)
     torch.manual_seed(0)
     model = TINY_MUSE_GLIMMER_FAMILY.build({}).to("cuda", torch.bfloat16).train()

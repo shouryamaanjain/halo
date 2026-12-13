@@ -31,6 +31,8 @@ _HEAD_ROW_QUANTUM = 256
 # release's shapes, cuBLAS splits the vocabulary of the hidden states' gradient GEMM, which sums it in another order than
 # the whole plane's GEMM does.
 _HEAD_MIN_CHUNK_ROWS = 768
+# The targets _head_targets_kernel's one program takes per iteration.
+_TARGETS_BLOCK = 4096
 # The smallest normal fp32: libdevice's tanh flushes an input below it to zero, where torch's returns the input.
 _SMALLEST_NORMAL = tl.constexpr(1.1754943508222875e-38)
 
@@ -181,6 +183,51 @@ def _cross_entropy_bwd_kernel(
     if SOFTCAP:
         grad = _softcap_backward(grad.to(dtype).to(tl.float32), tanh, logit_scale, inv_softcap, softcap, dtype)
     tl.store(out, grad.to(dtype), mask=in_vocab)
+
+
+# One program for the whole batch, so its counts need no second kernel; the labels may sit at any alignment, and the
+# token counts vary from call to call.
+@triton.jit(do_not_specialize=["tokens", "length"], do_not_specialize_on_alignment=["labels_ptr", "mask_ptr"])
+def _head_targets_kernel(
+    labels_ptr,
+    mask_ptr,
+    targets_ptr,
+    order_ptr,
+    counts_ptr,
+    tokens,
+    length,
+    IGNORE_INDEX: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """The next-token targets of ``tokens`` labels in rows of ``length``, each row's last one ``IGNORE_INDEX``; the
+    order of the targets' rows with the scored ones first, each group in order; and in ``counts_ptr`` the count of
+    scored targets and, with ``HAS_MASK``, of zeros in the attention mask, laid out as the labels."""
+    cols = tl.arange(0, BLOCK)
+    scored = 0
+    zeros = 0
+    for start in range(0, tokens, BLOCK):
+        index = start + cols
+        inside = index < tokens
+        target = tl.load(labels_ptr + index + 1, mask=inside & (index % length != length - 1), other=IGNORE_INDEX)
+        tl.store(targets_ptr + index, target, mask=inside)
+        scored += tl.sum((inside & (target != IGNORE_INDEX)).to(tl.int32), axis=0)
+        if HAS_MASK:
+            kept = tl.load(mask_ptr + index, mask=inside, other=1)
+            zeros += tl.sum((inside & (kept == 0)).to(tl.int32), axis=0)
+    before = 0
+    for start in range(0, tokens, BLOCK):
+        index = start + cols
+        inside = index < tokens
+        target = tl.load(labels_ptr + index + 1, mask=inside & (index % length != length - 1), other=IGNORE_INDEX)
+        taken = (inside & (target != IGNORE_INDEX)).to(tl.int32)
+        # The scored rows ahead of each row: a scored row goes there, an unscored one after every scored row and the
+        # unscored rows ahead of it.
+        ahead = before + tl.cumsum(taken, axis=0) - taken
+        tl.store(order_ptr + tl.where(taken != 0, ahead, scored + index - ahead), index.to(tl.int64), mask=inside)
+        before += tl.sum(taken, axis=0)
+    tl.store(counts_ptr, scored)
+    tl.store(counts_ptr + 1, zeros)
 
 
 class _CrossEntropySum(torch.autograd.Function):
@@ -354,18 +401,79 @@ def fused_cross_entropy_sum(logits: torch.Tensor, targets: torch.Tensor, ignore_
     return _CrossEntropySum.apply(logits, targets.contiguous(), ignore_index)
 
 
+def _head_row_count(scored: int, tokens: int) -> int:
+    """How many of ``tokens`` rows the head projects for ``scored`` of them: up to a multiple of
+    ``_HEAD_ROW_QUANTUM`` and at least ``_HEAD_MIN_CHUNK_ROWS``."""
+    return min(max(triton.cdiv(scored, _HEAD_ROW_QUANTUM) * _HEAD_ROW_QUANTUM, _HEAD_MIN_CHUNK_ROWS), tokens)
+
+
 def resolve_head_rows(targets: torch.Tensor, ignore_index: int) -> torch.Tensor | None:
     """The rows of flat ``targets`` for :func:`softcapped_head_cross_entropy_sum` to project, as an int64 index: those
     scored, in order, then the first unscored ones up to a multiple of ``_HEAD_ROW_QUANTUM`` rows and at least
     ``_HEAD_MIN_CHUNK_ROWS``; ``None`` where that takes every row. Reads the count of scored rows on the host."""
     unscored = targets == ignore_index
-    scored = targets.numel() - int(unscored.sum())
-    padded = max(triton.cdiv(scored, _HEAD_ROW_QUANTUM) * _HEAD_ROW_QUANTUM, _HEAD_MIN_CHUNK_ROWS)
-    rows = min(padded, targets.numel())
+    rows = _head_row_count(targets.numel() - int(unscored.sum()), targets.numel())
     if rows == targets.numel():
         return None
     # A stable sort keeps the scored rows, and the unscored ones after them, in order.
     return torch.sort(unscored.to(torch.uint8), stable=True).indices[:rows]
+
+
+def takes_shifted_head_rows(labels: torch.Tensor | None, shift_labels: torch.Tensor | None, device) -> bool:
+    """Whether :func:`resolve_shifted_head_rows` takes ``labels``: no ``shift_labels`` stand in for their shift, and
+    they are a contiguous non-empty ``[rows, length]`` int64 tensor on ``device``."""
+    return (
+        shift_labels is None
+        and type(labels) is torch.Tensor
+        and labels.dim() == 2
+        and labels.numel() > 0
+        and labels.dtype == torch.long
+        and labels.device == device
+        and labels.is_contiguous()
+    )
+
+
+def resolve_shifted_head_rows(
+    labels: torch.Tensor, ignore_index: int, attention_mask: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor | None, bool | None]:
+    """``ForCausalLMLoss``'s flat next-token targets of ``labels`` (see :func:`takes_shifted_head_rows`), each row's
+    last one ``ignore_index``; :func:`resolve_head_rows`'s index over them; and whether ``attention_mask``, a
+    contiguous int64 tensor of the labels' shape, holds a zero, ``None`` without one. One kernel, then one host read of
+    the count of scored targets and of the mask's zeros together."""
+    if attention_mask is not None and not (
+        type(attention_mask) is torch.Tensor
+        and attention_mask.shape == labels.shape
+        and attention_mask.dtype == torch.long
+        and attention_mask.device == labels.device
+        and attention_mask.is_contiguous()
+    ):
+        raise ValueError(
+            f"resolve_shifted_head_rows takes an attention mask as a contiguous int64 tensor of the labels' shape "
+            f"{tuple(labels.shape)} on {labels.device}, got {type(attention_mask).__name__} "
+            f"{getattr(attention_mask, 'shape', None)} {getattr(attention_mask, 'dtype', None)}"
+        )
+    tokens = labels.numel()
+    targets = torch.empty(tokens, device=labels.device, dtype=torch.long)
+    order = torch.empty_like(targets)
+    counts = torch.empty(2, device=labels.device, dtype=torch.long)
+    launch(
+        _head_targets_kernel,
+        (1,),
+        labels,
+        labels if attention_mask is None else attention_mask,
+        targets,
+        order,
+        counts,
+        tokens,
+        labels.shape[-1],
+        IGNORE_INDEX=ignore_index,
+        HAS_MASK=attention_mask is not None,
+        BLOCK=_TARGETS_BLOCK,
+        num_warps=8,
+    )
+    scored, zeros = counts.tolist()
+    rows = _head_row_count(scored, tokens)
+    return targets, None if rows == tokens else order[:rows], None if attention_mask is None else zeros > 0
 
 
 def softcapped_head_cross_entropy_sum(
@@ -416,8 +524,11 @@ def softcapped_head_cross_entropy_sum(
 
 
 def warm_fused_cross_entropy_kernels(device: torch.device, dtype: torch.dtype, vocab: int, ignore_index: int) -> None:
-    """Compile the forward and backward for ``vocab``-wide rows in ``dtype``, alone and in a softcapped head.
-    Rank-local."""
+    """Compile the forward and backward for ``vocab``-wide rows in ``dtype``, alone and in a softcapped head, and the
+    kernel of :func:`resolve_shifted_head_rows` with and without a mask. Rank-local."""
+    labels = torch.zeros(1, 2, device=device, dtype=torch.long)
+    for mask in (None, torch.ones_like(labels)):
+        resolve_shifted_head_rows(labels, ignore_index, mask)
     logits = torch.zeros(2, vocab, device=device, dtype=dtype, requires_grad=True)
     targets = torch.tensor([0, ignore_index], device=device)
     fused_cross_entropy_sum(logits, targets, ignore_index).backward()
