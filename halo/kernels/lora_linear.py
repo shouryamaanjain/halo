@@ -24,6 +24,7 @@ from triton.experimental.gluon.language.nvidia.hopper import (
     warpgroup_mma_init,
     warpgroup_mma_wait,
 )
+from triton.language.extra.cuda import gdc_wait
 
 from halo.env import env_flag
 from halo.kernels.dropout_mask import (
@@ -46,7 +47,7 @@ from halo.kernels.dropout_mask import (
 )
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.projection_gemm import folds_lora_at, projection_glu_product, projection_product
-from halo.kernels.triton_launch import launch
+from halo.kernels.triton_launch import launch, waits_on_grid
 
 # The row counts past which a launch of the fused backward or the fused dropout and A product takes other tiles; the
 # warm-up compiles each range's.
@@ -126,6 +127,7 @@ def _masked_store(out_ptr, mask_ptr, product, rows, cols, m, k, low_rank_scale, 
     tl.store(out_ptr + offsets, tl.where(keep, product * dropout_scale, 0.0).to(dtype), mask=in_tile)
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["m", "rank", "low_rank_scale", "dropout_scale"])
 def _masked_low_rank_kernel(
     g_ptr,
@@ -148,6 +150,7 @@ def _masked_low_rank_kernel(
     rank is a runtime argument. With ``ONE_CHUNK`` (rank at most ``RANK_CHUNK``) a program reads its rows of g once
     and pipelines ``COL_TILES`` column tiles; otherwise it sums the rank in chunks over one tile. fp32 adapters keep
     fp32 products; bf16 ignores ``input_precision``."""
+    gdc_wait()
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     if ONE_CHUNK:
         g = _g_chunk(g_ptr, rows, 0, m, rank, RANK_CHUNK)
@@ -194,11 +197,13 @@ def _masked_low_rank(g: torch.Tensor, a: torch.Tensor, mask: torch.Tensor, p: fl
     return out
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["n", "splits", "scale", "inner", "outer", "out_linear", "out_row"])
 def _sum_splits_kernel(part_ptr, out_ptr, n, splits, scale, inner, outer, out_linear, out_row, BLOCK: tl.constexpr):
     """``out = scale * (part[0] + part[1] + ...)`` over ``splits`` parts of ``n`` fp32 elements, added in split order.
     Each part is ``[linears, outer, inner]`` row-major; ``out`` holds each linear's ``[outer, inner]`` ``out_linear``
     elements past the one before, its rows ``out_row`` apart."""
+    gdc_wait()
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     in_range = offsets < n
     total = tl.load(part_ptr + offsets, mask=in_range, other=0.0)
@@ -209,6 +214,7 @@ def _sum_splits_kernel(part_ptr, out_ptr, n, splits, scale, inner, outer, out_li
     tl.store(out_ptr + target, (total * scale).to(out_ptr.dtype.element_ty), mask=in_range)
 
 
+@waits_on_grid
 @triton.jit(
     do_not_specialize=[
         "m",
@@ -266,6 +272,7 @@ def _dropout_down_kernel(
     take past the format's range does not overflow as in torch's dropout. The product runs as ``a @ dropped.T``, so
     the masked tile is the operand read from shared memory. With ``STORE_BITS``, the adapter's mask also goes to
     ``bits_ptr``, ``bits1_ptr`` or ``bits2_ptr``, ``[m, k // 8]`` bytes of :func:`dropout_keep_bits`."""
+    gdc_wait()
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     row_ok = rows < m
     split = tl.program_id(1)
@@ -383,6 +390,7 @@ def _gluon_down_tile(acc, x_s, a_s, x_words, a_words, bits, row_ok, tile, start,
     return warpgroup_mma(a_s, x_s.permute((1, 0)), acc, is_async=True)
 
 
+@waits_on_grid
 @gluon.jit(
     do_not_specialize=[
         "m",
@@ -436,6 +444,7 @@ def _dropout_down_gluon_kernel(
     last tile after it, so Triton's shared-memory barrier analysis sees each slot's last MMA retired at the barrier
     before its next stores and adds no barrier of its own: one barrier a tile. Rows past ``m`` read row ``m - 1``;
     their sums and bits are never stored."""
+    gdc_wait()
     RANK: gl.constexpr = 64
     BLOCK_K: gl.constexpr = 64
     WARPS: gl.constexpr = gl.num_warps()
@@ -523,6 +532,7 @@ def _adapter_a_grad(g, x, factor, acc, DTYPE: tl.constexpr):
     return tl.dot(tl.trans(g), (x.to(tl.float32) * factor).to(DTYPE), acc)
 
 
+@waits_on_grid
 @triton.jit(
     do_not_specialize=[
         "m",
@@ -596,6 +606,7 @@ def _dropout_grad_kernel(
     ``low_rank_scale`` into each adapter's ``da [rank, k]``, at ``da_ptr``, ``da1_ptr`` and ``da2_ptr``, itself. With
     ``MASK_BITS``, each adapter's mask is read from the bits its forward stored, as ``[m, k // BLOCK_N]`` words at
     ``words_ptr``, ``words1_ptr`` and ``words2_ptr``, in place of drawn again."""
+    gdc_wait()
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_ok = cols < k
     split = tl.program_id(1)
@@ -673,6 +684,7 @@ def _dropout_grad_kernel(
             tl.store(part_ptr + ((linear + 2) * rank + ranks[:, None]) * k + cols[None, :], acc2, mask=a_mask)
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["m", "span_tiles", "splits", "da_ptr", "low_rank_scale", "dropout_scale", *_DRAW_ARGS])
 def _glu_dropout_grad_kernel(
     g_ptr,
@@ -717,6 +729,7 @@ def _glu_dropout_grad_kernel(
     taken on the sum in the instructions of fused_glu's kernel, into ``dgate`` and ``dup``. Each tensor's rows sit its
     own ``*_row`` apart. With ``MASK_BITS`` the mask is read from the words its forward stored, as that kernel reads
     them."""
+    gdc_wait()
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_ok = cols < k
     split = tl.program_id(1)
@@ -850,6 +863,7 @@ def _gluon_factor(
     return gl.where(((gl.expand_dims(word, 1) >> shifts) & 1) != 0, dropout_scale, 0.0)
 
 
+@waits_on_grid
 @gluon.jit(
     do_not_specialize=[
         "m",
@@ -918,6 +932,7 @@ def _dropout_grad_gluon_kernel(
     its MMAs run while the threads make its masks: the input gradient's products while they draw them, or read the
     words loaded as the tile starts, the A gradients' while they round and store the input gradient, where the Triton
     kernel waits for each MMA."""
+    gdc_wait()
     gl.static_assert(BLOCK_M == 64)
     gl.static_assert(RANK == 64)
     gl.static_assert(STAGES >= 2)
@@ -1128,6 +1143,7 @@ def _gluon_issue_glu_tile(
     )  # fmt: skip
 
 
+@waits_on_grid
 @gluon.jit(do_not_specialize=["m", "span_tiles", "splits", "da_ptr", "low_rank_scale", "dropout_scale", *_DRAW_ARGS])
 def _glu_dropout_grad_gluon_kernel(
     g_ptr,
@@ -1172,6 +1188,7 @@ def _glu_dropout_grad_gluon_kernel(
     order. Each row tile's gate, up, ``dh`` and ``g`` come
     through the ring, the GLU and its backward run in the instructions of the Triton kernel, and the input gradient's
     product runs while the threads make the GLU and draw the mask."""
+    gdc_wait()
     gl.static_assert(BLOCK_M == 64)
     gl.static_assert(RANK == 64)
     gl.static_assert(STAGES >= 2)
@@ -1318,6 +1335,7 @@ def _saved_bits(rows: torch.Tensor, draws: Sequence[DropoutDraw], bits: torch.Te
     return None
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["rows0", "rows1", "rows2", "stride0", "stride1", "stride2", "rank"])
 def _fold_b_copy_kernel(
     src0,
@@ -1338,6 +1356,7 @@ def _fold_b_copy_kernel(
 ):
     """Rows ``[program_id(0) * BLOCK_ROWS, ...)`` of copy ``program_id(1)``: the row-major ``[rows_i, rank]`` at
     ``src_i`` into ``dst_i``, whose rows sit ``stride_i`` apart."""
+    gdc_wait()
     which = tl.program_id(1)
     if which == 0:
         src, dst, rows, stride = src0, dst0, rows0, stride0

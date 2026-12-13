@@ -13,8 +13,9 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
+from triton.language.extra.cuda import gdc_wait
 
-from halo.kernels.triton_launch import launch
+from halo.kernels.triton_launch import launch, waits_on_grid
 
 # Columns a program streams per iteration (forward) or writes (backward).
 _FORWARD_BLOCK = 4096
@@ -68,6 +69,7 @@ def _softcap_backward(grad, tanh, logit_scale, inv_softcap, softcap, dtype: tl.c
 
 # The targets arrive as a view of a padded label tensor, 8 bytes into its storage, where the warm-up's are fresh: a
 # specialization on their alignment would compile a second kernel at the first step.
+@waits_on_grid
 @triton.jit(do_not_specialize_on_alignment=["targets_ptr"])
 def _cross_entropy_fwd_kernel(
     logits_ptr,
@@ -85,6 +87,7 @@ def _cross_entropy_fwd_kernel(
     SOFTCAP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     target = tl.load(targets_ptr + row)
     if target == IGNORE_INDEX:
@@ -136,6 +139,7 @@ def _cross_entropy_fwd_kernel(
     tl.store(loss_ptr + row, -((picked - row_max) - logsum))
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize_on_alignment=["targets_ptr", "grad_total_ptr"])
 def _cross_entropy_bwd_kernel(
     logits_ptr,
@@ -153,6 +157,7 @@ def _cross_entropy_bwd_kernel(
     SOFTCAP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     in_vocab = cols < vocab

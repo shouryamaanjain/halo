@@ -12,8 +12,9 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
+from triton.language.extra.cuda import gdc_wait
 
-from halo.kernels.triton_launch import launch
+from halo.kernels.triton_launch import launch, waits_on_grid
 
 _GATE_ROWS = 2
 # Tokens a program of the rotary tables' kernel writes.
@@ -122,6 +123,7 @@ def _qk_bwd(
     tl.store(dx_ptr + offsets, dx.to(dtype), mask=in_head)
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["seq_len", "cos_stride_b", "cos_stride_t", "eps", "scale"])
 def _qk_norm_rope_fwd_kernel(
     q_ptr,
@@ -142,6 +144,7 @@ def _qk_norm_rope_fwd_kernel(
     K_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
+    gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     _qk_fwd(
         q_ptr, q_out_ptr, row, q_heads, seq_len, cos_ptr, sin_ptr, cos_stride_b, cos_stride_t, eps, scale,
@@ -153,6 +156,7 @@ def _qk_norm_rope_fwd_kernel(
     )  # fmt: skip
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["seq_len", "cos_stride_b", "cos_stride_t", "eps", "scale"])
 def _qk_norm_rope_bwd_kernel(
     q_ptr,
@@ -175,6 +179,7 @@ def _qk_norm_rope_bwd_kernel(
     K_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
+    gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     _qk_bwd(
         q_ptr, dq_out_ptr, dq_ptr, row, q_heads, seq_len, cos_ptr, sin_ptr, cos_stride_b, cos_stride_t, eps, scale,
@@ -243,11 +248,13 @@ def _gate_tile(n_rows, width, ROWS: tl.constexpr, BLOCK: tl.constexpr):
     return rows[:, None].to(tl.int64), cols[None, :], (rows < n_rows)[:, None] & (cols < width)[None, :]
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["n_rows"])
 def _sigmoid_gate_fwd_kernel(
     x_ptr, gate_ptr, out_ptr, n_rows, width, out_row, ROWS: tl.constexpr, BLOCK: tl.constexpr
 ):
     """``x * sigmoid(gate)`` over ``[n_rows, width]``, into rows ``out_row`` apart."""
+    gdc_wait()
     rows, cols, mask = _gate_tile(n_rows, width, ROWS, BLOCK)
     offsets = rows * width + cols
     dtype = out_ptr.dtype.element_ty
@@ -256,11 +263,13 @@ def _sigmoid_gate_fwd_kernel(
     tl.store(out_ptr + rows * out_row + cols, (x * gate).to(dtype), mask=mask)
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["n_rows"])
 def _sigmoid_gate_bwd_kernel(
     x_ptr, gate_ptr, grad_ptr, dx_ptr, dgate_ptr, n_rows, width, grad_row, ROWS: tl.constexpr, BLOCK: tl.constexpr
 ):
     """The gradients of ``x * sigmoid(gate)`` from ``grad``, its rows ``grad_row`` apart."""
+    gdc_wait()
     rows, cols, mask = _gate_tile(n_rows, width, ROWS, BLOCK)
     offsets = rows * width + cols
     dtype = dx_ptr.dtype.element_ty
@@ -273,12 +282,14 @@ def _sigmoid_gate_bwd_kernel(
     tl.store(dgate_ptr + offsets, (_round(dgated * _round(1.0 - gate, dtype), dtype) * gate).to(dtype), mask=mask)
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["tokens"])
 def _rotary_tables_kernel(
     positions_ptr, inv_freq_ptr, cos_ptr, sin_ptr, tokens, scaling, ROWS: tl.constexpr, HALF: tl.constexpr
 ):
     """Each token's position times each inverse frequency, its cosine and sine scaled and rounded to the tables' dtype,
     the two halves of a row alike: torch's ops for upstream's default rope, which round there too."""
+    gdc_wait()
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     cols = tl.arange(0, HALF)
     in_rows = rows < tokens

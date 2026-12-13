@@ -10,8 +10,9 @@ from typing import NamedTuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import gdc_wait
 
-from halo.kernels.triton_launch import launch
+from halo.kernels.triton_launch import launch, waits_on_grid
 
 # Every part of a tensor's planes and of its staging buffer starts at a multiple of this many bytes, so each pointer a
 # decode or a patch takes is 16-byte aligned, the one specialization the warm-up compiles.
@@ -116,11 +117,13 @@ def _rebuilt(low, nibble, base):
     return ((low & 0x80) << 8) | ((nibble + base) << 7) | (low & 0x7F)
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["pairs", "base"])
 def _decode_kernel(low_ptr, high_ptr, out_ptr, pairs, base, BLOCK: tl.constexpr, MASKED: tl.constexpr):
     """Rebuild ``2 * pairs`` bf16 bit patterns, two to an int32 of ``out``, from their sign-and-mantissa bytes, two to a
     16-bit word of ``low``, and their exponent nibbles above ``base``, two to a byte of ``high``. Unmasked, every
     program's block lies inside ``pairs``."""
+    gdc_wait()
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     if MASKED:
         in_range = offsets < pairs
@@ -138,9 +141,11 @@ def _decode_kernel(low_ptr, high_ptr, out_ptr, pairs, base, BLOCK: tl.constexpr,
         tl.store(out_ptr + offsets, word)
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["count"])
 def _patch_kernel(index_ptr, bits_ptr, out_ptr, count, BLOCK: tl.constexpr):
     """Write each of ``count`` elements' 16 ``bits`` at its flat ``index`` of ``out``."""
+    gdc_wait()
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     in_range = offsets < count
     index = tl.load(index_ptr + offsets, mask=in_range, other=0)

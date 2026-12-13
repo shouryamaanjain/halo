@@ -12,8 +12,9 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.cuda import gdc_wait
 
-from halo.kernels.triton_launch import launch
+from halo.kernels.triton_launch import launch, waits_on_grid
 
 # The widest row one program holds in registers.
 MAX_SANDWICH_HIDDEN = 16384
@@ -40,6 +41,7 @@ def _normalize_backward(grad, x, rstd, weight_ptr, cols, in_col, hidden):
     return rstd * (scaled - normed * (tl.sum(scaled * normed, axis=0) / hidden))
 
 
+@waits_on_grid
 @triton.jit(do_not_specialize=["eps", "next_eps"])
 def _sandwich_fwd_kernel(
     x_ptr,
@@ -60,6 +62,7 @@ def _sandwich_fwd_kernel(
 ):
     """The rows of the output the call returns last, the next norm's or with none the sum's, ``returned_stride``
     apart; the sum's own rows ``hidden`` apart beside a next norm."""
+    gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     in_col = cols < hidden
@@ -81,6 +84,7 @@ def _sandwich_fwd_kernel(
         tl.store(out_ptr + row * returned_stride + cols, out, mask=in_col)
 
 
+@waits_on_grid
 @triton.jit
 def _sandwich_bwd_kernel(
     x_ptr,
@@ -103,6 +107,7 @@ def _sandwich_bwd_kernel(
     """The gradient of the output the call returned last read at its rows ``returned_stride`` apart; the sum's beside a
     next norm at ``hidden``. With ``ADDS_INPUT_GRAD``, the gradient of the input the norm passed on, at ``hidden``,
     added into the input's."""
+    gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     in_col = cols < hidden
