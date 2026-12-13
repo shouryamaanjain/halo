@@ -31,10 +31,10 @@ track: "opt-meta"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Fused LoRA dropout and decoder kernels, CUDA-graphed layers and a recompute stash for Muse Glimmer 30B LoRA SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Every change sits on Halo's Muse Glimmer path, is on by default for the reference row's config and trains the same rows to the same losses as the base. The decoder layer runs on fused Triton kernels, and each LoRA B product rides in its base projection's GEMM. The LoRA dropout draws torch's exact Philox masks inside the kernels that read them, with Gluon kernels on Hopper. At 1,024 and 2,048 tokens each decoder layer replays its forward and backward from CUDA graphs. At longer rows the recompute takes back stashed projection outputs, with the attention's output and the dropout masks' bits beside o's, and the earliest layers keep their frozen weights in host memory, so the head fits 8,192 and 16,384 tokens at batch 1, which the base does not. The fused head projects only the scored rows, and the optimizer's launches and the per-step checks left the GPU's critical path."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 1024x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H100"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 3     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,60 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 1862.4
+  value: 4990.4
+  conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base d18283633f241412d888c2d9a3c3858698be38bd, gain 2.6795 (+167.95%):
+    the geometric mean of the speedups of the 5 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 8k, batch 1 does not fit on the base; seq 8k, largest batch that fits (1) does not fit on the base; seq 16k, batch
+    1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit
+    on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed on every repeat:
+    finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch
+    1 61.1/65.8; seq 1k, largest batch that fits (6) 78.0/75.2; seq 2k, batch 1 64.4/75.6; seq 2k, largest batch that fits
+    (3) 78.0/75.2; seq 4k, batch 1 71.2/75.7; seq 4k, largest batch that fits (1) 71.2/75.7; seq 8k, batch 1 -/75.5; seq 8k,
+    largest batch that fits (1) -/75.5; seq 16k, batch 1 -/75.8; seq 16k, largest batch that fits (1) -/75.8; seq 32k, batch
+    1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch
+    1 36.1/45.7; seq 1k, largest batch that fits (6) 38.0/46.6; seq 2k, batch 1 36.3/45.8; seq 2k, largest batch that fits
+    (3) 38.0/46.6; seq 4k, batch 1 37.3/46.2; seq 4k, largest batch that fits (1) 37.3/46.2; seq 8k, batch 1 -/47.2; seq 8k,
+    largest batch that fits (1) -/47.2; seq 16k, batch 1 -/49.7; seq 16k, largest batch that fits (1) -/49.7; seq 32k, batch
+    1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window, base/head:
+    seq 1k, batch 1 39.6/48.2; seq 1k, largest batch that fits (6) 49.1/72.1; seq 2k, batch 1 40.5/48.6; seq 2k, largest batch
+    that fits (3) 49.2/72.1; seq 4k, batch 1 44.8/64.0; seq 4k, largest batch that fits (1) 44.8/64.0; seq 8k, batch 1 -/84.9;
+    seq 8k, largest batch that fits (1) -/84.9; seq 16k, batch 1 -/68.3; seq 16k, largest batch that fits (1) -/68.3; seq
+    32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the
+    head''s median, printed and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.4; seq 1k, largest batch that fits (6) 1.9
+    (1.9 to 1.9)/1.4; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (3) 1.9 (1.9 to 1.9)/1.2; seq
+    4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch that fits (1) 1.2 (1.2 to 1.2)/1.2; seq 8k, batch 1 - (- to -)/1.0;
+    seq 8k, largest batch that fits (1) - (- to -)/1.0; seq 16k, batch 1 - (- to -)/1.0; seq 16k, largest batch that fits
+    (1) - (- to -)/1.0; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record,
+    printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether
+    every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 728/728, as the first base repeat; seq
+    1k, largest batch that fits (6) 728/728, as the first base repeat; seq 2k, batch 1 728/728, as the first base repeat;
+    seq 2k, largest batch that fits (3) 728/728, as the first base repeat; seq 4k, batch 1 728/728, as the first base repeat;
+    seq 4k, largest batch that fits (1) 728/728, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 1160.0
+    value: 5092.4
+  - label: seq 1k, largest batch that fits (6)
+    baseline: 2180.4
+    value: 4945.2
+  - label: seq 2k, batch 1
+    baseline: 1886.7
+    value: 5147.7
+  - label: seq 2k, largest batch that fits (3)
+    baseline: 2171.7
+    value: 4914.3
+  - label: seq 4k, batch 1
+    baseline: 2162.2
+    value: 4858.4
+  - label: seq 4k, largest batch that fits (1)
+    baseline: 2162.2
+    value: 4858.4
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -92,9 +134,9 @@ optimization:
   category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row trains on the data of the recipe it derives from, ultrachat_200k's train_sft split, so the kit measures both sides on it, and FineWeb's raw text cannot replace its chat rows."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -155,10 +197,10 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: [{name: "Claude Code", model: "claude-opus-5-5"}]  # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/artifacts/result.json", "competition/artifacts/report.txt", "competition/artifacts/launch-logs.tar.gz"]       # paths with logs, traces or profiles
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Codex", model: "gpt-6.3-astra"}]  # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "Every change is on by default for the reference row's config, so no HALO_ variable needs setting; agent-docs/reference/configuration-reference.md lists the HALO_ knobs that turn the larger ones off. The command took 129 s on the H100 with empty Triton, QuACK and CuTe DSL caches and 59 s with warm ones, the model and dataset already in the HF cache, so minutes is 3. The kit's checks passed on every repeat of both sides. Codex (gpt-6.3-astra) was consulted read-only as a research partner from Dec 13; the layer graphs' norm writing its input gradient in place came from one of its proposals."           # free form: anything else the judges should know
+limitations: "The Gluon kernels need Hopper, bf16 and rank 64, and other GPUs run the Triton kernels. I tuned the graphs, the stash and the host-held weights on one H100 SXM at the reference row's widths only, and I measured no other row. A point's gain shrinks as its GEMMs grow, from 4.39× at 1,024 × 1 to 2.25× at 4,096 × 1. 32,768 tokens fit on neither side. The result block prints each point's step-1 gradient norm without judging it. At 1,024 × 6 and 2,048 × 3 the head's is 27% and 37% below the base's: 1.375 against 1.883 and 1.203 against 1.906 in my runs. The base lands there too when its last bits change. With its layer-0 input jittered by one bf16 step at step 1, from its own generator so the dropout masks stay put, the base gave 1.352 to 1.398 at 1,024 × 6 and 1.117 to 1.133 at 2,048 × 3 (three seeds each, one step on the H100), and its step-1 loss moved by at most 0.1%. At those points a few prompt tokens carry most of the lower layers' gradient, and rounding decides which of them grows a massive activation from about layer 17 up. The head's step log has no entropy, which the trainer works out from logits that the fused head never forms."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
