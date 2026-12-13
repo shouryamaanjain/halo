@@ -1035,6 +1035,179 @@ def _dropout_grad_gluon_kernel(
         gl.store(part_ptr + (linear + 2) * slab + part_offsets, acc2, mask=part_mask)
 
 
+@gluon.jit
+def _gluon_issue_glu_tile(
+    stage,
+    tile,
+    last,
+    m,
+    g_row,
+    gate_row,
+    up_row,
+    dh_row,
+    cols_t,
+    ranks_g,
+    g_ptr,
+    gate_ptr,
+    up_ptr,
+    dh_ptr,
+    g_s,
+    gate_s,
+    up_s,
+    held_s,
+    BLOCK_M: gl.constexpr,
+    TILE_L: gl.constexpr,
+    G_L: gl.constexpr,
+):
+    """:func:`_gluon_issue_tile` of one adapter whose input is the GLU of ``gate`` and ``up``: copies row tile
+    ``tile``'s up beside its gate, held dh and ``g`` into ring slot ``stage``, all four one commit group."""
+    rows_t = tile * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, TILE_L))
+    ok_t = gl.expand_dims((rows_t < m) & (tile < last), 1)
+    up_offsets = gl.expand_dims(rows_t.to(gl.int64), 1) * up_row + cols_t
+    async_copy.async_copy_global_to_shared(up_s.index(stage), up_ptr + up_offsets, mask=ok_t)
+    _gluon_issue_tile(
+        stage, tile, last, m, g_row, gate_row, dh_row, cols_t, ranks_g, gate_ptr, dh_ptr, g_ptr, g_ptr, g_ptr, gate_s,
+        held_s, g_s, g_s, g_s, BLOCK_M, True, 1, TILE_L, G_L,
+    )  # fmt: skip
+
+
+@gluon.jit(do_not_specialize=["m", "span_tiles", "low_rank_scale", "dropout_scale", *_DRAW_ARGS])
+def _glu_dropout_grad_gluon_kernel(
+    g_ptr,
+    a_ptr,
+    gate_ptr,
+    up_ptr,
+    dh_ptr,
+    dgate_ptr,
+    dup_ptr,
+    part_ptr,
+    m,
+    k,
+    rank,
+    g_row,
+    gate_row,
+    up_row,
+    dh_row,
+    dgate_row,
+    dup_row,
+    span_tiles,
+    low_rank_scale,
+    dropout_scale,
+    buffer_ptr,
+    from_buffer,
+    seed_lo,
+    seed_hi,
+    offset_lo,
+    offset_hi,
+    threads,
+    threshold,
+    RANK: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    STAGES: gl.constexpr,
+):
+    """:func:`_glu_dropout_grad_kernel` drawing its mask again, on Hopper's asynchronous copies and MMAs as
+    :func:`_dropout_grad_gluon_kernel` runs one adapter added into a held gradient: its arguments but the mask words,
+    ``BLOCK_M`` and ``RANK`` 64, the same sums in the same order. Each row tile's gate, up, ``dh`` and ``g`` come
+    through the ring, the GLU and its backward run in the instructions of the Triton kernel, and the input gradient's
+    product runs while the threads make the GLU and draw the mask."""
+    gl.static_assert(BLOCK_M == 64)
+    gl.static_assert(RANK == 64)
+    gl.static_assert(STAGES >= 2)
+    WARPS: gl.constexpr = gl.num_warps()
+    WORD: gl.constexpr = gl.int64 if BLOCK_N == 64 else gl.int32
+    MMA: gl.constexpr = gl.NVMMADistributedLayout(
+        version=[3, 0], warps_per_cta=[4, WARPS // 4], instr_shape=[16, BLOCK_N // (WARPS // 4), 16]
+    )
+    TILE_L: gl.constexpr = gl.BlockedLayout([1, 8], [32 // (BLOCK_N // 8), BLOCK_N // 8], [WARPS, 1], [1, 0])
+    G_L: gl.constexpr = gl.BlockedLayout([1, 8], [32 // (RANK // 8), RANK // 8], [WARPS, 1], [1, 0])
+    V_L: gl.constexpr = gl.BlockedLayout([1, BLOCK_N // 32], [8, 4], [WARPS, 1], [1, 0])
+    T_SH: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BLOCK_M, BLOCK_N], gl.bfloat16)
+    G_SH: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BLOCK_M, RANK], gl.bfloat16)
+    A_SH: gl.constexpr = gl.NVMMASharedLayout.get_default_for([RANK, BLOCK_N], gl.bfloat16)
+    col_tile = gl.program_id(0)
+    split = gl.program_id(1)
+    dtype = dgate_ptr.dtype.element_ty
+    col0 = col_tile * BLOCK_N
+    seed, counter = gluon_dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, offset_hi)
+    ranks_a = gl.arange(0, RANK, layout=gl.SliceLayout(1, TILE_L))
+    a_offsets = gl.expand_dims(ranks_a, 1) * k + gl.expand_dims(
+        col0 + gl.arange(0, BLOCK_N, gl.SliceLayout(0, TILE_L)), 0
+    )
+    a_s = gl.allocate_shared_memory(
+        gl.bfloat16,
+        [RANK, BLOCK_N],
+        A_SH,
+        gl.load(a_ptr + a_offsets, mask=gl.expand_dims(ranks_a < rank, 1), other=0.0),
+    )
+    gate_s = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BLOCK_M, BLOCK_N], T_SH)
+    up_s = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BLOCK_M, BLOCK_N], T_SH)
+    held_s = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BLOCK_M, BLOCK_N], T_SH)
+    g_s = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BLOCK_M, RANK], G_SH)
+    xp_s = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_M, BLOCK_N], T_SH)
+    cols_t = gl.expand_dims(col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, TILE_L)), 0)
+    ranks_g = gl.expand_dims(gl.arange(0, RANK, layout=gl.SliceLayout(0, G_L)), 0)
+    first = split * span_tiles
+    last = gl.minimum(first + span_tiles, gl.cdiv(m, BLOCK_M))
+    for ahead in gl.static_range(STAGES - 1):
+        _gluon_issue_glu_tile(
+            ahead, first + ahead, last, m, g_row, gate_row, up_row, dh_row, cols_t, ranks_g, g_ptr, gate_ptr, up_ptr,
+            dh_ptr, g_s, gate_s, up_s, held_s, BLOCK_M, TILE_L, G_L,
+        )  # fmt: skip
+    shifts = gl.expand_dims(gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, MMA)).to(WORD), 0)
+    rows_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, MMA))
+    cols_m = gl.expand_dims(col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, MMA)), 0)
+    zero = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, MMA)
+    acc = warpgroup_mma_init(gl.zeros([RANK, BLOCK_N], gl.float32, MMA))
+    for step in range(last - first):
+        tile = first + step
+        stage = step % STAGES
+        async_copy.wait_group(STAGES - 2)
+        fence_async_shared()
+        gl.barrier()
+        product = warpgroup_mma(g_s.index(stage), a_s, zero, use_acc=False, is_async=True)
+        # The tile before's A-gradient MMA is done once no more than this tile's input-gradient MMA remains.
+        acc = warpgroup_mma_wait(1, deps=[acc])
+        # Into the tile before's slot: every warpgroup's MMAs on its g are done past this barrier.
+        gl.barrier()
+        _gluon_issue_glu_tile(
+            (step + STAGES - 1) % STAGES, tile + STAGES - 1, last, m, g_row, gate_row, up_row, dh_row, cols_t,
+            ranks_g, g_ptr, gate_ptr, up_ptr, dh_ptr, g_s, gate_s, up_s, held_s, BLOCK_M, TILE_L, G_L,
+        )  # fmt: skip
+        row0 = tile * BLOCK_M
+        gate = gate_s.index(stage).load(MMA).to(gl.float32)
+        up = up_s.index(stage).load(MMA).to(gl.float32)
+        # tl.sigmoid's expression, which compiles to the same instructions here.
+        sigmoid = 1 / (1 + gl.exp(-gate))
+        activated = gate * sigmoid
+        x = (activated * up).to(dtype)
+        factor = _gluon_factor(
+            row0, k, col_tile, threads, seed, counter, threshold, shifts, dropout_scale, BLOCK_M, BLOCK_N, V_L, MMA
+        )
+        xp_s.store((x.to(gl.float32) * factor).to(dtype))
+        fence_async_shared()
+        gl.barrier()
+        acc = warpgroup_mma(g_s.index(stage).permute([1, 0]), xp_s, acc, is_async=True)
+        product = warpgroup_mma_wait(1, deps=[product])
+        dropped = ((product * low_rank_scale).to(dtype).to(gl.float32) * factor).to(dtype)
+        held = held_s.index(stage).load(MMA).to(gl.float32)
+        dout = (held + dropped.to(gl.float32)).to(dtype).to(gl.float32)
+        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+        dup = dout * activated
+        rows = row0 + rows_m
+        ok = gl.expand_dims(rows < m, 1)
+        lines = gl.expand_dims(rows.to(gl.int64), 1)
+        gl.store(dgate_ptr + lines * dgate_row + cols_m, dgate.to(dtype), mask=ok)
+        gl.store(dup_ptr + lines * dup_row + cols_m, dup.to(dtype), mask=ok)
+    acc = warpgroup_mma_wait(0, deps=[acc])
+    async_copy.wait_group(0)
+    ranks_m = gl.arange(0, RANK, layout=gl.SliceLayout(1, MMA))
+    # Offsets in 64 bits built on the loop's columns give a split of no tiles a block of its own that writes the
+    # accumulator's zeros before the wait above, and ptxas then serializes every MMA of the kernel (warning C7515).
+    part_offsets = gl.expand_dims(ranks_m, 1) * k + cols_m
+    gl.store(part_ptr + split.to(gl.int64) * rank * k + part_offsets, acc, mask=gl.expand_dims(ranks_m < rank, 1))
+
+
 def _rank_block(rank: int) -> int:
     return max(16, triton.next_power_of_2(rank))
 
@@ -1343,9 +1516,9 @@ def _grad_launch(m: int, k: int, adapters: int) -> tuple[int, int, int, int]:
     return (32, 64, 4, 5) if rows <= 2048 else (64, 32, 4, 5)
 
 
-def _gluon_launch(m: int, k: int, adapters: int) -> tuple[int, int, int] | None:
-    """Column tile, warps and ring depth of :func:`_dropout_grad_gluon_kernel` on a launch drawing the masks of
-    ``adapters`` adapters of an input ``m`` rows ``k`` wide, which takes its row tiles and splits from
+def _gluon_launch(m: int, k: int, adapters: int) -> tuple[int, int, int, int | None] | None:
+    """Column tile, warps, ring depth and register cap of :func:`_dropout_grad_gluon_kernel` on a launch drawing the
+    masks of ``adapters`` adapters of an input ``m`` rows ``k`` wide, which takes its row tiles and splits from
     :func:`_grad_launch`; ``None`` where the Triton kernel runs it. Two or three adapters over 2,048 rows, the q, k and
     v and the gate and up projections at the reference row's eager points: three on 64 x 64 tiles on eight warps with
     three buffers, 7% to 9% faster a call than the Triton kernel, and two on 64 x 32 tiles on four warps with two
@@ -1355,20 +1528,35 @@ def _gluon_launch(m: int, k: int, adapters: int) -> tuple[int, int, int] | None:
     rows = m if _tile_rows is None else _tile_rows
     if rows <= 2048 or adapters < 2:
         return None
-    return (64, 8, 3) if adapters == 3 else (32, 4, 2)
+    return (64, 8, 3, None) if adapters == 3 else (32, 4, 2, None)
+
+
+def _gluon_glu_launch(m: int, k: int) -> tuple[int, int, int, int | None] | None:
+    """Column tile, warps, ring depth and register cap of :func:`_glu_dropout_grad_gluon_kernel` on a call of
+    :func:`_glu_dropout_grads` over an input ``m`` rows ``k`` wide drawing its mask again, which takes its row tiles
+    and splits from :func:`_grad_launch`; ``None`` where the Triton kernel runs it. Over 2,048 rows, the down
+    projection at the reference row's eager points, 64 x 32 tiles on four warps with two buffers ran 9.7% faster a call
+    than the Triton kernel at 4,096 rows and 3.3% faster at 6,144. That was the fastest of fourteen configs at 4,096
+    rows and within 0.3% of the fastest at 6,144, among 32- and 64-column tiles on four or eight warps with two to four
+    buffers, with and without a register cap, each bit for bit the Triton kernel's (CUDA graph replay on the H100, one
+    run each). The tiles are those of ``_tile_rows`` rows where the warm-up sets it."""
+    rows = m if _tile_rows is None else _tile_rows
+    if rows <= 2048:
+        return None
+    return 32, 4, 2, None
 
 
 def _supports_gluon_grads(
-    rows: torch.Tensor, gs: Sequence[torch.Tensor], dx: torch.Tensor, rank: int, block_m: int, block_n: int
+    rows: torch.Tensor, others: Sequence[torch.Tensor], rank: int, block_m: int, block_n: int
 ) -> bool:
-    """Whether :func:`_dropout_grad_gluon_kernel` can run a launch whose tiles :func:`_gluon_launch` picked: on Hopper,
-    in bf16 at rank 64 on 64-row tiles that cover the columns whole, each row its copies read or write 16-byte
-    aligned."""
+    """Whether a Gluon backward kernel can run a launch on ``rows`` whose tiles its launch config picked: on Hopper,
+    in bf16 at rank 64 on 64-row tiles that cover the columns whole, each row of ``rows`` and ``others`` its copies
+    read or write 16-byte aligned."""
     if rank != 64 or block_m != 64 or rows.dtype != torch.bfloat16 or rows.shape[1] % block_n != 0:
         return False
     if torch.cuda.get_device_capability(rows.device) != (9, 0):
         return False
-    return all(t.data_ptr() % 16 == 0 and t.stride(0) % 8 == 0 for t in (rows, dx, *gs))
+    return all(t.data_ptr() % 16 == 0 and t.stride(0) % 8 == 0 for t in (rows, *others))
 
 
 @contextlib.contextmanager
@@ -1422,8 +1610,8 @@ def _dropout_grads(
         )
         accumulate = into is not None or first > 0
         gluon = None if bits is not None else _gluon_launch(m, k, len(launched))
-        if gluon is not None and _supports_gluon_grads(rows, gs, dx, rank, block_m, gluon[0]):
-            gluon_n, gluon_warps, stages = gluon
+        if gluon is not None and _supports_gluon_grads(rows, [dx, *gs], rank, block_m, gluon[0]):
+            gluon_n, gluon_warps, stages, registers = gluon
             launch(
                 _dropout_grad_gluon_kernel,
                 (triton.cdiv(k, gluon_n), splits),
@@ -1450,6 +1638,7 @@ def _dropout_grads(
                 ADAPTERS=len(launched),
                 STAGES=stages,
                 num_warps=gluon_warps,
+                maxnreg=registers,
             )
         else:
             launch(
@@ -1515,39 +1704,52 @@ def _glu_dropout_grads(
     span = triton.cdiv(triton.cdiv(m, block_m), splits)
     splits = triton.cdiv(triton.cdiv(m, block_m), span)
     part = torch.empty(splits, 1, rank, k, device=gate.device, dtype=torch.float32)
-    # One word of a row's bits a column tile; without bits the kernel reads none and the partial sums stand in.
-    words = part if bits is None else bits[0].view(torch.int32 if block_n == 32 else torch.int64)
-    launch(
-        _glu_dropout_grad_kernel,
-        (triton.cdiv(k, block_n), splits),
-        g,
-        lora_a,
-        gate,
-        up,
-        dh,
-        dgate,
-        dup,
-        part,
-        words,
-        m,
-        k,
-        rank,
-        g.stride(0),
-        gate.stride(0),
-        up.stride(0),
-        dh.stride(0),
-        dgate.stride(0),
-        dup.stride(0),
-        span,
-        scale,
-        draw.scale,
-        *draw.kernel_args(),
-        RANK=_rank_block(rank),
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        MASK_BITS=bits is not None,
-        num_warps=warps,
-    )
+    tensors = (g, lora_a, gate, up, dh, dgate, dup, part)
+    strides = (g.stride(0), gate.stride(0), up.stride(0), dh.stride(0), dgate.stride(0), dup.stride(0))
+    gluon = None if bits is not None else _gluon_glu_launch(m, k)
+    if gluon is not None and _supports_gluon_grads(gate, [up, dh, g], rank, block_m, gluon[0]):
+        gluon_n, gluon_warps, stages, registers = gluon
+        launch(
+            _glu_dropout_grad_gluon_kernel,
+            (triton.cdiv(k, gluon_n), splits),
+            *tensors,
+            m,
+            k,
+            rank,
+            *strides,
+            span,
+            scale,
+            draw.scale,
+            *draw.kernel_args(),
+            RANK=rank,
+            BLOCK_M=block_m,
+            BLOCK_N=gluon_n,
+            STAGES=stages,
+            num_warps=gluon_warps,
+            maxnreg=registers,
+        )
+    else:
+        # One word of a row's bits a column tile; without bits the kernel reads none and the partial sums stand in.
+        words = part if bits is None else bits[0].view(torch.int32 if block_n == 32 else torch.int64)
+        launch(
+            _glu_dropout_grad_kernel,
+            (triton.cdiv(k, block_n), splits),
+            *tensors,
+            words,
+            m,
+            k,
+            rank,
+            *strides,
+            span,
+            scale,
+            draw.scale,
+            *draw.kernel_args(),
+            RANK=_rank_block(rank),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            MASK_BITS=bits is not None,
+            num_warps=warps,
+        )
     _sum_splits(part, da, rank, k, rank * k, k, scale)
     return dgate, dup, da
 

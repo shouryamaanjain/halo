@@ -10,19 +10,29 @@ from halo.kernels import lora_linear
 # The reference row's input widths, 6,656 to q, k, v, gate and up, 4,096 to o and 19,968 to down, and the tiny
 # model's.
 _WIDTHS = (128, 256, 4096, 6656, 19968)
+
+
+def _gluon_glu_launch(m: int, k: int, adapters: int):
+    """The Gluon GLU backward's launch, which runs one adapter."""
+    return lora_linear._gluon_glu_launch(m, k) if adapters == 1 else None
+
+
 _LAUNCHES = (
     lora_linear._grad_launch,
     lora_linear._down_launch,
     lora_linear._gluon_launch,
     lora_linear._gluon_down_launch,
+    _gluon_glu_launch,
 )
 
 
 def _tiles(pick, m: int, k: int, adapters: int):
-    """A launch's row tile, column tile and warps, the Gluon backward's column tile, warps and ring depth, or the
-    Gluon forward's row tile and warps."""
+    """What a launch compiles: a Triton launch's row tile, column tile and warps, whose split count is an argument,
+    or every field a Gluon launch picks."""
     picked = pick(m, k, adapters)
-    return None if picked is None else picked[:3]
+    if picked is None:
+        return None
+    return picked[:3] if pick in (lora_linear._grad_launch, lora_linear._down_launch) else picked
 
 
 @pytest.mark.parametrize("adapters", (1, 2, 3))

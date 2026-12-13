@@ -28,7 +28,13 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlim
 
 from halo.kernels import fused_glu, gated_attention, projection_gemm, sandwich_norm, triton_launch
 from halo.kernels import lora_linear as lora_kernels
-from halo.kernels.dropout_mask import draw_dropout, drawing_into_graph, storing_dropout_bits
+from halo.kernels.dropout_mask import (
+    draw_dropout,
+    drawing_into_graph,
+    fill_draw_buffer,
+    finish_graph_draws,
+    storing_dropout_bits,
+)
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lora_linear import LinearWeights, shared_input_linears, shared_input_silu_glu
 from halo.kernels.projection_gemm import QuackTile
@@ -960,6 +966,96 @@ def test_the_glu_dropout_backward_reads_rows_apart():
         assert torch.equal(a, b), f"{name} gradient differs on rows apart"
 
 
+# Rank-64 GLU backwards over 2,048 rows, which run the Gluon kernel on Hopper: one ending on a part tile at gate and
+# up's width, and one at the reference row's down projection.
+GLU_GLUON_SHAPES = ((2100, 6656), (4096, 19968))
+
+
+def _hopper() -> bool:
+    return torch.cuda.get_device_capability() == (9, 0)
+
+
+def _glu_gluon_runs(launches) -> int:
+    return sum(call.args[0] is lora_kernels._glu_dropout_grad_gluon_kernel for call in launches.call_args_list)
+
+
+def _glu_grads_case(rows: int, width: int):
+    """Gate, up, the low-rank term's gradient, A at rank 64 and the base product's input gradient of a fused backward
+    call ``rows`` x ``width``, and its draw on gate."""
+    gate, up, linear, _ = _glu_down(rows, width, 128, 64)
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    low_grad = torch.randn(rows, 64, generator=generator, device="cuda").to(torch.bfloat16)
+    dh = torch.randn(rows, width, generator=generator, device="cuda").to(torch.bfloat16)
+    torch.cuda.manual_seed(5)
+    return gate, up, low_grad, linear.lora_a.detach(), dh, draw_dropout(gate, DROPOUT)
+
+
+def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: int):
+    """A fused backward the Gluon kernel takes gives the Triton kernel's gate, up and A gradients on the same row tiles
+    and splits bit for bit, on its inputs contiguous and with their rows apart in wider buffers; on Hopper each call
+    runs the Gluon kernel once."""
+    gate, up, low_grad, lora_a, dh, draw = _glu_grads_case(rows, width)
+    with mock.patch.object(lora_kernels, "_gluon_glu_launch", lambda m, k: None):
+        want = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0)
+    apart = [_rows_apart(t, pad) for t, pad in ((gate, 8), (up, 16), (low_grad, 24), (dh, 32))]
+    for where, (gate_in, up_in, low_in, dh_in) in (("contiguous", (gate, up, low_grad, dh)), ("rows apart", apart)):
+        with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
+            got = lora_kernels._glu_dropout_grads(gate_in, up_in, low_in, lora_a, dh_in, draw, 2.0)
+        assert _glu_gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once on Hopper"
+        for name, a, b in zip(("gate's", "up's", "A's"), got, want, strict=True):
+            assert torch.equal(a, b), f"{rows}x{width}, {where}: {name} gradient differs from the Triton kernel's"
+
+
+def test_a_captured_gluon_glu_dropout_backward_replays_the_eager_gradients():
+    """The fused backward's Gluon kernel in a captured graph reads the draw state from the graph's buffer: replayed
+    from two generator states, it gives the gradients the eager calls give from each, and leaves the generator where
+    they do."""
+    gate, up, low_grad, lora_a, dh, _ = _glu_grads_case(2100, 6656)
+
+    def grads():
+        return lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw_dropout(gate, DROPOUT), 2.0)
+
+    grads()
+    buffer = torch.zeros(2, dtype=torch.int64, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
+        with torch.cuda.stream(stream), drawing_into_graph(buffer) as scope:
+            graph.capture_begin()
+            captured = grads()
+            graph.capture_end()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert _glu_gluon_runs(launches) == int(_hopper()), "the captured call ran the Gluon kernel other than once"
+    generator = torch.cuda.default_generators[torch.cuda.current_device()]
+    for seed in (11, 12):
+        generator.manual_seed(seed)
+        eager = grads()
+        after = generator.get_offset()
+        generator.manual_seed(seed)
+        offset = fill_draw_buffer(buffer)
+        graph.replay()
+        finish_graph_draws(buffer, offset, scope.drawn)
+        assert all(torch.equal(c, e) for c, e in zip(captured, eager, strict=True)), f"seed {seed}: other gradients"
+        assert generator.get_offset() == after, f"seed {seed}: the replay left the generator elsewhere"
+
+
+def test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes():
+    """After ``warm_silu_glu_linear_kernels`` for a GLU 6,656 wide at rank 64, which builds the Gluon kernel on Hopper,
+    fused backward calls over 2,049 to 6,144 rows build no binary of it."""
+    device = torch.cuda.current_device()
+    kernel = lora_kernels._glu_dropout_grad_gluon_kernel
+    kernel.device_caches.clear()
+    triton_launch._compiled.clear()
+    lora_kernels.warm_silu_glu_linear_kernels(torch.device("cuda", device), torch.bfloat16, 6656, 64)
+    warm = len(kernel.device_caches[device][0])
+    assert warm > 0 or not _hopper(), "the warm-up built no binary of the Gluon kernel"
+    for rows in (2049, 3000, 6144):
+        lora_kernels._glu_dropout_grads(*_glu_grads_case(rows, 6656), 2.0)
+    built = len(kernel.device_caches[device][0]) - warm
+    assert built == 0, f"calls built {built} binaries of the Gluon kernel after the warm-up"
+
+
 def test_silu_glu_linear_refuses_what_it_does_not_run():
     """A frozen linear, a linear without dropout, a gate not contiguous, a width off a multiple of 64, a CUDA graph
     capture outside ``drawing_into_graph``, which runs inside it, the fused GLU's kernels off, torch's dropout on, and a
@@ -1370,6 +1466,16 @@ def run(ctx) -> dict:
             lambda: test_a_linear_on_a_silu_glu_takes_its_gradients_from_gate_and_up(*shape),
         )
     record_check(checks, "glu_dropout_backward_rows_apart", test_the_glu_dropout_backward_reads_rows_apart)
+    for rows, width in GLU_GLUON_SHAPES:
+        record_check(
+            checks,
+            f"gluon_glu_backward_is_triton[{rows}x{width}]",
+            lambda r=rows, w=width: test_the_gluon_glu_dropout_backward_is_the_triton_kernels(r, w),
+        )
+    record_check(
+        checks, "gluon_glu_backward_captured", test_a_captured_gluon_glu_dropout_backward_replays_the_eager_gradients
+    )
+    record_check(checks, "gluon_glu_backward_warm", test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes)
     record_check(checks, "silu_glu_linear_refusals", test_silu_glu_linear_refuses_what_it_does_not_run)
     record_check(checks, "mlp_runs_down_on_the_glus_inputs", test_the_mlp_runs_down_on_the_glus_inputs)
     for kind, shapes in FOLD_SHAPES.items():
