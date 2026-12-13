@@ -21,7 +21,7 @@ its concern:
 | `parallelism/mode_setup.py` | `ModeSetupMixin`: the mode ladder (`_wrap_for_parallel_mode`), every per-mode FSDP2 wrap and the QLoRA sync install, `_fsdp_excluded_params`, the CP wrapper adoption, `reject_unsynced_trainable_params` (COLLECTIVE) |
 | `parallelism/ep_layers.py` | `EPLayersMixin`: the model's EP layers (`_ep_layers()`), their parameter-id sets (one `_param_id_caches` store, cleared after the wrap), EP-safe gradient checkpointing; `resolve_use_reentrant`, and `apply_checkpointing_args`, which writes the checkpoint kwargs under both `gradient_checkpointing*` and `activation_checkpointing*` |
 | `parallelism/grad_sync.py` | `GradientSyncMixin`: the grad-accum window, the QLoRA / deferred-EP / TP-replicated grad sweeps and their step-pre-hooks |
-| `parallelism/grad_clipping.py` | `GradientClippingMixin`: the EP / TP / QLoRA `clip_grad_norm_` replacements and the EP/DTensor-aware global norm they reduce; `pp_clip_grad_norm` and the clip primitives |
+| `parallelism/grad_clipping.py` | `GradientClippingMixin`: the EP / TP / QLoRA `clip_grad_norm_` replacements and the EP/DTensor-aware global norm they reduce, and the one-device clip that hands its coefficient to AdamWBF16; `pp_clip_grad_norm` and the clip primitives |
 | `parallelism/pipeline_trainer.py` | `PipelineTrainerMixin`: the PP split, setup, schedule-driven step and eval, inert unless `pp_size > 1` |
 | `parallelism/tp_leader.py` | `TPLeaderBroadcastMixin`: object and tensor broadcasts from the TP/ETP-group leader (the GRPO generation paths) |
 | `loop/step_guard.py` | `NonFiniteStepGuardMixin`: the optimizer step a non-finite global gradient norm would take, skipped or raised on ([Non-finite steps](#non-finite-steps)) |
@@ -356,7 +356,7 @@ norms. The EP and TP clips share one norm, `_compute_global_grad_norm`:
 - Multiple EP groups: no replica reduce. Every multi-group topology defers, and the clip runs the
   deferred sweep before the norm, so the replicas already hold identical expert grads.
 
-Then `global_norm = sqrt(expert_norm_sq + other_norm_sq)` sets the clip. Every clip derives one
+Then `global_norm = sqrt(expert_norm_sq + other_norm_sq)` sets the clip. Every distributed clip derives one
 device-resident coefficient,
 `clip_coefficient` (`halo/trainers/parallelism/grad_clipping.py`), and refuses any `norm_type` but 2 (`require_l2`).
 The EP clip refuses to install on a model with no EP layers.
@@ -364,6 +364,10 @@ The TP clip, and the EP clip under any other optimizer, scale every local gradie
 in place (`scale_shards_to_max_norm_`). Under EP with AdamWBF16 stepping exactly the clipped parameters
 that hold gradients, the EP clip hands the coefficient to the optimizer instead (`defer_grad_scale`),
 which multiplies it into each gradient inside its fused step; the gradients stay unscaled until then.
+On one process with no parallel mode's clip installed, `GradientClippingMixin._clip_grad_norm` does the
+same under AdamWBF16, with torch's own norm and coefficient (`get_total_norm`). The step then matches torch's
+`clip_grad_norm_` followed by the step bit for bit. Any other optimizer, a loss scaler or several processes
+take transformers' clip.
 
 ## Optimizer construction
 

@@ -1,5 +1,6 @@
 """Gradient clipping: the ``clip_grad_norm_`` each parallel mode installs, the true global L2 norm they reduce across
-EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
+EP/TP/FSDP/PP shards, the one-device clip that hands its coefficient to the optimizer, and the primitives every clip
+path shares."""
 
 from __future__ import annotations
 
@@ -9,7 +10,9 @@ from collections.abc import Callable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from accelerate.utils import DistributedType
 from torch.distributed.tensor import DTensor
+from torch.nn.utils import get_total_norm
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
@@ -121,6 +124,32 @@ class GradientClippingMixin:
             return base_clip(parameters, max_norm, norm_type)
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
+
+    def _clip_grad_norm(self, model):
+        """transformers' clip, which on one device runs accelerate's, torch's ``clip_grad_norm_``. Where an optimizer
+        takes the coefficient in its step (:meth:`_grad_scale_deferring_optimizer`), torch's norm and coefficient go to
+        it in place of torch's pass that scales every gradient, as the step reads each gradient anyway. The optimizer
+        rounds the coefficient and each product to the gradient's dtype as that pass does, so the step is the same bit
+        for bit. A parallel mode's own clip, a loss scaler and any other optimizer take transformers' clip."""
+        max_norm = self.args.max_grad_norm
+        accelerator = self.accelerator
+        params = [p for p in model.parameters() if p.grad is not None]
+        if (
+            accelerator.distributed_type != DistributedType.NO
+            or "clip_grad_norm_" in vars(accelerator)
+            or accelerator.scaler is not None
+            or not params
+            or not is_clipping_enabled(max_norm)
+        ):
+            return super()._clip_grad_norm(model)
+        optimizer = self._grad_scale_deferring_optimizer(params)
+        if optimizer is None:
+            return super()._clip_grad_norm(model)
+        total_norm = get_total_norm([p.grad for p in params])
+        # torch's expression in the norm's dtype, the coefficient its clip multiplies by for any norm but NaN, whose
+        # step the non-finite skip drops.
+        optimizer.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
+        return total_norm
 
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
