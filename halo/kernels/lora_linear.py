@@ -61,6 +61,9 @@ _LAUNCH_ADAPTERS = 3
 # The tensors _SharedInputLinears takes per linear after the input: its weight, A and B, and its known output and
 # low-rank activation, each a tensor or None.
 _PER_LINEAR = 5
+# Inside writing_grads_into, the views it gave that no backward has taken, by the id of the tensor whose gradient each
+# takes, with that tensor; None outside.
+_grad_views: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None
 
 
 @dataclass(frozen=True)
@@ -523,6 +526,8 @@ def _adapter_a_grad(g, x, factor, acc, DTYPE: tl.constexpr):
         "span_tiles",
         "splits",
         "da_ptr",
+        "da1_ptr",
+        "da2_ptr",
         "low_rank_scale",
         "dropout_scale",
         *_DRAW_ARGS,
@@ -543,6 +548,8 @@ def _dropout_grad_kernel(
     dx_ptr,
     part_ptr,
     da_ptr,
+    da1_ptr,
+    da2_ptr,
     words_ptr,
     words1_ptr,
     words2_ptr,
@@ -583,9 +590,9 @@ def _dropout_grad_kernel(
     turn to what ``dx`` holds with ``ACCUMULATE``, as one launch an adapter adds them; and the partial sum
     ``g.T @ dropout(x)`` into ``part[split, adapter]``, ``[rank, k]`` fp32 of ``[splits, ADAPTERS, rank, k]``, on the
     forward's mask drawn again from its state; a launch of one split of ``splits`` rounds its sums times
-    ``low_rank_scale`` into ``da``, ``[ADAPTERS, rank, k]``, itself. With ``MASK_BITS``, each adapter's mask is
-    read from the bits its forward stored, as ``[m, k // BLOCK_N]`` words at ``words_ptr``, ``words1_ptr`` and
-    ``words2_ptr``, in place of drawn again."""
+    ``low_rank_scale`` into each adapter's ``da [rank, k]``, at ``da_ptr``, ``da1_ptr`` and ``da2_ptr``, itself. With
+    ``MASK_BITS``, each adapter's mask is read from the bits its forward stored, as ``[m, k // BLOCK_N]`` words at
+    ``words_ptr``, ``words1_ptr`` and ``words2_ptr``, in place of drawn again."""
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_ok = cols < k
     split = tl.program_id(1)
@@ -648,13 +655,12 @@ def _dropout_grad_kernel(
         tl.store(dx_ptr + offsets, dropped, mask=in_tile)
     if splits == 1:
         tile_offsets = ranks[:, None] * k + cols[None, :]
-        slab = rank.to(tl.int64) * k
         da_dtype = da_ptr.dtype.element_ty
         tl.store(da_ptr + tile_offsets, (acc * low_rank_scale).to(da_dtype), mask=a_mask)
         if ADAPTERS > 1:
-            tl.store(da_ptr + slab + tile_offsets, (acc1 * low_rank_scale).to(da_dtype), mask=a_mask)
+            tl.store(da1_ptr + tile_offsets, (acc1 * low_rank_scale).to(da_dtype), mask=a_mask)
         if ADAPTERS > 2:
-            tl.store(da_ptr + 2 * slab + tile_offsets, (acc2 * low_rank_scale).to(da_dtype), mask=a_mask)
+            tl.store(da2_ptr + tile_offsets, (acc2 * low_rank_scale).to(da_dtype), mask=a_mask)
     else:
         linear = (split * ADAPTERS).to(tl.int64)
         tl.store(part_ptr + (linear * rank + ranks[:, None]) * k + cols[None, :], acc, mask=a_mask)
@@ -831,6 +837,8 @@ def _gluon_factor(
         "span_tiles",
         "splits",
         "da_ptr",
+        "da1_ptr",
+        "da2_ptr",
         "low_rank_scale",
         "dropout_scale",
         *_DRAW_ARGS,
@@ -851,6 +859,8 @@ def _dropout_grad_gluon_kernel(
     dx_ptr,
     part_ptr,
     da_ptr,
+    da1_ptr,
+    da2_ptr,
     m,
     k,
     rank,
@@ -1059,9 +1069,9 @@ def _dropout_grad_gluon_kernel(
         da_dtype = da_ptr.dtype.element_ty
         gl.store(da_ptr + part_offsets, (acc * low_rank_scale).to(da_dtype), mask=part_mask)
         if ADAPTERS > 1:
-            gl.store(da_ptr + slab + part_offsets, (acc1 * low_rank_scale).to(da_dtype), mask=part_mask)
+            gl.store(da1_ptr + part_offsets, (acc1 * low_rank_scale).to(da_dtype), mask=part_mask)
         if ADAPTERS > 2:
-            gl.store(da_ptr + 2 * slab + part_offsets, (acc2 * low_rank_scale).to(da_dtype), mask=part_mask)
+            gl.store(da2_ptr + part_offsets, (acc2 * low_rank_scale).to(da_dtype), mask=part_mask)
     else:
         linear = (split * ADAPTERS).to(gl.int64)
         gl.store(part_ptr + linear * slab + part_offsets, acc, mask=part_mask)
@@ -1616,6 +1626,23 @@ def _picking_tiles_for(rows: int | None) -> Iterator[None]:
         _tile_rows = saved
 
 
+def _check_a_grads(name: str, given: Sequence[torch.Tensor] | None, count: int, rank: int, rows: torch.Tensor) -> None:
+    """Raise ``ValueError`` unless ``given`` is ``None`` or ``count`` contiguous ``[rank, k]`` tensors of ``rows``'
+    dtype and device, ``k`` its width: the A gradients a fused backward writes."""
+    shape = (rank, rows.shape[1])
+    if given is not None and (
+        len(given) != count
+        or any(
+            t.shape != shape or t.dtype != rows.dtype or t.device != rows.device or not t.is_contiguous()
+            for t in given
+        )
+    ):
+        raise ValueError(
+            f"{name} writes {count} A gradients {shape} {rows.dtype} on {rows.device}, each contiguous, not "
+            f"{[(tuple(t.shape), t.stride(), t.dtype, str(t.device)) for t in given]}."
+        )
+
+
 def _dropout_grads(
     gs: Sequence[torch.Tensor],
     lora_as: Sequence[torch.Tensor],
@@ -1624,21 +1651,25 @@ def _dropout_grads(
     scale: float,
     into: torch.Tensor | None = None,
     bits: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    da_into: Sequence[torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, Sequence[torch.Tensor]]:
     """The low-rank terms' input gradient, ``dropout'(scale * g @ lora_a)`` of each adapter's ``g`` and ``lora_a`` on
     its draw of ``draws``, added in place to ``into`` where given, each term rounded and added in turn; and the A
-    gradients ``scale * g.T @ dropout(rows)`` as ``[adapters, rank, k]``, on each draw's mask drawn again, or read
-    from ``bits``, the ``[adapters, m, k // 8]`` its forward's :func:`_dropout_down` stored. The adapters share a rank,
-    and the draws a rate and ``rows``' generator state; up to three adapters a launch. ``rows``, ``into`` and the
-    ``gs`` are row-major, each tensor's rows possibly apart by more than its width, the ``gs`` all alike. Raises
-    ``ValueError`` on adapters of two ranks, draws of two rates or generator states, or ``gs`` laid out apart."""
+    gradients ``scale * g.T @ dropout(rows)`` as ``[adapters, rank, k]``, or written into ``da_into``, one contiguous
+    ``[rank, k]`` tensor each, on each draw's mask drawn again, or read from ``bits``, the ``[adapters, m, k // 8]``
+    its forward's :func:`_dropout_down` stored. The adapters share a rank, and the draws a rate and ``rows``' generator
+    state; up to three adapters a launch. ``rows``, ``into`` and the ``gs`` are row-major, each tensor's rows possibly
+    apart by more than its width, the ``gs`` all alike. Raises ``ValueError`` on adapters of two ranks, draws of two
+    rates or generator states, ``gs`` laid out apart, or a tensor of ``da_into`` that is not one contiguous A gradient
+    of ``rows``' dtype."""
     m, k = rows.shape
     count, rank = len(lora_as), lora_as[0].shape[0]
     _check_group(rank, lora_as, draws, "_dropout_grads")
     if any(g.stride() != gs[0].stride() or g.stride(1) != 1 for g in gs):
         raise ValueError(f"_dropout_grads takes row-major gs at one row stride, not {[g.stride() for g in gs]}.")
+    _check_a_grads("_dropout_grads", da_into, count, rank, rows)
     dx = torch.empty(m, k, device=rows.device, dtype=rows.dtype) if into is None else into
-    da = torch.empty(count, rank, k, device=rows.device, dtype=rows.dtype)
+    da = torch.empty(count, rank, k, device=rows.device, dtype=rows.dtype) if da_into is None else da_into
     for launched in _launches(count):
         first = launched[0]
         block_m, block_n, warps, splits = _grad_launch(m, k, len(launched), bits is not None)
@@ -1665,7 +1696,7 @@ def _dropout_grads(
                 rows,
                 dx,
                 part,
-                da[first],
+                *_launch_slots(da, launched),
                 m,
                 k,
                 rank,
@@ -1696,7 +1727,7 @@ def _dropout_grads(
                 rows,
                 dx,
                 part,
-                da[first],
+                *_launch_slots(da, launched),
                 *_launch_slots(words, launched),
                 m,
                 k,
@@ -1719,7 +1750,12 @@ def _dropout_grads(
                 num_warps=warps,
             )
         if splits > 1:
-            _sum_splits(part, da[first], rank, k, rank * k, k, scale)
+            # Given tensors lie apart: the splits add up in a buffer of the launch's own first.
+            summed = da[first] if da_into is None else torch.empty_like(part[0], dtype=rows.dtype)
+            _sum_splits(part, summed, rank, k, rank * k, k, scale)
+            if da_into is not None:
+                for index, total in zip(launched, summed, strict=True):
+                    da_into[index].copy_(total)
     return dx, da
 
 
@@ -1732,13 +1768,14 @@ def _glu_dropout_grads(
     draw: DropoutDraw,
     scale: float,
     bits: torch.Tensor | None = None,
+    da_into: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """:func:`_dropout_grads` of one adapter ``lora_a`` on the SiLU GLU of ``gate`` and ``up`` ``[m, k]``, made again
     from them as fused_glu's kernel makes it, its input gradient added to ``dh``, the base product's, as that function
     adds it to ``into``; then fused_glu's SiLU backward on the sum. Returns ``dgate``, ``dup`` and the A gradient
-    ``[rank, k]``, which equals that function's on the GLU's output bit for bit. Every tensor is row-major, its rows
-    possibly apart by more than its width. The mask is drawn again, or read from ``bits``, the ``[1, m, k // 8]`` its
-    forward's :func:`_dropout_down` stored."""
+    ``[rank, k]``, written into ``da_into`` where given, which equals that function's on the GLU's output bit for bit.
+    Every tensor is row-major, its rows possibly apart by more than its width. The mask is drawn again, or read from
+    ``bits``, the ``[1, m, k // 8]`` its forward's :func:`_dropout_down` stored."""
     m, k = gate.shape
     rank = lora_a.shape[0]
     _check_group(rank, [lora_a], [draw], "_glu_dropout_grads")
@@ -1747,9 +1784,10 @@ def _glu_dropout_grads(
             f"_glu_dropout_grads takes row-major gate, up and dh of one shape and a row-major g, not "
             f"{[(tuple(t.shape), t.stride()) for t in (gate, up, g, dh)]}."
         )
+    _check_a_grads("_glu_dropout_grads", None if da_into is None else [da_into], 1, rank, gate)
     dgate = torch.empty(m, k, device=gate.device, dtype=gate.dtype)
     dup = torch.empty(m, k, device=gate.device, dtype=gate.dtype)
-    da = torch.empty(rank, k, device=gate.device, dtype=gate.dtype)
+    da = torch.empty(rank, k, device=gate.device, dtype=gate.dtype) if da_into is None else da_into
     block_m, block_n, warps, splits = _grad_launch(m, k, 1, bits is not None)
     span = triton.cdiv(triton.cdiv(m, block_m), splits)
     splits = triton.cdiv(triton.cdiv(m, block_m), span)
@@ -2294,6 +2332,41 @@ def _glu_product(
     return (None, None) if up is None else (hidden, up)
 
 
+@contextlib.contextmanager
+def writing_grads_into(params: Sequence[torch.Tensor], views: Sequence[torch.Tensor]) -> Iterator[None]:
+    """Inside, a folded projection's backward writes the gradient it makes of each of ``params`` into that tensor's
+    view of ``views`` and returns the view, where it would make a tensor of its own: a layer graph's backward, which
+    leaves its parameters' gradients in one buffer, then copies none of them there. Each view takes one gradient, so
+    another gradient of the same tensor, which autograd adds to the first out of place, gets a tensor of its own.
+    Raises ``ValueError`` on a view not contiguous or not of its tensor's shape, dtype and device, and ``RuntimeError``
+    inside another."""
+    global _grad_views
+    if _grad_views is not None:
+        raise RuntimeError("writing_grads_into does not nest: each view must take one gradient.")
+    for p, view in zip(params, views, strict=True):
+        if view.shape != p.shape or view.dtype != p.dtype or view.device != p.device or not view.is_contiguous():
+            raise ValueError(
+                f"writing_grads_into takes a contiguous view of each tensor's shape, dtype and device: "
+                f"{tuple(view.shape)} {view.stride()} {view.dtype} on {view.device} for {tuple(p.shape)} {p.dtype} "
+                f"on {p.device}."
+            )
+    _grad_views = {id(p): (p, view) for p, view in zip(params, views, strict=True)}
+    try:
+        yield
+    finally:
+        _grad_views = None
+
+
+def _take_grad_view(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor | None:
+    """The view :func:`writing_grads_into` gave ``t``'s gradient, taken, where no backward took it yet and the
+    backward makes that gradient in its ``dtype``; else ``None``."""
+    entry = None if _grad_views is None else _grad_views.get(id(t))
+    if entry is None or entry[0] is not t or entry[1].dtype != dtype:
+        return None
+    del _grad_views[id(t)]
+    return entry[1]
+
+
 class _Folded(torch.autograd.Function):
     """The linears of :func:`shared_input_linears` with each LoRA B product folded into its base GEMM along the inner
     dimension, on an input :func:`folded_input` laid out: a gate and up pair on ``[s * low_gate | x | s * low_up]``
@@ -2306,7 +2379,8 @@ class _Folded(torch.autograd.Function):
     :func:`_glu_product` runs it, returned last, else ``None`` there. Given ``gate`` and ``up``, the input is their
     SiLU GLU under one LoRA projection, and the backward takes the GLU's backward with the dropout's in
     :func:`_glu_dropout_grads`, which makes the GLU again from them, returning their gradients in place of the
-    input's."""
+    input's. Inside :func:`writing_grads_into`, the backward writes each adapter's A and B gradients into their
+    views."""
 
     @staticmethod
     def forward(ctx, x, rank, layout, rate, glu_then, gate, up, *tensors):
@@ -2413,12 +2487,24 @@ class _Folded(torch.autograd.Function):
         gs = [padded[:, column : column + rank] for column in layout.slots]
         lora_as = [ctx.weights[index][1] for index in lora]
         needs = ctx.needs_input_grad
+        a_views = [
+            _take_grad_view(a, like.dtype) if needs[8 + index * _PER_LINEAR] else None
+            for a, index in zip(lora_as, lora, strict=True)
+        ]
         if ctx.glu:
-            dgate, dup, da = _glu_dropout_grads(*inputs, gs[0], lora_as[0], into, ctx.draws[0], ctx.scaling, bits)
+            dgate, dup, da = _glu_dropout_grads(
+                *inputs, gs[0], lora_as[0], into, ctx.draws[0], ctx.scaling, bits, a_views[0]
+            )
             dx, das = None, [da]
             glu_grads = (dgate.view(ctx.shape) if needs[5] else None, dup.view(ctx.shape) if needs[6] else None)
         else:
-            dx, das = _dropout_grads(gs, lora_as, like, ctx.draws, ctx.scaling, into, bits)
+            da_into = None
+            if any(view is not None for view in a_views):
+                da_into = [
+                    torch.empty(rank, width, device=like.device, dtype=like.dtype) if view is None else view
+                    for view in a_views
+                ]
+            dx, das = _dropout_grads(gs, lora_as, like, ctx.draws, ctx.scaling, into, bits, da_into)
             dx, glu_grads = dx.view(ctx.shape) if needs[0] else None, (None, None)
         # The low-rank activations hold the scale already.
         out = []
@@ -2428,7 +2514,9 @@ class _Folded(torch.autograd.Function):
                 out += [None] * _PER_LINEAR
                 continue
             position = lora.index(index)
-            db = torch.addmm(b, flat[index].t(), lows[position], beta=0) if needs[first + 2] else None
+            db = None
+            if needs[first + 2]:
+                db = torch.addmm(b, flat[index].t(), lows[position], beta=0, out=_take_grad_view(b, b.dtype))
             out += [None, das[position] if needs[first + 1] else None, db, None, None]
         return dx, None, None, None, None, *glu_grads, *out
 

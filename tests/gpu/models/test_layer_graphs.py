@@ -1298,6 +1298,29 @@ def _glu_from_up():
         yield glu
 
 
+def test_a_folded_backward_graph_copies_no_adapter_gradient(model) -> None:
+    """A capture of folded layers takes each adapter's gradient where the folded projections' backward wrote it, in the
+    buffer the replays hand out, and copies none there; one of unfolded layers copies every one."""
+    adapters = sum(p.requires_grad for p in model.parameters()) // LAYERS
+    real = torch._foreach_copy_
+
+    def copies(fold: bool) -> list[int]:
+        counted = []
+
+        def copy_into(targets, sources, *args, **kwargs):
+            if torch.cuda.is_current_stream_capturing():
+                counted.append(len(targets))
+            return real(targets, sources, *args, **kwargs)
+
+        with mock.patch.object(torch, "_foreach_copy_", copy_into):
+            _, counts = _captured_per_step(copy.deepcopy(model), _batches(CAPTURE_STEP + 1), fold=fold)
+        assert counts[-1] == LAYERS, f"{counts[-1]} of {LAYERS} layers captured"
+        return counted
+
+    assert copies(fold=False) == [adapters] * LAYERS, "an unfolded capture copied other than its adapters' gradients"
+    assert copies(fold=True) == [], "a folded capture copied an adapter's gradient"
+
+
 def test_up_writing_the_glu_replays_and_recomputes_bit_for_bit(model) -> None:
     """Where up's folded GEMM writes the SiLU GLU, each eager forward and recompute takes it from there, so do the
     captures, kept and recomputing, and an eager recompute given gate's output from the stash runs up's GEMM on it; the
@@ -1515,6 +1538,9 @@ def run(ctx) -> dict:
     record_check(checks, "replays_the_eager_steps", lambda: test_graphs_replay_the_eager_steps(model))
     record_check(checks, "folded_unfolded_gradients", lambda: test_folded_layers_give_the_unfolded_gradients(model))
     record_check(checks, "folded_replays_eager", lambda: test_graphs_replay_the_eager_steps(model, fold=True))
+    record_check(
+        checks, "folded_copies_no_grads", lambda: test_a_folded_backward_graph_copies_no_adapter_gradient(model)
+    )
     record_check(
         checks,
         "folded_rebuilds_as_captured",

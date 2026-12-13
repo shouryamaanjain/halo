@@ -2,13 +2,14 @@
 """Muse Glimmer's decoder-layer kernels against what they replace: each LoRA projection against PEFT's eager linear and
 an fp64 one on the mask PEFT's dropout drew, linears on one input in one call against each alone, a gate and up pair,
 q, k and v beside a frozen gate and a lone projection with their LoRA B products folded into their GEMMs against them
-unfolded, a LoRA linear on a SiLU GLU taking its gradients from the GLU's inputs against the combine and the linear,
-the norm, the next norm and the attention's sigmoid gate written into a wider buffer against each written alone, the
-tiny text model with the kernels on and off under LoRA dropout, folded with the GLU from up's GEMM against the
-combine's kernel and with its down projections on the GLU's inputs against them on its output, both checkpointing modes
-and an adapted gate beside a dropping attention, a hooked module left to upstream's forward, nothing compiling after
-the warm-up, and the composite handing its text model under a flash backend the masks upstream would build, without
-building them. The rotary tables match upstream's bit for bit."""
+unfolded, and writing their adapters' gradients into given views against returning their own, a LoRA linear on a SiLU
+GLU taking its gradients from the GLU's inputs against the combine and the linear, the norm, the next norm and the
+attention's sigmoid gate written into a wider buffer against each written alone, the tiny text model with the kernels
+on and off under LoRA dropout, folded with the GLU from up's GEMM against the combine's kernel and with its down
+projections on the GLU's inputs against them on its output, both checkpointing modes and an adapted gate beside a
+dropping attention, a hooked module left to upstream's forward, nothing compiling after the warm-up, and the composite
+handing its text model under a flash backend the masks upstream would build, without building them. The rotary tables
+match upstream's bit for bit."""
 
 import contextlib
 import copy
@@ -993,6 +994,32 @@ def test_a_folded_linear_on_a_silu_glu_takes_the_folds_gradients(rows, width, ou
         assert torch.equal(fused[5], plain[5]), f"{case}: the call left the generator elsewhere"
 
 
+def test_a_folded_linear_on_a_silu_glu_writes_its_gradients_into_given_views(rows, width, out_features, rank):
+    """Inside ``writing_grads_into``, ``silu_glu_linear`` on a down projection laid out for its fold returns the
+    adapter's A and B gradients in the views it gave, bit for bit the ones it returns outside."""
+    gate, up, _, cotangent = _glu_down(rows, width, out_features, rank)
+    _, (linear,), _, _ = _fold_linears("down", rows, width, (out_features,), rank)
+    params = [linear.lora_a, linear.lora_b]
+
+    def grads(views=None):
+        torch.cuda.manual_seed(5)
+        out, _ = lora_kernels.silu_glu_linear(gate.clone().requires_grad_(), up.clone().requires_grad_(), None, linear)
+        writing = contextlib.nullcontext() if views is None else lora_kernels.writing_grads_into(params, views)
+        with (
+            writing,
+            mock.patch.object(lora_kernels, "_glu_dropout_grads", wraps=lora_kernels._glu_dropout_grads) as fused,
+        ):
+            got = torch.autograd.grad(out, params, cotangent)
+        assert fused.call_count == 1, f"{rows} rows: the backward ran the GLU's kernel {fused.call_count} times"
+        return got
+
+    want = grads()
+    views = [torch.full_like(p, float("nan")) for p in params]
+    for name, grad, view, expected in zip(("A", "B"), grads(views), views, want, strict=True):
+        assert grad.data_ptr() == view.data_ptr(), f"{rows} rows: {name}'s gradient came back outside its view"
+        assert torch.equal(grad, expected), f"{rows} rows: {name}'s gradient differs from the one returned outside"
+
+
 def _rows_apart(t: torch.Tensor, pad: int) -> torch.Tensor:
     """``t`` as a view into a buffer ``pad`` columns wider each side, its rows apart by more than its width."""
     wide = torch.full((t.shape[0], t.shape[1] + 2 * pad), float("nan"), device=t.device, dtype=t.dtype)
@@ -1213,6 +1240,39 @@ def test_folded_projections_match_them_unfolded(kind: str, rows: int, in_feature
     )
     assert torch.equal(fold[4], plain[4]), "the folded projections left the generator elsewhere"
     _close(fold, plain, f"{kind} on {rows} rows")
+
+
+def _calls_grads(folded, x, cotangents, calls: int, params, views=None):
+    """The gradients autograd returns for ``params`` of ``calls`` calls of ``folded``, each on ``x`` copied into an
+    input the fold lays out and each output's cotangent of ``cotangents``, inside ``writing_grads_into`` on ``views``
+    where given."""
+    torch.cuda.manual_seed(5)
+    outs = []
+    for _ in range(calls):
+        into = lora_kernels.folded_input(x, folded)
+        into.copy_(x)
+        outs += shared_input_linears(into, folded)[0]
+    writing = contextlib.nullcontext() if views is None else lora_kernels.writing_grads_into(params, views)
+    with writing:
+        return torch.autograd.grad(outs, params, cotangents * calls)
+
+
+def test_folded_projections_write_their_gradients_into_given_views(kind: str, rows, in_features, outs, rank):
+    """Inside ``writing_grads_into``, folded projections return each adapter's A and B gradients in the views it gave,
+    bit for bit the gradients they return outside, on one split and on several. Of two calls on the same adapters
+    before one backward, the call whose backward runs first writes the views, and autograd's sums come out bit for bit
+    as outside, in tensors of their own."""
+    _, folded, x, cotangents = _fold_linears(kind, rows, in_features, outs, rank)
+    params = [w for linear in folded if linear.lora_a is not None for w in (linear.lora_a, linear.lora_b)]
+    for calls in (1, 2):
+        want = _calls_grads(folded, x, cotangents, calls, params)
+        views = [torch.full_like(p, float("nan")) for p in params]
+        got = _calls_grads(folded, x, cotangents, calls, params, views)
+        for index, (grad, view, expected) in enumerate(zip(got, views, want, strict=True)):
+            where = f"{kind} on {rows} rows, {calls} calls, gradient {index}"
+            assert torch.equal(grad, expected), f"{where}: differs from the one returned outside"
+            assert (grad.data_ptr() == view.data_ptr()) == (calls == 1), f"{where}: returned in the wrong tensor"
+            assert not view.isnan().any(), f"{where}: the backward left its view unwritten"
 
 
 def test_folded_projections_read_b_after_an_update(kind: str):
@@ -1540,6 +1600,12 @@ def run(ctx) -> dict:
             f"silu_glu_linear_folded{shape}",
             lambda: test_a_folded_linear_on_a_silu_glu_takes_the_folds_gradients(*shape),
         )
+    for shape in GLU_FOLD_SHAPES[:2]:
+        record_check(
+            checks,
+            f"silu_glu_linear_folded{shape}_grads_into_views",
+            lambda: test_a_folded_linear_on_a_silu_glu_writes_its_gradients_into_given_views(*shape),
+        )
     record_check(checks, "glu_dropout_backward_rows_apart", test_the_glu_dropout_backward_reads_rows_apart)
     for rows, width in GLU_GLUON_SHAPES:
         record_check(
@@ -1557,6 +1623,12 @@ def run(ctx) -> dict:
         for shape in shapes:
             record_check(
                 checks, f"folded[{kind}]{shape}", lambda: test_folded_projections_match_them_unfolded(kind, *shape)
+            )
+        for shape in shapes:
+            record_check(
+                checks,
+                f"folded[{kind}]{shape}_grads_into_views",
+                lambda: test_folded_projections_write_their_gradients_into_given_views(kind, *shape),
             )
         record_check(
             checks, f"folded[{kind}]_reads_updated_b", lambda: test_folded_projections_read_b_after_an_update(kind)

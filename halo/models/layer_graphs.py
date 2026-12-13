@@ -19,6 +19,7 @@ from torch.optim.optimizer import register_optimizer_step_post_hook
 
 from halo.env import env_flag
 from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws, storing_dropout_bits
+from halo.kernels.lora_linear import writing_grads_into
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.recompute_stash import (
     capturing_into_graph,
@@ -460,12 +461,18 @@ class _LayerGraphs:
             return out
 
         def run_backward(out):
-            grads = torch.autograd.grad(
-                out, (x, *aliases), self.grad.tensor, allow_unused=True, retain_graph=self.keeps
-            )
+            with writing_grads_into(aliases, param_views):
+                grads = torch.autograd.grad(
+                    out, (x, *aliases), self.grad.tensor, allow_unused=True, retain_graph=self.keeps
+                )
             # Last, once the backward read the gradient arriving at the output in the same buffer.
             self.grad.tensor.copy_(grads[0])
-            pairs = [(view, g) for view, g in zip(param_views, grads[1:], strict=True) if g is not None]
+            # A gradient the backward wrote into its view, as a folded projection's, is there already.
+            pairs = [
+                (view, g)
+                for view, g in zip(param_views, grads[1:], strict=True)
+                if g is not None and g.data_ptr() != view.data_ptr()
+            ]
             if pairs:
                 torch._foreach_copy_([view for view, _ in pairs], [g for _, g in pairs])
             return [g is not None for g in grads[1:]]
