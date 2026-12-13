@@ -52,13 +52,17 @@ from halo.kernels.lora_linear import (
     relayable,
     shared_input_linears,
     shared_input_silu_glu,
+    sigmoid_gate_input,
+    sigmoid_gate_linear,
     silu_glu_linear,
     stores_mask_bits_at,
     supports_fused_dropout,
     supports_silu_glu_linear,
     uses_fused_dropout,
+    uses_gate_fold,
     uses_lora_fold,
     warm_lora_linear_kernels,
+    warm_sigmoid_gate_linear_kernels,
     warm_silu_glu_linear_kernels,
 )
 from halo.kernels.projection_gemm import warm_projection_gemm_kernels
@@ -446,6 +450,21 @@ def _project_silu_glu(
     return out
 
 
+def _project_sigmoid_gate(
+    module: nn.Module, x: torch.Tensor, gate: torch.Tensor, known: torch.Tensor | None, low_ranks: _LowRanks | None
+) -> torch.Tensor | None:
+    """``module`` on the sigmoid gate of ``x`` by ``gate`` through ``sigmoid_gate_linear``, as :func:`_project` runs it
+    on the gate's output; ``None``, running nothing, where that does not take the module."""
+    linear = _linear_weights(module, x)
+    hidden = None if linear is None else sigmoid_gate_input(x, gate, linear)
+    if hidden is None:
+        return None
+    passing, given = _given_low_ranks((module,), [linear], x, low_ranks)
+    out, made = sigmoid_gate_linear(x, gate, hidden, linear, known, given[0])
+    _record_low_ranks(low_ranks, passing, [made])
+    return out
+
+
 def _glu_combine(mlp: nn.Module) -> GluCombine | None:
     """Latched on the module: resolving probes the activation on the CPU."""
     if _GLU_ATTR not in mlp.__dict__:
@@ -484,6 +503,18 @@ class _Projections:
         module, index = member
         known = self.known[index] if index < len(self.known) else None
         out = _project_silu_glu(module, gate, up, written, known, self.low_ranks)
+        if out is not None:
+            self._keep(index, out)
+        return out
+
+    def sigmoid_gate_into(
+        self, x: torch.Tensor, gate: torch.Tensor, member: tuple[nn.Module, int]
+    ) -> torch.Tensor | None:
+        """The output of the ``(module, place)`` ``member`` on the sigmoid gate of ``x`` by ``gate``, through one
+        ``_project_sigmoid_gate`` call; ``None`` where that does not take the module."""
+        module, index = member
+        known = self.known[index] if index < len(self.known) else None
+        out = _project_sigmoid_gate(module, x, gate, known, self.low_ranks)
         if out is not None:
             self._keep(index, out)
         return out
@@ -834,7 +865,11 @@ def _attention_parts(
         kept_attention.extend(kept[0])
     (gate,) = gate if early_gate else project(hidden_states, (self.gate_proj, 3))
     attn_output = attn_output.reshape(*input_shape, -1)
-    (out,) = project(sigmoid_gate(attn_output, gate, _lone_folded_input(self.o_proj, attn_output)), (self.o_proj, 4))
+    # o folded on the gate takes the gate's backward in its own; a recompute given o's results runs no gate.
+    out = project.sigmoid_gate_into(attn_output, gate, (self.o_proj, 4))
+    if out is None:
+        gated = sigmoid_gate(attn_output, gate, _lone_folded_input(self.o_proj, attn_output))
+        (out,) = project(gated, (self.o_proj, 4))
     return out, attn_weights
 
 
@@ -936,6 +971,10 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
         if not head_dim & (head_dim - 1):
             o_ranks = fold_ranks.get(q_heads * head_dim, ())
             warm_gated_attention_kernels(device, dtype, q_heads, kv_heads, head_dim, sorted(o_ranks))
+        if uses_gate_fold():
+            # sigmoid_gate_linear's backward, under each adapter rank of o's fold.
+            for rank in sorted(fold_ranks.get(q_heads * head_dim, ())):
+                warm_sigmoid_gate_linear_kernels(device, dtype, q_heads * head_dim, rank)
         if combine is not None:
             gate = torch.zeros(16, intermediate, device=device, dtype=dtype, requires_grad=True)
             combine(gate, torch.zeros_like(gate, requires_grad=True)).sum().backward()

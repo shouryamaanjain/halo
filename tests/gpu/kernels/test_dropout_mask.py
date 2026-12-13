@@ -494,13 +494,14 @@ def test_the_warm_up_compiles_every_gluon_kernel_a_call_takes() -> None:
 
 
 def test_each_gluon_backward_binary_waits_for_all_its_mmas_once() -> None:
-    """Each binary of the two Gluon backward kernels that the warm-ups for a width of 6,656 at rank 64 build on Hopper
-    waits for all its MMAs in flight once, after its loop. Where ptxas finds an MMA's accumulator written by another
-    instruction before the MMA's wait (its warning C7515), it serializes every MMA of the kernel, and the binary waits
-    for all of them after each one."""
+    """Each binary of the two Gluon backward kernels that the warm-ups for a width of 6,656 at rank 64 and the sigmoid
+    gate's for 4,096 build on Hopper waits for all its MMAs in flight once, after its loop. Where ptxas finds an MMA's
+    accumulator written by another instruction before the MMA's wait (its warning C7515), it serializes every MMA of
+    the kernel, and the binary waits for all of them after each one."""
     device = torch.cuda.current_device()
     lora_linear.warm_lora_linear_kernels(torch.device("cuda", device), torch.bfloat16, 6656, 64)
     lora_linear.warm_silu_glu_linear_kernels(torch.device("cuda", device), torch.bfloat16, 6656, 64)
+    lora_linear.warm_sigmoid_gate_linear_kernels(torch.device("cuda", device), torch.bfloat16, 4096, 64)
     for kernel in (lora_linear._dropout_grad_gluon_kernel, lora_linear._glu_dropout_grad_gluon_kernel):
         binaries = list(kernel.device_caches[device][0].values())
         assert binaries or not _hopper(), f"the warm-ups built no binary of {kernel.fn.__name__}"

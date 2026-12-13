@@ -1132,6 +1132,10 @@ GLU_GLUON_SHAPES = ((2100, 6656), (4096, 19968))
 # they read stored bits: the reference row's down projection at a graph point's rows, and one ending mid-tile at gate
 # and up's width.
 GLU_GLUON_STORED_SHAPES = ((2048, 19968), (1000, 6656))
+# The same in the sigmoid-gate mode at o's width on the reference row: drawing the mask over 2,048 rows, and on
+# stored bits at a graph point's rows and on rows ending mid-tile.
+GATE_GLUON_SHAPES = ((2100, 4096), (4096, 4096))
+GATE_GLUON_STORED_SHAPES = ((2048, 4096), (1000, 4096))
 
 
 def _hopper() -> bool:
@@ -1153,13 +1157,16 @@ def _glu_grads_case(rows: int, width: int):
     return gate, up, low_grad, linear.lora_a.detach(), dh, draw_dropout(gate, DROPOUT)
 
 
-def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: int, drawing: bool = True):
+def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(
+    rows: int, width: int, drawing: bool = True, sigmoid_gate: bool = False
+):
     """A fused backward the Gluon kernel takes gives the Triton kernel's gate, up and A gradients on the same row tiles
     and splits bit for bit, drawing the mask again and reading it from stored bits, on its own splits and on one
     split, whose launch stores the A gradient itself, on its inputs contiguous and with their rows apart in wider
     buffers. On Hopper each call reading stored bits runs the Gluon kernel once, and so does each drawing the mask
     where ``drawing``; one that does not runs the Triton kernel alone. The stored bits are random, about half of them
-    set, so a kernel that drew the mask in place of reading it would differ."""
+    set, so a kernel that drew the mask in place of reading it would differ. Under ``sigmoid_gate`` each call takes
+    the sigmoid gate of gate by up in place of the GLU, alike."""
     gate, up, low_grad, lora_a, dh, draw = _glu_grads_case(rows, width)
     apart = [_rows_apart(t, pad) for t, pad in ((gate, 8), (up, 16), (low_grad, 24), (dh, 32))]
     generator = torch.Generator(device="cuda").manual_seed(rows)
@@ -1171,8 +1178,12 @@ def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: 
         )
         with pin if splits else contextlib.nullcontext():
             with mock.patch.object(lora_kernels, "_gluon_glu_launch", lambda m, k, stored: None):
-                want = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0, bits)
-            drawn = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0)
+                want = lora_kernels._glu_dropout_grads(
+                    gate, up, low_grad, lora_a, dh, draw, 2.0, bits, sigmoid_gate=sigmoid_gate
+                )
+            drawn = lora_kernels._glu_dropout_grads(
+                gate, up, low_grad, lora_a, dh, draw, 2.0, sigmoid_gate=sigmoid_gate
+            )
             for where, (gate_in, up_in, low_in, dh_in) in (
                 ("contiguous", (gate, up, low_grad, dh)),
                 ("rows apart", apart),
@@ -1180,7 +1191,9 @@ def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: 
                 masks = "drawn" if bits is None else "stored"
                 where = f"{rows}x{width}, {masks}, {splits or 'own'} splits, {where}"
                 with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
-                    got = lora_kernels._glu_dropout_grads(gate_in, up_in, low_in, lora_a, dh_in, draw, 2.0, bits)
+                    got = lora_kernels._glu_dropout_grads(
+                        gate_in, up_in, low_in, lora_a, dh_in, draw, 2.0, bits, sigmoid_gate=sigmoid_gate
+                    )
                 runs = int(_hopper() and (bits is not None or drawing))
                 assert _glu_gluon_runs(launches) == runs, (
                     f"{where}: the Gluon kernel ran {_glu_gluon_runs(launches)} times"
@@ -1257,6 +1270,153 @@ def test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes():
             lora_kernels._glu_dropout_grads(*case, 2.0, bits)
     built = len(kernel.device_caches[device][0]) - warm
     assert built == 0, f"calls built {built} binaries of the Gluon kernel after the warm-up"
+
+
+def test_the_gate_warm_up_builds_the_gluon_kernel_a_call_takes():
+    """After ``warm_sigmoid_gate_linear_kernels`` for a gate 4,096 wide at rank 64, which builds the Gluon kernel's
+    sigmoid-gate mode on Hopper, fused backward calls on the gate over 1,000 to 6,144 rows, drawing the mask and
+    reading it as bits, build no binary of it."""
+    device = torch.cuda.current_device()
+    kernel = lora_kernels._glu_dropout_grad_gluon_kernel
+    kernel.device_caches.clear()
+    triton_launch._compiled.clear()
+    lora_kernels.warm_sigmoid_gate_linear_kernels(torch.device("cuda", device), torch.bfloat16, 4096, 64)
+    warm = len(kernel.device_caches[device][0])
+    assert warm > 0 or not _hopper(), "the warm-up built no binary of the Gluon kernel"
+    for rows in (1000, 2048, 2049, 3000, 6144):
+        case = _glu_grads_case(rows, 4096)
+        for bits in (None, torch.zeros(1, rows, 4096 // 8, device="cuda", dtype=torch.uint8)):
+            lora_kernels._glu_dropout_grads(*case, 2.0, bits, sigmoid_gate=True)
+    built = len(kernel.device_caches[device][0]) - warm
+    assert built == 0, f"calls built {built} binaries of the Gluon kernel after the warm-up"
+
+
+def test_the_gate_fold_refuses_what_it_does_not_run():
+    """``sigmoid_gate_input`` lays out no input for a frozen linear, a linear without dropout, an o not laid out for
+    its fold, a gate of another shape or dtype, a gate not contiguous, inference tensors, an input or gate in the
+    storage of o's weight, a CUDA graph capture outside ``drawing_into_graph``, where it lays one out inside, and under
+    ``HALO_GATE_FOLD=0``. ``sigmoid_gate_linear`` raises on an input not laid out for the fold and on a gate of another
+    dtype."""
+    x, gate, linear, _ = _gate_o(96, 128, 256, 8)
+    takes = lora_kernels.sigmoid_gate_input
+    assert takes(x, gate, linear) is not None, "the fold refused the call"
+    unfolded, _, _, _ = _fold_linears("o", 96, 128, (256,), 8)
+    refused = {
+        "frozen": takes(x, gate, LinearWeights(linear.weight)),
+        "no dropout": takes(x, gate, dataclasses.replace(linear, dropout_p=0.0)),
+        "unfolded": takes(x, gate, unfolded[0]),
+        "gate of another shape": takes(x, gate[:-1], linear),
+        "gate of another dtype": takes(x, gate.float(), linear),
+        "strided gate": takes(x, torch.cat([gate, gate], dim=-1)[:, :128], linear),
+    }
+    with torch.inference_mode():
+        inferred = x.clone(), gate.clone()
+    refused["inference tensors"] = takes(*inferred, linear)
+    # Views at the start of the weight's storage, which the fold's copy of B writes.
+    in_weight = torch.empty(0, dtype=x.dtype, device=x.device).set_(linear.weight.untyped_storage(), 0, x.shape)
+    refused["input in the weight's storage"] = takes(in_weight, gate, linear)
+    refused["gate in the weight's storage"] = takes(x, in_weight, linear)
+    with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+        refused["capture"] = takes(x, gate, linear)
+        with drawing_into_graph(torch.zeros(2, device="cuda", dtype=torch.int64)):
+            assert takes(x, gate, linear) is not None, "refused inside drawing_into_graph"
+    with mock.patch.dict(os.environ, {"HALO_GATE_FOLD": "0"}):
+        refused["knob off"] = takes(x, gate, linear)
+    assert all(value is None for value in refused.values()), [k for k, v in refused.items() if v is not None]
+    hidden = takes(x, gate, linear)
+    for name, args in (
+        ("an input not laid out for the fold", (x, gate, torch.empty_like(x), linear)),
+        ("a gate of another dtype", (x, gate.float(), hidden, linear)),
+    ):
+        try:
+            lora_kernels.sigmoid_gate_linear(*args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"sigmoid_gate_linear ran on {name}")
+
+
+# (rows, width, o's out_features, rank) of o laid out for its fold on the sigmoid gate: the tiny model's widths and the
+# reference row's at both graph points and at 4,096 rows.
+GATE_FOLD_SHAPES = ((96, 128, 256, 8), (1024, 4096, 6656, 64), (2048, 4096, 6656, 64), (4096, 4096, 6656, 64))
+
+
+def _gate_o(rows: int, width: int, out_features: int, rank: int):
+    """o laid out for its fold, an attention output and a gate ``rows`` x ``width``, and a cotangent of o's output."""
+    _, (linear,), x, (cotangent,) = _fold_linears("o", rows, width, (out_features,), rank)
+    generator = torch.Generator(device="cuda").manual_seed(rows + width + rank)
+    gate = (torch.randn(rows, width, generator=generator, device="cuda") * 2.0).to(torch.bfloat16)
+    return x, gate, linear, cotangent
+
+
+def _gate_o_run(linear, x, gate, cotangent, fused: bool, known=None, known_low_rank=None):
+    """The output, low-rank activation, the attention output's and the gate's gradients, the adapter's gradients and
+    the generator state after of ``linear`` on ``sigmoid_gate(x, gate)``: through ``sigmoid_gate_linear`` with
+    ``fused``, on an input the fold lays out filled with NaN, else through ``sigmoid_gate`` into the input the fold
+    lays out and ``shared_input_linears``."""
+    linear.lora_a.grad = linear.lora_b.grad = None
+    x, gate = x.detach().clone().requires_grad_(), gate.detach().clone().requires_grad_()
+    torch.cuda.manual_seed(5)
+    if fused:
+        hidden = lora_kernels.sigmoid_gate_input(x, gate, linear)
+        assert hidden is not None, "sigmoid_gate_input refused the call"
+        # NaN until the gate writes it, so a call that reads the input without gating it differs.
+        hidden.fill_(float("nan"))
+        out, low = lora_kernels.sigmoid_gate_linear(x, gate, hidden, linear, known, known_low_rank)
+    else:
+        hidden = gated_attention.sigmoid_gate(x, gate, lora_kernels.folded_input(x, [linear]))
+        (out,), (low,) = shared_input_linears(hidden, [linear], [known], [known_low_rank])
+    state = torch.cuda.get_rng_state()
+    out.backward(cotangent)
+    grads = (linear.lora_a.grad.clone(), linear.lora_b.grad.clone())
+    return out.detach().clone(), low.detach().clone(), x.grad, gate.grad, grads, state
+
+
+def _launches_of(launches, kernel) -> int:
+    return sum(call.args[0] is kernel for call in launches.call_args_list)
+
+
+def test_o_on_the_sigmoid_gate_takes_its_gradients_from_the_gate(rows, width, out_features, rank):
+    """On o laid out for its fold, ``sigmoid_gate_linear`` returns the output, low-rank activation, generator state and
+    every gradient of ``sigmoid_gate`` into the fold's input and ``shared_input_linears`` on it, bit for bit: gating,
+    given o's output, given its low-rank activation, and given both, when it runs no gate; each also storing its mask
+    as bits, which its backward reads where its forward drew the low-rank activation, and with those bits inverted
+    gives another A gradient. Its backward runs ``_glu_dropout_grads`` on the gate once and neither
+    ``_dropout_grads`` nor the gate's own backward kernel."""
+    x, gate, linear, cotangent = _gate_o(rows, width, out_features, rank)
+    plain = _gate_o_run(linear, x, gate, cotangent, fused=False)
+    cases = ((None, None, 1), (plain[0], None, 1), (None, plain[1], 1), (plain[0], plain[1], 0))
+    grads_of = lora_kernels._glu_dropout_grads
+
+    def inverted(*args):
+        return grads_of(*args[:7], ~args[7], *args[8:])
+
+    for store, (known, low, gates) in itertools.product((False, True), cases):
+        with (
+            storing_dropout_bits() if store else contextlib.nullcontext(),
+            mock.patch.object(gated_attention, "launch", wraps=gated_attention.launch) as gate_launches,
+            mock.patch.object(lora_kernels, "_glu_dropout_grads", wraps=grads_of) as fused_grads,
+            mock.patch.object(lora_kernels, "_dropout_grads", wraps=lora_kernels._dropout_grads) as unfused_grads,
+        ):
+            fused = _gate_o_run(linear, x, gate, cotangent, True, known, low)
+        case = f"{rows} rows, known {known is not None}, low {low is not None}, bits {store}"
+        forwards = _launches_of(gate_launches, gated_attention._sigmoid_gate_fwd_kernel)
+        backwards = _launches_of(gate_launches, gated_attention._sigmoid_gate_bwd_kernel)
+        assert (forwards, backwards) == (gates, 0), f"{case}: {forwards} gates and {backwards} of their backwards"
+        assert (fused_grads.call_count, unfused_grads.call_count) == (1, 0), f"{case}: the backward ran other kernels"
+        assert fused_grads.call_args.args[9] is True, f"{case}: the backward took the GLU's backward"
+        read = fused_grads.call_args.args[7] is not None
+        assert read == (store and low is None), f"{case}: the backward read bits {read}"
+        if read:
+            with storing_dropout_bits(), mock.patch.object(lora_kernels, "_glu_dropout_grads", inverted):
+                other = _gate_o_run(linear, x, gate, cotangent, True, known, low)
+            assert not torch.equal(other[4][0], fused[4][0]), f"{case}: A's gradient ignored the bits"
+        names = ("output", "low-rank activation", "attention output's gradient", "gate's gradient")
+        for index, name in enumerate(names):
+            assert torch.equal(fused[index], plain[index]), f"{case}: the {name} differs from the gate and fold's"
+        for name, got, expected in zip(("A", "B"), fused[4], plain[4], strict=True):
+            assert torch.equal(got, expected), f"{case}: {name}'s gradient differs from the fold's"
+        assert torch.equal(fused[5], plain[5]), f"{case}: the call left the generator elsewhere"
 
 
 def test_silu_glu_linear_refuses_what_it_does_not_run():
@@ -2005,6 +2165,26 @@ def run(ctx) -> dict:
         checks, "gluon_glu_backward_captured", test_a_captured_gluon_glu_dropout_backward_replays_the_eager_gradients
     )
     record_check(checks, "gluon_glu_backward_warm", test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes)
+    for rows, width in GATE_GLUON_SHAPES:
+        record_check(
+            checks,
+            f"gluon_gate_backward_is_triton[{rows}x{width}]",
+            lambda r=rows, w=width: test_the_gluon_glu_dropout_backward_is_the_triton_kernels(r, w, True, True),
+        )
+    for rows, width in GATE_GLUON_STORED_SHAPES:
+        record_check(
+            checks,
+            f"gluon_gate_backward_is_triton[{rows}x{width}, stored]",
+            lambda r=rows, w=width: test_the_gluon_glu_dropout_backward_is_the_triton_kernels(r, w, False, True),
+        )
+    record_check(checks, "gluon_gate_backward_warm", test_the_gate_warm_up_builds_the_gluon_kernel_a_call_takes)
+    record_check(checks, "gate_fold_refusals", test_the_gate_fold_refuses_what_it_does_not_run)
+    for shape in GATE_FOLD_SHAPES:
+        record_check(
+            checks,
+            f"sigmoid_gate_linear{shape}",
+            lambda s=shape: test_o_on_the_sigmoid_gate_takes_its_gradients_from_the_gate(*s),
+        )
     record_check(checks, "silu_glu_linear_refusals", test_silu_glu_linear_refuses_what_it_does_not_run)
     record_check(checks, "mlp_runs_down_on_the_glus_inputs", test_the_mlp_runs_down_on_the_glus_inputs)
     for kind, shapes in FOLD_SHAPES.items():

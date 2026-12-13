@@ -18,7 +18,7 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.kernels import lora_linear, projection_gemm, sandwich_norm, weight_codec
+from halo.kernels import gated_attention, lora_linear, projection_gemm, sandwich_norm, weight_codec
 from halo.kernels.projection_gemm import QuackTile
 from halo.models import layer_graphs, recompute_stash
 from halo.models.attention.fa3_varlen import install_flash_attention_3_direct_varlen
@@ -906,9 +906,11 @@ def test_another_dropout_draw_fails_the_comparison(model) -> None:
 @contextlib.contextmanager
 def _counting_stashed_projections():
     """A list each projection given a known output appends to: a LoRA one, or the attention's plain gate, alone, as
-    the gate and up pair whose up GEMM writes the GLU, or as the down projection on the GLU's inputs."""
+    the gate and up pair whose up GEMM writes the GLU, as the down projection on the GLU's inputs, or as o on the
+    sigmoid gate's."""
     taken = []
     linears, silu_glu, down = family.shared_input_linears, family.shared_input_silu_glu, family.silu_glu_linear
+    gated = family.sigmoid_gate_linear
 
     def counted(x, weights, known=None, known_low_ranks=None):
         taken.extend(1 for given in known or () if given is not None)
@@ -922,10 +924,15 @@ def _counting_stashed_projections():
         taken.extend(() if known is None else (1,))
         return down(gate, up, written, linear, known, known_low_rank)
 
+    def counted_gate(x, gate, hidden, linear, known=None, known_low_rank=None):
+        taken.extend(() if known is None else (1,))
+        return gated(x, gate, hidden, linear, known, known_low_rank)
+
     with (
         mock.patch.object(family, "shared_input_linears", counted),
         mock.patch.object(family, "shared_input_silu_glu", counted_glu),
         mock.patch.object(family, "silu_glu_linear", counted_down),
+        mock.patch.object(family, "sigmoid_gate_linear", counted_gate),
     ):
         yield taken
 
@@ -991,6 +998,32 @@ def test_a_recompute_given_o_runs_no_attention_forward(model) -> None:
         run = _train(copy.deepcopy(model), steps, graphs=False, watch=lambda *_: totals.append(len(calls)))
     counts = [after - before for before, after in zip(totals, totals[1:], strict=False)]
     assert counts == [2 * LAYERS] * STASH_STEP + [LAYERS] * 2, counts
+    _same_run(eager, run)
+
+
+def test_a_recompute_given_o_runs_no_gate(model) -> None:
+    """Each layer's o, folded, takes the sigmoid gate's backward in its own, so no step runs the gate's backward
+    kernel, and from the fourth step each layer's recompute, given o's output and low-rank activation, runs no gate: a
+    step gates once a layer, not twice, bit for bit."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps, fold=True)
+    forward, backward = gated_attention._sigmoid_gate_fwd_kernel, gated_attention._sigmoid_gate_bwd_kernel
+    launch, launched = gated_attention.launch, []
+
+    def counted(kernel, *args, **kwargs):
+        launched.append(kernel)
+        return launch(kernel, *args, **kwargs)
+
+    def tally() -> tuple[int, int]:
+        return sum(kernel is forward for kernel in launched), sum(kernel is backward for kernel in launched)
+
+    totals = [(0, 0)]
+    with mock.patch.object(gated_attention, "launch", counted):
+        run = _train(copy.deepcopy(model), steps, graphs=False, fold=True, watch=lambda *_: totals.append(tally()))
+    gates = [after[0] - before[0] for before, after in zip(totals, totals[1:], strict=False)]
+    backwards = [after[1] - before[1] for before, after in zip(totals, totals[1:], strict=False)]
+    assert gates == [2 * LAYERS] * STASH_STEP + [LAYERS] * 2, gates
+    assert backwards == [0] * len(steps), backwards
     _same_run(eager, run)
 
 
@@ -1411,10 +1444,16 @@ def test_folded_layers_give_the_unfolded_gradients(model) -> None:
     tiny step carries bf16 rounding into its gradients at 10 to 20%, so rounding sets the bound."""
     batch = _batch(LENGTH, 0)
     plain = _step_grads(copy.deepcopy(model), batch)
-    with mock.patch.object(lora_linear._Folded, "apply", wraps=lora_linear._Folded.apply) as calls:
+    # o's fold on the sigmoid gate apart: a mock of _Folded's apply, which it inherits, would run its forward instead.
+    folds, gate_folds = lora_linear._Folded.apply, lora_linear._GateFolded.apply
+    with (
+        mock.patch.object(lora_linear._GateFolded, "apply", wraps=gate_folds) as gate_calls,
+        mock.patch.object(lora_linear._Folded, "apply", wraps=folds) as calls,
+    ):
         folded = _step_grads(copy.deepcopy(model), batch, fold=True)
-    # q, k and v, o, the pair and down, in the forward and the recompute of each layer.
-    assert calls.call_count == 8 * LAYERS, f"{calls.call_count} folded calls in the forwards and recomputes"
+    # q, k and v, the pair and down, and o on the gate, in the forward and the recompute of each layer.
+    counted = (calls.call_count, gate_calls.call_count)
+    assert counted == (6 * LAYERS, 2 * LAYERS), f"{counted} folded calls in the forwards and recomputes"
     with mock.patch.dict(os.environ, {"HALO_MUSE_GLIMMER_KERNELS": "0"}):
         upstream = _step_grads(copy.deepcopy(model), batch)
     other = _step_grads(copy.deepcopy(model), batch, seed=99)
@@ -1749,6 +1788,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "recompute_skips_attention", lambda: test_a_recompute_given_o_runs_no_attention_forward(model)
     )
+    record_check(checks, "recompute_runs_no_gate", lambda: test_a_recompute_given_o_runs_no_gate(model))
     record_check(checks, "recompute_draws_no_mask", lambda: test_a_recompute_given_the_masks_bits_draws_no_mask(model))
     record_check(
         checks,

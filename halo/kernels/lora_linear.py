@@ -46,6 +46,7 @@ from halo.kernels.dropout_mask import (
     take_kept_bits,
 )
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.gated_attention import sigmoid_gate
 from halo.kernels.projection_gemm import folds_lora_at, projection_glu_product, projection_product
 from halo.kernels.triton_launch import launch, waits_on_grid
 
@@ -722,13 +723,15 @@ def _glu_dropout_grad_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MASK_BITS: tl.constexpr,
+    GATE: tl.constexpr,
 ):
     """:func:`_dropout_grad_kernel` of one adapter whose input is the SiLU GLU of ``gate`` and ``up`` ``[m, k]``,
     made on each tile from them in the instructions of fused_glu's kernel, as that kernel stores it; its input gradient
     added to the base product's ``dh`` and rounded as that kernel adds it with ``ACCUMULATE``, and the GLU's backward
     taken on the sum in the instructions of fused_glu's kernel, into ``dgate`` and ``dup``. Each tensor's rows sit its
     own ``*_row`` apart. With ``MASK_BITS`` the mask is read from the words its forward stored, as that kernel reads
-    them."""
+    them. With ``GATE`` the input is gated_attention's sigmoid gate ``gate * sigmoid(up)`` in place of the GLU, made
+    and its backward taken as that module's kernels round them, into ``dgate`` and ``dup``."""
     gdc_wait()
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_ok = cols < k
@@ -749,9 +752,14 @@ def _glu_dropout_grad_kernel(
         in_tile = row_ok[:, None] & col_ok[None, :]
         gate = tl.load(gate_ptr + lines * gate_row + cols[None, :], mask=in_tile, other=0.0).to(tl.float32)
         up = tl.load(up_ptr + lines * up_row + cols[None, :], mask=in_tile, other=0.0).to(tl.float32)
-        sigmoid = tl.sigmoid(gate)
-        activated = gate * sigmoid
-        x = (activated * up).to(dtype)
+        if GATE:
+            # gated_attention's kernels round the sigmoid of the gate, here up, and the gated input.
+            sigmoid = tl.sigmoid(up).to(dtype).to(tl.float32)
+            x = (gate * sigmoid).to(dtype)
+        else:
+            sigmoid = tl.sigmoid(gate)
+            activated = gate * sigmoid
+            x = (activated * up).to(dtype)
         thread0, passes = dropout_row_origin(rows, k, threads)
         g = tl.load(g_ptr + lines * g_row + ranks[None, :], mask=row_ok[:, None] & rank_ok[None, :], other=0.0)
         if MASK_BITS:
@@ -762,8 +770,14 @@ def _glu_dropout_grad_kernel(
         held = tl.load(dh_ptr + lines * dh_row + cols[None, :], mask=in_tile, other=0.0).to(tl.float32)
         dout = (held + dropped.to(tl.float32)).to(dtype).to(tl.float32)
         acc = _adapter_a_grad(g, x, factor, acc, dtype)
-        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-        dup = dout * activated
+        if GATE:
+            # torch's sigmoid backward runs each of its three ops in the input's dtype, as gated_attention's does.
+            dgate = dout * sigmoid
+            dgated = (dout * gate).to(dtype).to(tl.float32)
+            dup = (dgated * (1.0 - sigmoid).to(dtype).to(tl.float32)).to(dtype).to(tl.float32) * sigmoid
+        else:
+            dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+            dup = dout * activated
         tl.store(dgate_ptr + lines * dgate_row + cols[None, :], dgate, mask=in_tile)
         tl.store(dup_ptr + lines * dup_row + cols[None, :], dup, mask=in_tile)
     if splits == 1:
@@ -1182,12 +1196,14 @@ def _glu_dropout_grad_gluon_kernel(
     BLOCK_N: gl.constexpr,
     STAGES: gl.constexpr,
     MASK_BITS: gl.constexpr,
+    GATE: gl.constexpr,
 ):
     """:func:`_glu_dropout_grad_kernel` on Hopper's asynchronous copies and MMAs as :func:`_dropout_grad_gluon_kernel`
     runs one adapter added into a held gradient: its arguments, ``BLOCK_M`` and ``RANK`` 64, the same sums in the same
     order. Each row tile's gate, up, ``dh`` and ``g`` come
     through the ring, the GLU and its backward run in the instructions of the Triton kernel, and the input gradient's
-    product runs while the threads make the GLU and draw the mask."""
+    product runs while the threads make the GLU and draw the mask. With ``GATE`` the sigmoid gate takes the GLU's
+    place, as in the Triton kernel."""
     gdc_wait()
     gl.static_assert(BLOCK_M == 64)
     gl.static_assert(RANK == 64)
@@ -1259,9 +1275,13 @@ def _glu_dropout_grad_gluon_kernel(
         gate = gate_s.index(stage).load(MMA).to(gl.float32)
         up = up_s.index(stage).load(MMA).to(gl.float32)
         # tl.sigmoid's expression, which compiles to the same instructions here.
-        sigmoid = 1 / (1 + gl.exp(-gate))
-        activated = gate * sigmoid
-        x = (activated * up).to(dtype)
+        if GATE:
+            sigmoid = (1 / (1 + gl.exp(-up))).to(dtype).to(gl.float32)
+            x = (gate * sigmoid).to(dtype)
+        else:
+            sigmoid = 1 / (1 + gl.exp(-gate))
+            activated = gate * sigmoid
+            x = (activated * up).to(dtype)
         factor = _gluon_factor(
             word, row0, k, col_tile, threads, seed, counter, threshold, shifts, dropout_scale, MASK_BITS, BLOCK_M,
             BLOCK_N, V_L, MMA,
@@ -1274,8 +1294,13 @@ def _glu_dropout_grad_gluon_kernel(
         dropped = ((product * low_rank_scale).to(dtype).to(gl.float32) * factor).to(dtype)
         held = held_s.index(stage).load(MMA).to(gl.float32)
         dout = (held + dropped.to(gl.float32)).to(dtype).to(gl.float32)
-        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-        dup = dout * activated
+        if GATE:
+            dgate = dout * sigmoid
+            dgated = (dout * gate).to(dtype).to(gl.float32)
+            dup = (dgated * (1.0 - sigmoid).to(dtype).to(gl.float32)).to(dtype).to(gl.float32) * sigmoid
+        else:
+            dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+            dup = dout * activated
         # Stored as _dropout_grad_gluon_kernel stores its input gradient.
         rows = row0 + rows_t
         ok = gl.expand_dims(rows < m, 1)
@@ -1920,13 +1945,17 @@ def _glu_dropout_grads(
     scale: float,
     bits: torch.Tensor | None = None,
     da_into: torch.Tensor | None = None,
+    sigmoid_gate: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """:func:`_dropout_grads` of one adapter ``lora_a`` on the SiLU GLU of ``gate`` and ``up`` ``[m, k]``, made again
     from them as fused_glu's kernel makes it, its input gradient added to ``dh``, the base product's, as that function
     adds it to ``into``; then fused_glu's SiLU backward on the sum. Returns ``dgate``, ``dup`` and the A gradient
     ``[rank, k]``, written into ``da_into`` where given, which equals that function's on the GLU's output bit for bit.
     Every tensor is row-major, its rows possibly apart by more than its width. The mask is drawn again, or read from
-    ``bits``, the ``[1, m, k // 8]`` its forward's :func:`_dropout_down` stored."""
+    ``bits``, the ``[1, m, k // 8]`` its forward's :func:`_dropout_down` stored. Given ``sigmoid_gate``, the input is
+    gated_attention's sigmoid gate of ``gate`` by ``up``, ``gate * sigmoid(up)``, made again as that module's kernel
+    makes it, and the backward on the sum is that module's: the gradients returned are then ``gate``'s and ``up``'s
+    of the gate, each equal to that module's backward on the summed input gradient bit for bit."""
     m, k = gate.shape
     rank = lora_a.shape[0]
     _check_group(rank, [lora_a], [draw], "_glu_dropout_grads")
@@ -1967,6 +1996,7 @@ def _glu_dropout_grads(
             BLOCK_N=gluon_n,
             STAGES=stages,
             MASK_BITS=bits is not None,
+            GATE=sigmoid_gate,
             num_warps=gluon_warps,
             maxnreg=registers,
         )
@@ -1989,6 +2019,7 @@ def _glu_dropout_grads(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             MASK_BITS=bits is not None,
+            GATE=sigmoid_gate,
             num_warps=warps,
         )
     if splits > 1:
@@ -2609,7 +2640,7 @@ class _Folded(torch.autograd.Function):
                 outs.append(projection_product(rows, weight.t()).view(*shape[:-1], -1))
         # The GLU's backward reads gate's and up's outputs in place of the input.
         ctx.save_for_backward(*((rows,) if gate is None else (gate, up)), *lows, *(() if bits is None else (bits,)))
-        ctx.stored_bits, ctx.glu = bits is not None, gate is not None
+        ctx.stored_bits, ctx.glu, ctx.sigmoid_gate = bits is not None, gate is not None, False
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks, and the buffers
         # found again from the base weights, which the recompute stash may point elsewhere in between.
         ctx.weights = tuple((weight, a, b) for weight, a, b, _, _ in linears)
@@ -2660,7 +2691,7 @@ class _Folded(torch.autograd.Function):
         ]
         if ctx.glu:
             dgate, dup, da = _glu_dropout_grads(
-                *inputs, gs[0], lora_as[0], into, ctx.draws[0], ctx.scaling, bits, a_views[0]
+                *inputs, gs[0], lora_as[0], into, ctx.draws[0], ctx.scaling, bits, a_views[0], ctx.sigmoid_gate
             )
             dx, das = None, [da]
             glu_grads = (dgate.view(ctx.shape) if needs[5] else None, dup.view(ctx.shape) if needs[6] else None)
@@ -2841,6 +2872,96 @@ def silu_glu_linear(
     return _Folded.apply(hidden, rank, layout, rate, None, gate, up, *tensors)
 
 
+class _GateFolded(_Folded):
+    """:class:`_Folded` of one LoRA projection on gated_attention's sigmoid gate of ``gate`` by ``up``, passed in
+    their places: its input the gate's output, which the caller wrote into the fold's buffer, or left unwritten where
+    the call computes neither the output nor the low-rank activation. The backward takes the gate's backward with the
+    dropout's in :func:`_glu_dropout_grads`, which makes the gate's output again from them."""
+
+    @staticmethod
+    def forward(ctx, x, rank, layout, rate, glu_then, gate, up, *tensors):
+        results = _Folded.forward(ctx, x, rank, layout, rate, glu_then, gate, up, *tensors)
+        ctx.sigmoid_gate = True
+        return results
+
+
+def uses_gate_fold() -> bool:
+    """Read per call: ``HALO_GATE_FOLD=0`` keeps the attention's sigmoid gate an autograd node of its own before the
+    fold of the projection after it."""
+    return env_flag("HALO_GATE_FOLD", True)
+
+
+def sigmoid_gate_input(x: torch.Tensor, gate: torch.Tensor, linear: LinearWeights) -> torch.Tensor | None:
+    """Where :func:`sigmoid_gate_linear` runs ``linear`` on gated_attention's sigmoid gate of ``x`` by ``gate``, the
+    empty input :func:`folded_input` lays out for its fold, shaped as ``x``, for that call; ``None`` where it does not,
+    and the caller gates ``x`` itself. It runs a LoRA linear the fold takes alone on ``x``, where the fold reads that
+    input as rows of its buffer, on ``x`` and ``gate`` of one shape, dtype and device, both contiguous and 16-byte
+    aligned, of a width a multiple of 64, so a row's stored mask bits fill the backward's words, under
+    ``HALO_GATE_FOLD`` unset or 1, where a draw can draw at this point. The backward makes the gate's output again from
+    ``x`` and ``gate``, which it saves, so neither may be an inference tensor, which autograd does not save, or sit in
+    the storage of ``linear``'s weight, which the fold's copy of B writes after the gate. Draws nothing."""
+    if (
+        not uses_gate_fold()
+        or linear.lora_a is None
+        or x.dim() < 2
+        or not x.is_cuda
+        or gate.shape != x.shape
+        or gate.dtype != x.dtype
+        or gate.device != x.device
+        or not x.is_contiguous()
+        or not gate.is_contiguous()
+        or x.data_ptr() % 16
+        or gate.data_ptr() % 16
+        or x.shape[-1] % 64
+        or x.is_inference()
+        or gate.is_inference()
+        or linear.weight.untyped_storage().data_ptr() in {t.untyped_storage().data_ptr() for t in (x, gate)}
+        or not supports_dropout_draw_now(x.device)
+    ):
+        return None
+    hidden = folded_input(x, [linear])
+    # The fold reads its input as rows of its buffer, which a single row's view, contiguous, does not show.
+    return hidden if hidden is not None and _on_fold_layout(hidden, [linear]) else None
+
+
+def sigmoid_gate_linear(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    hidden: torch.Tensor,
+    linear: LinearWeights,
+    known: torch.Tensor | None = None,
+    known_low_rank: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`shared_input_linears` of the LoRA ``linear`` on gated_attention's ``sigmoid_gate(x, gate)``, folded on
+    ``hidden``, the input :func:`sigmoid_gate_input` laid out: its output and low-rank activation, which holds the
+    scale. The gate writes ``hidden`` only where the call computes either, which ``known`` and ``known_low_rank``
+    give, and the call saves ``x`` and ``gate`` in its place. The backward takes the base weight's input gradient and
+    adds the low-rank term's in one rounding, as the fold's backward does, then the gate's backward on the sum in the
+    same kernel, without storing the gate's output gradient. The output, low-rank activation, generator state and every
+    gradient equal those of ``sigmoid_gate`` into ``hidden`` and that call bit for bit. Raises ``ValueError`` on a
+    ``hidden`` the fold does not read for ``linear`` on ``x``, or a ``gate`` of another shape, dtype or device."""
+    found = _fold_layout(x, [linear])
+    if (
+        found is None
+        or (gate.shape, gate.dtype, gate.device) != (x.shape, x.dtype, x.device)
+        or hidden.shape != x.shape
+        or not _on_fold_layout(hidden, [linear])
+    ):
+        raise ValueError(
+            f"sigmoid_gate_linear runs on the input sigmoid_gate_input lays out for a linear "
+            f"{tuple(linear.weight.shape)} on {tuple(x.shape)} {x.dtype} and a gate like it, not on "
+            f"{tuple(hidden.shape)} {hidden.stride()} with a gate {tuple(gate.shape)} {gate.dtype} on {gate.device}."
+        )
+    if known is None or known_low_rank is None:
+        # Outside autograd: the fold's backward takes the gate's backward from x and gate.
+        with torch.no_grad():
+            sigmoid_gate(x, gate, hidden)
+    rank, layout = found
+    rate = (linear.scaling, linear.dropout_p)
+    tensors = (linear.weight, linear.lora_a, linear.lora_b, known, known_low_rank)
+    return _GateFolded.apply(hidden, rank, layout, rate, None, x, gate, *tensors)
+
+
 def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:
     """Compile the dropout's kernels for inputs ``in_features`` wide under an adapter of ``rank``: the backward on
     torch's mask, and, where the call can rebuild the mask, the fused forward and backward, each also on the masks as
@@ -2946,4 +3067,34 @@ def warm_silu_glu_linear_kernels(device: torch.device, dtype: torch.dtype, width
                 draw,
                 2.0,
                 torch.zeros(1, 16, width // 8, device=device, dtype=torch.uint8) if store else None,
+            )
+
+
+def warm_sigmoid_gate_linear_kernels(device: torch.device, dtype: torch.dtype, width: int, rank: int) -> None:
+    """Compile :func:`sigmoid_gate_linear`'s backward kernel for a gate ``width`` wide under an adapter of ``rank``, on
+    every tile a launch picks by its rows, on the gradients the fold lays out, where the fused dropout takes that
+    width. Draws nothing from a generator."""
+    if not supports_fused_dropout(16, width, rank, dtype, device):
+        return
+    options = {"device": device, "dtype": dtype}
+    # A state of the warm-up's own, as warm_lora_linear_kernels draws.
+    buffer = torch.zeros(2, dtype=torch.int64, device=device)
+    draw = DropoutDraw(seed=0, offset=0, buffer=buffer, from_buffer=False, threads=4096, threshold=1 << 31, scale=2.0)
+    x = torch.zeros(16, width, **options)
+    layout = _trailing_layout(width, rank, 1)
+    padded = torch.zeros(16, layout.total, **options)
+    g, dx = padded[:, layout.slots[0] : layout.slots[0] + rank], padded[:, layout.lead : layout.lead + width]
+    stores = (False, True) if width % _BITS_ALIGN == 0 else (False,)
+    for store, tile_rows in itertools.product(stores, (None, *(bound + 1 for bound in _TILE_ROW_BOUNDS))):
+        with _picking_tiles_for(tile_rows):
+            _glu_dropout_grads(
+                x,
+                torch.zeros_like(x),
+                g,
+                torch.zeros(rank, width, **options),
+                dx,
+                draw,
+                2.0,
+                torch.zeros(1, 16, width // 8, device=device, dtype=torch.uint8) if store else None,
+                sigmoid_gate=True,
             )
