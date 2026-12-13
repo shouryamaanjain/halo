@@ -2,15 +2,18 @@
 """Muse Glimmer's decoder-layer kernels against what they replace: each LoRA projection against PEFT's eager linear and
 an fp64 one on the mask PEFT's dropout drew, linears on one input in one call against each alone, a gate and up pair,
 q, k and v beside a frozen gate and a lone projection with their LoRA B products folded into their GEMMs against them
-unfolded, the norm, the next norm and the attention's sigmoid gate written into a wider buffer against each written
-alone, the tiny text model with the kernels on and off under LoRA dropout, folded with the GLU from up's GEMM against
-the combine's kernel, both checkpointing modes and an adapted gate beside a dropping attention, a hooked module left to
-upstream's forward, nothing compiling after the warm-up, and the composite handing its text model under a flash backend
-the masks upstream would build, without building them. The rotary tables match upstream's bit for bit."""
+unfolded, a LoRA linear on a SiLU GLU taking its gradients from the GLU's inputs against the combine and the linear,
+the norm, the next norm and the attention's sigmoid gate written into a wider buffer against each written alone, the
+tiny text model with the kernels on and off under LoRA dropout, folded with the GLU from up's GEMM against the
+combine's kernel and with its down projections on the GLU's inputs against them on its output, both checkpointing modes
+and an adapted gate beside a dropping attention, a hooked module left to upstream's forward, nothing compiling after
+the warm-up, and the composite handing its text model under a flash backend the masks upstream would build, without
+building them. The rotary tables match upstream's bit for bit."""
 
 import contextlib
 import copy
 import dataclasses
+import itertools
 import os
 from unittest import mock
 
@@ -25,7 +28,7 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlim
 
 from halo.kernels import fused_glu, gated_attention, projection_gemm, sandwich_norm, triton_launch
 from halo.kernels import lora_linear as lora_kernels
-from halo.kernels.dropout_mask import storing_dropout_bits
+from halo.kernels.dropout_mask import draw_dropout, drawing_into_graph, storing_dropout_bits
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lora_linear import LinearWeights, shared_input_linears, shared_input_silu_glu
 from halo.kernels.projection_gemm import QuackTile
@@ -62,6 +65,7 @@ _KERNELS = (
     lora_kernels._masked_low_rank_kernel,
     lora_kernels._dropout_down_kernel,
     lora_kernels._dropout_grad_kernel,
+    lora_kernels._glu_dropout_grad_kernel,
     lora_kernels._sum_splits_kernel,
     lora_kernels._fold_b_copy_kernel,
     gated_attention._rotary_tables_kernel,
@@ -820,6 +824,199 @@ def test_the_pair_fold_writes_the_silu_glu_in_ups_gemm(rows: int, in_features: i
         assert _glu_run(folded, x, cotangent, (), glu=True)[6] is None, "up's GEMM wrote a GLU without a tile for it"
 
 
+# (rows, width, out_features, rank) of a LoRA linear on a SiLU GLU: the tiny model's widths, a width between, whose
+# launches take other tiles, and the reference row's down projection at the row counts of its eager points, whose
+# launches split three and five times.
+# Down's width takes 32 x 64 tiles at 2,048 rows and 64 x 32 tiles above; 6,656 takes 64 x 64 tiles.
+GLU_DOWN_SHAPES = (
+    (96, 256, 128, 8),
+    (1000, 6656, 512, 64),
+    (2048, 19968, 6656, 64),
+    (4096, 19968, 6656, 64),
+    (6144, 19968, 6656, 64),
+)
+
+
+def _glu_down(rows: int, width: int, out_features: int, rank: int):
+    """bf16 gate and up outputs ``[rows, width]``, a LoRA linear on their GLU at scale 2 under the test's dropout, and
+    a cotangent of its output."""
+    generator = torch.Generator(device="cuda").manual_seed(rows + width + rank)
+
+    def randn(*shape, std: float = 1.0) -> torch.Tensor:
+        return (torch.randn(*shape, generator=generator, device="cuda") * std).to(torch.bfloat16)
+
+    linear = LinearWeights(
+        nn.Parameter(randn(out_features, width, std=width**-0.5), requires_grad=False),
+        nn.Parameter(randn(rank, width, std=0.03)),
+        nn.Parameter(randn(out_features, rank, std=0.03)),
+        2.0,
+        DROPOUT,
+    )
+    return randn(rows, width, std=2.0), randn(rows, width), linear, randn(rows, out_features)
+
+
+def _glu_down_run(linear, gate, up, cotangent, fused: bool, written=None, known=None, known_low_rank=None):
+    """The output, low-rank activation, gate's and up's gradients, the adapter's gradients and the generator state
+    after of ``linear`` on the SiLU GLU of ``gate`` and ``up``: through ``silu_glu_linear`` with ``fused``, else
+    through fused_glu's combine and ``shared_input_linears``."""
+    linear.lora_a.grad = linear.lora_b.grad = None
+    gate, up = gate.detach().clone().requires_grad_(), up.detach().clone().requires_grad_()
+    torch.cuda.manual_seed(5)
+    if fused:
+        out, low = lora_kernels.silu_glu_linear(gate, up, written, linear, known, known_low_rank)
+    else:
+        (out,), (low,) = shared_input_linears(GluCombine.silu()(gate, up), [linear], [known], [known_low_rank])
+    state = torch.cuda.get_rng_state()
+    out.backward(cotangent)
+    grads = (linear.lora_a.grad.clone(), linear.lora_b.grad.clone())
+    return out.detach().clone(), low.detach().clone(), gate.grad, up.grad, grads, state
+
+
+def _glu_down_input_grads(linear, gate, up, cotangent):
+    """Gate's and up's gradients as ``silu_glu_linear`` takes them: the combine kernel's backward on the base weight's
+    input gradient plus the low-rank term's, each rounded, the low-rank term's from ``shared_input_linears`` on a
+    zero base weight, whose product adds nothing to it."""
+    zero = dataclasses.replace(linear, weight=torch.zeros_like(linear.weight))
+    hidden = GluCombine.silu()(gate, up).detach().requires_grad_()
+    torch.cuda.manual_seed(5)
+    (out,), _ = shared_input_linears(hidden, [zero])
+    out.backward(cotangent)
+    linear.lora_a.grad = linear.lora_b.grad = None
+    base = projection_gemm.projection_product(cotangent, linear.weight)
+    dh = (base.float() + hidden.grad.float()).to(torch.bfloat16)
+    gate, up = gate.detach().clone().requires_grad_(), up.detach().clone().requires_grad_()
+    GluCombine.silu()(gate, up).backward(dh)
+    return gate.grad, up.grad
+
+
+def test_a_linear_on_a_silu_glu_takes_its_gradients_from_gate_and_up(rows, width, out_features, rank):
+    """``silu_glu_linear`` returns the output, low-rank activation, generator state and adapter gradients of
+    fused_glu's combine and ``shared_input_linears`` bit for bit: making the GLU, given it as up's GEMM writes it, and
+    given the output and low-rank activation, when it makes no GLU at all; each also storing its mask as bits, which
+    its backward reads where its forward drew the low-rank activation, and with those bits inverted gives other
+    gradients. Gate's and up's gradients are the combine kernel's backward on the base weight's input gradient plus the
+    low-rank term's, each rounded, bit for bit, and the unfused backward's where cuBLAS runs the base product."""
+    gate, up, linear, cotangent = _glu_down(rows, width, out_features, rank)
+    assert lora_kernels.supports_silu_glu_linear(gate, linear), "silu_glu_linear refused the call"
+    plain = _glu_down_run(linear, gate, up, cotangent, fused=False)
+    want = _glu_down_input_grads(linear, gate, up, cotangent)
+    written = GluCombine.silu()(gate, up)
+    cases = ((None, None, None, 1), (written, None, None, 0), (None, *plain[:2], 0))
+    # cuBLAS rounds the base product before it adds the low-rank term, as silu_glu_linear does; a QuACK tile adds in
+    # fp32.
+    base_kernel = projection_gemm._kernel(rows, width, out_features, True)
+    grads_of = lora_kernels._glu_dropout_grads
+
+    def inverted(*args):
+        return grads_of(*args[:7], ~args[7])
+
+    for store, (given, known, low, combines) in itertools.product((False, True), cases):
+        with (
+            storing_dropout_bits() if store else contextlib.nullcontext(),
+            mock.patch.object(GluCombine, "__call__", autospec=True, side_effect=GluCombine.__call__) as calls,
+            mock.patch.object(lora_kernels, "_glu_dropout_grads", wraps=lora_kernels._glu_dropout_grads) as grads,
+        ):
+            fused = _glu_down_run(linear, gate, up, cotangent, True, given, known, low)
+        case = f"written {given is not None}, known {known is not None}, bits {store}"
+        assert calls.call_count == combines, f"{case}: {calls.call_count} combines, not {combines}"
+        read = grads.call_args.args[7] is not None
+        assert read == (store and low is None), f"{case}: the backward read bits {read}"
+        if read:
+            with storing_dropout_bits(), mock.patch.object(lora_kernels, "_glu_dropout_grads", inverted):
+                other = _glu_down_run(linear, gate, up, cotangent, True, given, known, low)
+            assert not torch.equal(other[4][0], fused[4][0]), f"{case}: A's gradient ignored the bits"
+        assert torch.equal(fused[0], plain[0]) and torch.equal(fused[1], plain[1]), f"{case}: the forward differs"
+        assert torch.equal(fused[5], plain[5]), f"{case}: the call left the generator elsewhere"
+        for name, got, expected in zip(("A", "B"), fused[4], plain[4], strict=True):
+            assert torch.equal(got, expected), f"{case}: {name}'s gradient differs"
+        assert torch.equal(fused[2], want[0]) and torch.equal(fused[3], want[1]), f"{case}: gate's or up's gradient"
+        if not isinstance(base_kernel, QuackTile):
+            assert torch.equal(fused[2], plain[2]) and torch.equal(fused[3], plain[3]), (
+                f"{case}: gate's or up's gradient differs from the unfused backward's on cuBLAS"
+            )
+
+
+def _rows_apart(t: torch.Tensor, pad: int) -> torch.Tensor:
+    """``t`` as a view into a buffer ``pad`` columns wider each side, its rows apart by more than its width."""
+    wide = torch.full((t.shape[0], t.shape[1] + 2 * pad), float("nan"), device=t.device, dtype=t.dtype)
+    wide[:, pad : pad + t.shape[1]] = t
+    return wide[:, pad : pad + t.shape[1]]
+
+
+def test_the_glu_dropout_backward_reads_rows_apart():
+    """The fused backward on gate, up, the low-rank term's gradient and the base product's input gradient, each with its
+    rows apart by its own stride in a wider buffer, gives what it gives on them contiguous, bit for bit."""
+    rows, width, rank = 1000, 512, 64
+    gate, up, linear, _ = _glu_down(rows, width, 128, rank)
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    low_grad = torch.randn(rows, rank, generator=generator, device="cuda").to(torch.bfloat16)
+    dh = torch.randn(rows, width, generator=generator, device="cuda").to(torch.bfloat16)
+    torch.cuda.manual_seed(5)
+    draw = draw_dropout(gate, DROPOUT)
+    want = lora_kernels._glu_dropout_grads(gate, up, low_grad, linear.lora_a, dh, draw, 2.0)
+    apart = [_rows_apart(t, pad) for t, pad in ((gate, 8), (up, 16), (low_grad, 24), (dh, 32))]
+    got = lora_kernels._glu_dropout_grads(*apart[:3], linear.lora_a, apart[3], draw, 2.0)
+    for name, a, b in zip(("gate's", "up's", "A's"), got, want, strict=True):
+        assert torch.equal(a, b), f"{name} gradient differs on rows apart"
+
+
+def test_silu_glu_linear_refuses_what_it_does_not_run():
+    """A frozen linear, a linear without dropout, a gate not contiguous, a width off a multiple of 64, a CUDA graph
+    capture outside ``drawing_into_graph``, which runs inside it, the fused GLU's kernels off, torch's dropout on, and a
+    down projection laid out for its fold at a row count the fold takes, which runs once the fold is off: refused, and
+    the call on a frozen linear raises."""
+    gate, up, linear, _ = _glu_down(96, 256, 128, 8)
+    supports = lora_kernels.supports_silu_glu_linear
+    assert supports(gate, linear)
+    refused = {
+        "frozen": supports(gate, LinearWeights(linear.weight)),
+        "no dropout": supports(gate, dataclasses.replace(linear, dropout_p=0.0)),
+        "strided gate": supports(torch.cat([gate, gate], dim=-1)[:, :256], linear),
+        "width off 64": supports(*_glu_down(96, 200, 128, 8)[::2]),
+    }
+    with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+        refused["capture"] = supports(gate, linear)
+        with drawing_into_graph(torch.zeros(2, device="cuda", dtype=torch.int64)):
+            assert supports(gate, linear), "refused inside drawing_into_graph"
+    with mock.patch.object(fused_glu, "_FUSED_GLU_ENABLED", False):
+        refused["GLU kernels off"] = supports(gate, linear)
+    with mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "0"}):
+        refused["torch's dropout"] = supports(gate, linear)
+    _, folded, _, _ = _fold_linears("down", 96, 256, (128,), 8)
+    refused["folded"] = supports(gate, folded[0])
+    assert not any(refused.values()), refused
+    with mock.patch.dict(os.environ, {"HALO_LORA_FOLD": "0"}):
+        assert supports(gate, folded[0]), "the fold's layout refused with the fold off"
+    try:
+        lora_kernels.silu_glu_linear(gate, up, None, LinearWeights(linear.weight))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("silu_glu_linear ran a frozen linear")
+
+
+def test_the_mlp_runs_down_on_the_glus_inputs():
+    """A bf16 step of the tiny model under dropout, its weights not yet laid out for the fold, runs each layer's down
+    projection through ``silu_glu_linear``, also under checkpointing, and stays within bf16's rounding of the step
+    through the combine and the linear."""
+    model = _tiny_model(torch.bfloat16)
+    tokens = _tokens(70)
+    layers = TINY_MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
+    with mock.patch.object(family, "silu_glu_linear", wraps=lora_kernels.silu_glu_linear) as calls:
+        fused = _model_run(model, "1", tokens)
+        assert calls.call_count == layers, f"{calls.call_count} calls for {layers} layers"
+        model.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        try:
+            checkpointed = _model_run(model, "1", tokens)
+        finally:
+            model.base_model.model.gradient_checkpointing_disable()
+        assert calls.call_count == 3 * layers, f"{calls.call_count} calls for {layers} layers and their recomputes"
+    with mock.patch.object(family, "supports_silu_glu_linear", return_value=False):
+        plain = _model_run(model, "1", tokens)
+    assert (worst := _worst(checkpointed, fused)) < MODEL_FP32_TOL, f"checkpointed: {worst:.2e}"
+    assert (worst := _worst(fused, plain)) < FLOORS[torch.bfloat16], f"against the combine and the linear: {worst:.2e}"
+
+
 def _close(fold, plain, name: str) -> None:
     """One rounding of each folded sum against two of the unfolded one, within two of bf16's 8-bit significand."""
     for index, what in ((0, "output"), (3, "adapter gradient")):
@@ -1166,6 +1363,15 @@ def run(ctx) -> dict:
         record_check(
             checks, f"pair_fold_silu_glu{shape}", lambda: test_the_pair_fold_writes_the_silu_glu_in_ups_gemm(*shape)
         )
+    for shape in GLU_DOWN_SHAPES:
+        record_check(
+            checks,
+            f"silu_glu_linear{shape}",
+            lambda: test_a_linear_on_a_silu_glu_takes_its_gradients_from_gate_and_up(*shape),
+        )
+    record_check(checks, "glu_dropout_backward_rows_apart", test_the_glu_dropout_backward_reads_rows_apart)
+    record_check(checks, "silu_glu_linear_refusals", test_silu_glu_linear_refuses_what_it_does_not_run)
+    record_check(checks, "mlp_runs_down_on_the_glus_inputs", test_the_mlp_runs_down_on_the_glus_inputs)
     for kind, shapes in FOLD_SHAPES.items():
         for shape in shapes:
             record_check(

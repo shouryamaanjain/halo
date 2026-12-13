@@ -843,10 +843,10 @@ def test_another_dropout_draw_fails_the_comparison(model) -> None:
 
 @contextlib.contextmanager
 def _counting_stashed_projections():
-    """A list each projection given a known output appends to: a LoRA one, or the attention's plain gate, alone or as
-    the gate and up pair whose up GEMM writes the GLU."""
+    """A list each projection given a known output appends to: a LoRA one, or the attention's plain gate, alone, as
+    the gate and up pair whose up GEMM writes the GLU, or as the down projection on the GLU's inputs."""
     taken = []
-    linears, silu_glu = family.shared_input_linears, family.shared_input_silu_glu
+    linears, silu_glu, down = family.shared_input_linears, family.shared_input_silu_glu, family.silu_glu_linear
 
     def counted(x, weights, known=None, known_low_ranks=None):
         taken.extend(1 for given in known or () if given is not None)
@@ -856,9 +856,14 @@ def _counting_stashed_projections():
         taken.extend(1 for given in known or () if given is not None)
         return silu_glu(x, weights, then, known, known_low_ranks)
 
+    def counted_down(gate, up, written, linear, known=None, known_low_rank=None):
+        taken.extend(() if known is None else (1,))
+        return down(gate, up, written, linear, known, known_low_rank)
+
     with (
         mock.patch.object(family, "shared_input_linears", counted),
         mock.patch.object(family, "shared_input_silu_glu", counted_glu),
+        mock.patch.object(family, "silu_glu_linear", counted_down),
     ):
         yield taken
 

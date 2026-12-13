@@ -39,7 +39,9 @@ from halo.kernels.dropout_mask import (
     gluon_keep_byte,
     stores_dropout_bits,
     supports_dropout_draw,
+    supports_dropout_draw_now,
 )
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.projection_gemm import folds_lora_at, projection_glu_product, projection_product
 from halo.kernels.triton_launch import launch
 
@@ -645,6 +647,87 @@ def _dropout_grad_kernel(
         tl.store(part_ptr + ((linear + 1) * rank + ranks[:, None]) * k + cols[None, :], acc1, mask=a_mask)
     if ADAPTERS > 2:
         tl.store(part_ptr + ((linear + 2) * rank + ranks[:, None]) * k + cols[None, :], acc2, mask=a_mask)
+
+
+@triton.jit(do_not_specialize=["m", "span_tiles", "low_rank_scale", "dropout_scale", *_DRAW_ARGS])
+def _glu_dropout_grad_kernel(
+    g_ptr,
+    a_ptr,
+    gate_ptr,
+    up_ptr,
+    dh_ptr,
+    dgate_ptr,
+    dup_ptr,
+    part_ptr,
+    words_ptr,
+    m,
+    k,
+    rank,
+    g_row,
+    gate_row,
+    up_row,
+    dh_row,
+    dgate_row,
+    dup_row,
+    span_tiles,
+    low_rank_scale,
+    dropout_scale,
+    buffer_ptr,
+    from_buffer,
+    seed_lo,
+    seed_hi,
+    offset_lo,
+    offset_hi,
+    threads,
+    threshold,
+    RANK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MASK_BITS: tl.constexpr,
+):
+    """:func:`_dropout_grad_kernel` of one adapter whose input is the SiLU GLU of ``gate`` and ``up`` ``[m, k]``,
+    made on each tile from them in the instructions of fused_glu's kernel, as that kernel stores it; its input gradient
+    added to the base product's ``dh`` and rounded as that kernel adds it with ``ACCUMULATE``, and the GLU's backward
+    taken on the sum in the instructions of fused_glu's kernel, into ``dgate`` and ``dup``. Each tensor's rows sit its
+    own ``*_row`` apart. With ``MASK_BITS`` the mask is read from the words its forward stored, as that kernel reads
+    them."""
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    col_ok = cols < k
+    split = tl.program_id(1)
+    ranks = tl.arange(0, RANK)
+    rank_ok = ranks < rank
+    a_mask = rank_ok[:, None] & col_ok[None, :]
+    seed, counter = dropout_state(buffer_ptr, from_buffer, seed_lo, seed_hi, offset_lo, offset_hi)
+    a = tl.load(a_ptr + ranks[:, None] * k + cols[None, :], mask=a_mask, other=0.0)
+    acc = tl.zeros((RANK, BLOCK_N), dtype=tl.float32)
+    dtype = dh_ptr.dtype.element_ty
+    group = tl.program_id(0) * (BLOCK_N // 8)
+    first = split * span_tiles
+    for tile in tl.range(first, tl.minimum(first + span_tiles, tl.cdiv(m, BLOCK_M)), num_stages=3):
+        rows = tile * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_ok = rows < m
+        lines = rows[:, None].to(tl.int64)
+        in_tile = row_ok[:, None] & col_ok[None, :]
+        gate = tl.load(gate_ptr + lines * gate_row + cols[None, :], mask=in_tile, other=0.0).to(tl.float32)
+        up = tl.load(up_ptr + lines * up_row + cols[None, :], mask=in_tile, other=0.0).to(tl.float32)
+        sigmoid = tl.sigmoid(gate)
+        activated = gate * sigmoid
+        x = (activated * up).to(dtype)
+        thread0, passes = dropout_row_origin(rows, k, threads)
+        g = tl.load(g_ptr + lines * g_row + ranks[None, :], mask=row_ok[:, None] & rank_ok[None, :], other=0.0)
+        if MASK_BITS:
+            keep = dropout_word_keep(words_ptr, rows, row_ok, k // BLOCK_N, BLOCK_N)
+        else:
+            keep = dropout_keep_mask(thread0, passes, group, threads, seed, counter, threshold, BLOCK_N // 8)
+        dropped, factor = _adapter_input_grad(g, a, keep, low_rank_scale, dropout_scale, dtype)
+        held = tl.load(dh_ptr + lines * dh_row + cols[None, :], mask=in_tile, other=0.0).to(tl.float32)
+        dout = (held + dropped.to(tl.float32)).to(dtype).to(tl.float32)
+        acc = _adapter_a_grad(g, x, factor, acc, dtype)
+        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+        dup = dout * activated
+        tl.store(dgate_ptr + lines * dgate_row + cols[None, :], dgate, mask=in_tile)
+        tl.store(dup_ptr + lines * dup_row + cols[None, :], dup, mask=in_tile)
+    tl.store(part_ptr + (split.to(tl.int64) * rank + ranks[:, None]) * k + cols[None, :], acc, mask=a_mask)
 
 
 @gluon.jit
@@ -1401,6 +1484,74 @@ def _dropout_grads(
     return dx, da
 
 
+def _glu_dropout_grads(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    g: torch.Tensor,
+    lora_a: torch.Tensor,
+    dh: torch.Tensor,
+    draw: DropoutDraw,
+    scale: float,
+    bits: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`_dropout_grads` of one adapter ``lora_a`` on the SiLU GLU of ``gate`` and ``up`` ``[m, k]``, made again
+    from them as fused_glu's kernel makes it, its input gradient added to ``dh``, the base product's, as that function
+    adds it to ``into``; then fused_glu's SiLU backward on the sum. Returns ``dgate``, ``dup`` and the A gradient
+    ``[rank, k]``, which equals that function's on the GLU's output bit for bit. Every tensor is row-major, its rows
+    possibly apart by more than its width. The mask is drawn again, or read from ``bits``, the ``[1, m, k // 8]`` its
+    forward's :func:`_dropout_down` stored."""
+    m, k = gate.shape
+    rank = lora_a.shape[0]
+    _check_group(rank, [lora_a], [draw], "_glu_dropout_grads")
+    if any(t.stride(1) != 1 for t in (gate, up, g, dh)) or up.shape != gate.shape or dh.shape != gate.shape:
+        raise ValueError(
+            f"_glu_dropout_grads takes row-major gate, up and dh of one shape and a row-major g, not "
+            f"{[(tuple(t.shape), t.stride()) for t in (gate, up, g, dh)]}."
+        )
+    dgate = torch.empty(m, k, device=gate.device, dtype=gate.dtype)
+    dup = torch.empty(m, k, device=gate.device, dtype=gate.dtype)
+    da = torch.empty(rank, k, device=gate.device, dtype=gate.dtype)
+    block_m, block_n, warps, splits = _grad_launch(m, k, 1)
+    span = triton.cdiv(triton.cdiv(m, block_m), splits)
+    splits = triton.cdiv(triton.cdiv(m, block_m), span)
+    part = torch.empty(splits, 1, rank, k, device=gate.device, dtype=torch.float32)
+    # One word of a row's bits a column tile; without bits the kernel reads none and the partial sums stand in.
+    words = part if bits is None else bits[0].view(torch.int32 if block_n == 32 else torch.int64)
+    launch(
+        _glu_dropout_grad_kernel,
+        (triton.cdiv(k, block_n), splits),
+        g,
+        lora_a,
+        gate,
+        up,
+        dh,
+        dgate,
+        dup,
+        part,
+        words,
+        m,
+        k,
+        rank,
+        g.stride(0),
+        gate.stride(0),
+        up.stride(0),
+        dh.stride(0),
+        dgate.stride(0),
+        dup.stride(0),
+        span,
+        scale,
+        draw.scale,
+        *draw.kernel_args(),
+        RANK=_rank_block(rank),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        MASK_BITS=bits is not None,
+        num_warps=warps,
+    )
+    _sum_splits(part, da, rank, k, rank * k, k, scale)
+    return dgate, dup, da
+
+
 def _check_known(name: str, given: torch.Tensor | None, shape: tuple, x: torch.Tensor) -> None:
     if given is not None and (given.shape != shape or given.dtype != x.dtype or given.device != x.device):
         raise ValueError(
@@ -1545,6 +1696,76 @@ class _SharedInputLinears(torch.autograd.Function):
                     dx = projection_product(grad, weight, dx)
         weight_grads = [grad for index in range(count) for grad in (None, das[index], dbs[index], None, None)]
         return None if dx is None else dx.view(ctx.shape), None, *weight_grads
+
+
+class _SiluGluLinear(torch.autograd.Function):
+    """One LoRA linear of :func:`silu_glu_linear` on the SiLU GLU of ``gate`` and ``up``, as fused_glu's SiLU combine
+    and :class:`_SharedInputLinears` run them. The forward makes the GLU only where it computes the linear's output or
+    low-rank activation, from up's GEMM where ``written`` holds it, and saves ``gate`` and ``up`` in its place. The
+    backward runs the base weight's input gradient, then :func:`_glu_dropout_grads`, which makes the GLU again on each
+    tile, adds the low-rank term's input gradient and takes the GLU's backward."""
+
+    @staticmethod
+    def forward(ctx, gate, up, written, rate, weight, lora_a, lora_b, known, known_low_rank):
+        scaling, dropout_p = rate
+        shape = gate.shape
+        width = shape[-1]
+        _check_known("output", known, (*shape[:-1], weight.shape[0]), gate)
+        _check_known("low-rank activation", known_low_rank, (gate.numel() // width, lora_a.shape[0]), gate)
+        hidden = None
+        if known is None or known_low_rank is None:
+            # The function runs without grad, so the combine makes the GLU's output alone.
+            hidden = GluCombine.silu()(gate, up) if written is None else written
+        # Upstream's draw on the GLU's output, whose size, dtype and layout gate shares where the call makes none.
+        draw = draw_dropout(gate if hidden is None else hidden, dropout_p)
+        if draw is None:
+            raise RuntimeError(
+                f"silu_glu_linear could not draw its dropout on {tuple(shape)} {gate.dtype}, strides {gate.stride()}: "
+                "supports_silu_glu_linear refuses the call."
+            )
+        rows = None if hidden is None else hidden.reshape(-1, width)
+        bits = None
+        if known_low_rank is None:
+            bits = _mask_bits(rows, 1)
+            low = _dropout_down(rows, [lora_a], [draw], bits=bits)[0]
+        else:
+            low = known_low_rank
+        if known is None:
+            low_product = torch.nn.functional.linear(low, lora_b)
+            known = projection_product(rows, weight.t(), low_product, scaling).view(*shape[:-1], weight.shape[0])
+        ctx.save_for_backward(gate, up, low, *(() if bits is None else (bits,)))
+        # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks.
+        ctx.weights = (weight, lora_a, lora_b)
+        ctx.scaling, ctx.draw = scaling, draw
+        ctx.mark_non_differentiable(low)
+        ctx.set_materialize_grads(False)
+        return known, low
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad, _):
+        if grad is None:
+            return (None,) * 9
+        gate, up, low, *bits = ctx.saved_tensors
+        weight, lora_a, lora_b = ctx.weights
+        flat = grad.reshape(-1, grad.shape[-1])
+        flat = flat if flat.stride(-1) == 1 else flat.contiguous()
+        through_b = torch.mm(flat, lora_b)
+        # beta=0 takes only the shape and dtype of the first argument.
+        db = torch.addmm(lora_b, flat.t(), low, beta=0, alpha=ctx.scaling) if ctx.needs_input_grad[6] else None
+        width = gate.shape[-1]
+        dgate, dup, da = _glu_dropout_grads(
+            gate.reshape(-1, width),
+            up.reshape(-1, width),
+            through_b,
+            lora_a,
+            projection_product(flat, weight),
+            ctx.draw,
+            ctx.scaling,
+            bits[0] if bits else None,
+        )
+        da = da if ctx.needs_input_grad[5] else None
+        return dgate.view(gate.shape), dup.view(up.shape), None, None, None, da, db, None, None
 
 
 def uses_lora_fold() -> bool:
@@ -2019,6 +2240,68 @@ def shared_input_silu_glu(
     return _shared_input(x, linears, known, known_low_ranks, tuple(then))
 
 
+def supports_silu_glu_linear(gate: torch.Tensor, linear: LinearWeights) -> bool:
+    """Whether :func:`silu_glu_linear` runs ``linear`` on the SiLU GLU of a gate output shaped as ``gate`` and an up
+    output of its shape: a LoRA linear whose dropout the fused kernels draw, as :func:`shared_input_linears` would run
+    it on the GLU's output, at a row count the fold does not take it, on fused_glu's kernels, its weights of ``gate``'s
+    dtype and device, ``gate`` contiguous and 16-byte aligned and its width a multiple of 64, so a row's stored mask
+    bits fill the backward's words, where a draw can draw at this point. Draws nothing."""
+    if linear.lora_a is None or gate.dim() < 2 or not gate.is_cuda:
+        return False
+    width = gate.shape[-1]
+    rank = linear.lora_a.shape[0]
+    return (
+        fused_glu_enabled()
+        and uses_fused_dropout()
+        and 0.0 < linear.dropout_p < 1.0
+        and gate.is_contiguous()
+        and gate.data_ptr() % 16 == 0
+        and width % 64 == 0
+        and linear.weight.dim() == 2
+        and linear.weight.shape[1] == width
+        and linear.lora_a.shape == (rank, width)
+        and linear.lora_b.shape == (linear.weight.shape[0], rank)
+        and all(
+            t.dtype == gate.dtype and t.device == gate.device for t in (linear.weight, linear.lora_a, linear.lora_b)
+        )
+        and supports_fused_dropout(gate.numel() // width, width, rank, gate.dtype, gate.device)
+        and _fold_layout(gate, [linear]) is None
+        and supports_dropout_draw_now(gate.device)
+    )
+
+
+def silu_glu_linear(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    written: torch.Tensor | None,
+    linear: LinearWeights,
+    known: torch.Tensor | None = None,
+    known_low_rank: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`shared_input_linears` of the LoRA ``linear`` on fused_glu's SiLU GLU of ``gate`` and ``up``, its output
+    and low-rank activation, the GLU's output neither kept nor, given both ``known`` and ``known_low_rank``, made.
+    ``written`` is that GLU where up's GEMM wrote it (``shared_input_silu_glu``). The forward equals the combine and
+    that call bit for bit, and so do the low-rank weights' gradients; the backward takes the base weight's input
+    gradient first and adds the low-rank term's to it in one rounding, as the fold's backward does, then the GLU's
+    backward on the sum, without storing the GLU's input gradient. Raises where :func:`supports_silu_glu_linear`
+    refuses the call, or on a ``written`` or ``up`` of another shape, dtype or device than ``gate``."""
+    if not supports_silu_glu_linear(gate, linear):
+        raise ValueError(
+            f"silu_glu_linear does not run a linear {tuple(linear.weight.shape)} on a GLU {tuple(gate.shape)} "
+            f"{gate.dtype} on {gate.device}: supports_silu_glu_linear refuses it."
+        )
+    for name, t in (("up", up), ("written", written)):
+        if t is not None and (t.shape != gate.shape or t.dtype != gate.dtype or t.device != gate.device):
+            raise ValueError(
+                f"silu_glu_linear takes {name} {tuple(t.shape)} {t.dtype} on {t.device} of the gate's "
+                f"{tuple(gate.shape)} {gate.dtype} on {gate.device}."
+            )
+    rate = (linear.scaling, linear.dropout_p)
+    return _SiluGluLinear.apply(
+        gate, up, written, rate, linear.weight, linear.lora_a, linear.lora_b, known, known_low_rank
+    )
+
+
 def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:
     """Compile the dropout's kernels for inputs ``in_features`` wide under an adapter of ``rank``: the backward on
     torch's mask, and, where the call can rebuild the mask, the fused forward and backward, each also on the masks as
@@ -2090,3 +2373,28 @@ def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_featur
                         into,
                         bits(16, adapters),
                     )
+
+
+def warm_silu_glu_linear_kernels(device: torch.device, dtype: torch.dtype, width: int, rank: int) -> None:
+    """Compile :func:`silu_glu_linear`'s backward kernel for a GLU ``width`` wide under an adapter of ``rank``, on
+    every tile a launch picks by its rows, where the fused dropout takes that width. Draws nothing from a generator."""
+    if not supports_fused_dropout(16, width, rank, dtype, device):
+        return
+    options = {"device": device, "dtype": dtype}
+    # A state of the warm-up's own, as warm_lora_linear_kernels draws.
+    buffer = torch.zeros(2, dtype=torch.int64, device=device)
+    draw = DropoutDraw(seed=0, offset=0, buffer=buffer, from_buffer=False, threads=4096, threshold=1 << 31, scale=2.0)
+    gate = torch.zeros(16, width, **options)
+    stores = (False, True) if width % _BITS_ALIGN == 0 else (False,)
+    for store, tile_rows in itertools.product(stores, (None, *(bound + 1 for bound in _TILE_ROW_BOUNDS))):
+        with _picking_tiles_for(tile_rows):
+            _glu_dropout_grads(
+                gate,
+                torch.zeros_like(gate),
+                torch.zeros(16, rank, **options),
+                torch.zeros(rank, width, **options),
+                torch.zeros_like(gate),
+                draw,
+                2.0,
+                torch.zeros(1, 16, width // 8, device=device, dtype=torch.uint8) if store else None,
+            )

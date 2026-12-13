@@ -130,6 +130,15 @@ def supports_dropout_draw(numel: int, width: int, dtype: torch.dtype, device: to
     )
 
 
+def supports_dropout_draw_now(device: torch.device) -> bool:
+    """Whether :func:`draw_dropout` draws on ``device`` at this point: outside a CUDA graph capture, or inside
+    :func:`drawing_into_graph` with its buffer on ``device``."""
+    if not torch.cuda.is_current_stream_capturing():
+        return True
+    draws = _scope.current
+    return draws is not None and draws.buffer.device == device
+
+
 def draw_dropout(x: torch.Tensor, p: float, strided: bool = False) -> DropoutDraw | None:
     """The state ``torch.native_dropout(x, p, True)`` would draw its mask from, the generator advanced as that call
     advances it. ``None``, drawing nothing, where :func:`supports_dropout_draw` refuses ``x``'s shape, dtype or
@@ -147,6 +156,7 @@ def draw_dropout(x: torch.Tensor, p: float, strided: bool = False) -> DropoutDra
         or not laid_out
         or x.data_ptr() % 16
         or not 0.0 < p < 1.0
+        or not supports_dropout_draw_now(x.device)
     ):
         return None
     threads = min(_max_threads(x.device.index), -(-numel // _BLOCK) * _BLOCK)
@@ -155,8 +165,6 @@ def draw_dropout(x: torch.Tensor, p: float, strided: bool = False) -> DropoutDra
     threshold, scale = _rate_constants(p)
     if torch.cuda.is_current_stream_capturing():
         draws = _scope.current
-        if draws is None or draws.buffer.device != x.device:
-            return None
         offset, draws.drawn = draws.drawn, draws.drawn + increment
         return DropoutDraw(0, offset, draws.buffer, True, threads, threshold, scale)
     generator = torch.cuda.default_generators[x.device.index]
