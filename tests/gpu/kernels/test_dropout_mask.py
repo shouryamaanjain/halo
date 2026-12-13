@@ -199,16 +199,22 @@ def _rank64_case(rows: int, width: int, adapters: int):
 
 def test_the_gluon_backward_is_the_triton_kernels(rows: int, width: int, adapters: int) -> None:
     """A call the Gluon kernel takes against the Triton kernel on the same row tiles and splits: the input gradient,
-    fresh and added into a held one, and each A's gradient equal bit for bit. On Hopper the call runs the Gluon kernel,
-    once."""
+    fresh and added into a held one, and each A's gradient equal bit for bit, on the call's own splits and on one
+    split, whose launch stores the A gradients itself. On Hopper the call runs the Gluon kernel, once."""
     x, gs, lora_as, held, draws = _rank64_case(rows, width, adapters)
-    for into in (None, held):
-        where = f"{rows}x{width}, {adapters} adapters, {'fresh' if into is None else 'added into'}"
-        with mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as launches:
-            got = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone())
-        assert _gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once on Hopper"
-        with mock.patch.object(lora_linear, "_gluon_launch", lambda m, k, adapters: None):
-            want = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone())
+    real = lora_linear._grad_launch
+    for splits, into in itertools.product((None, 1), (None, held)):
+        mode = "fresh" if into is None else "added into"
+        where = f"{rows}x{width}, {adapters} adapters, {splits or 'own'} splits, {mode}"
+        pin = mock.patch.object(
+            lora_linear, "_grad_launch", lambda m, k, count, s, splits=splits: (*real(m, k, count, s)[:3], splits)
+        )
+        with pin if splits else contextlib.nullcontext():
+            with mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as launches:
+                got = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone())
+            assert _gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once on Hopper"
+            with mock.patch.object(lora_linear, "_gluon_launch", lambda m, k, adapters: None):
+                want = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone())
         assert torch.equal(got[0], want[0]), f"{where}: the input gradient differs from the Triton kernel's"
         assert torch.equal(got[1], want[1]), f"{where}: an A gradient differs from the Triton kernel's"
 

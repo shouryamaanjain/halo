@@ -521,6 +521,8 @@ def _adapter_a_grad(g, x, factor, acc, DTYPE: tl.constexpr):
     do_not_specialize=[
         "m",
         "span_tiles",
+        "splits",
+        "da_ptr",
         "low_rank_scale",
         "dropout_scale",
         *_DRAW_ARGS,
@@ -540,6 +542,7 @@ def _dropout_grad_kernel(
     x_ptr,
     dx_ptr,
     part_ptr,
+    da_ptr,
     words_ptr,
     words1_ptr,
     words2_ptr,
@@ -550,6 +553,7 @@ def _dropout_grad_kernel(
     x_row,
     dx_row,
     span_tiles,
+    splits,
     low_rank_scale,
     dropout_scale,
     buffer_ptr,
@@ -578,7 +582,8 @@ def _dropout_grad_kernel(
     on a draw at its own offset: ``dx = dropout'(low_rank_scale * g @ a)``, each adapter's term rounded and added in
     turn to what ``dx`` holds with ``ACCUMULATE``, as one launch an adapter adds them; and the partial sum
     ``g.T @ dropout(x)`` into ``part[split, adapter]``, ``[rank, k]`` fp32 of ``[splits, ADAPTERS, rank, k]``, on the
-    forward's mask drawn again from its state. With ``MASK_BITS``, each adapter's mask is
+    forward's mask drawn again from its state; a launch of one split of ``splits`` rounds its sums times
+    ``low_rank_scale`` into ``da``, ``[ADAPTERS, rank, k]``, itself. With ``MASK_BITS``, each adapter's mask is
     read from the bits its forward stored, as ``[m, k // BLOCK_N]`` words at ``words_ptr``, ``words1_ptr`` and
     ``words2_ptr``, in place of drawn again."""
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -641,15 +646,25 @@ def _dropout_grad_kernel(
             dropped = (dropped.to(tl.float32) + term2.to(tl.float32)).to(dtype)
             acc2 = _adapter_a_grad(g2, x, factor2, acc2, dtype)
         tl.store(dx_ptr + offsets, dropped, mask=in_tile)
-    linear = (split * ADAPTERS).to(tl.int64)
-    tl.store(part_ptr + (linear * rank + ranks[:, None]) * k + cols[None, :], acc, mask=a_mask)
-    if ADAPTERS > 1:
-        tl.store(part_ptr + ((linear + 1) * rank + ranks[:, None]) * k + cols[None, :], acc1, mask=a_mask)
-    if ADAPTERS > 2:
-        tl.store(part_ptr + ((linear + 2) * rank + ranks[:, None]) * k + cols[None, :], acc2, mask=a_mask)
+    if splits == 1:
+        tile_offsets = ranks[:, None] * k + cols[None, :]
+        slab = rank.to(tl.int64) * k
+        da_dtype = da_ptr.dtype.element_ty
+        tl.store(da_ptr + tile_offsets, (acc * low_rank_scale).to(da_dtype), mask=a_mask)
+        if ADAPTERS > 1:
+            tl.store(da_ptr + slab + tile_offsets, (acc1 * low_rank_scale).to(da_dtype), mask=a_mask)
+        if ADAPTERS > 2:
+            tl.store(da_ptr + 2 * slab + tile_offsets, (acc2 * low_rank_scale).to(da_dtype), mask=a_mask)
+    else:
+        linear = (split * ADAPTERS).to(tl.int64)
+        tl.store(part_ptr + (linear * rank + ranks[:, None]) * k + cols[None, :], acc, mask=a_mask)
+        if ADAPTERS > 1:
+            tl.store(part_ptr + ((linear + 1) * rank + ranks[:, None]) * k + cols[None, :], acc1, mask=a_mask)
+        if ADAPTERS > 2:
+            tl.store(part_ptr + ((linear + 2) * rank + ranks[:, None]) * k + cols[None, :], acc2, mask=a_mask)
 
 
-@triton.jit(do_not_specialize=["m", "span_tiles", "low_rank_scale", "dropout_scale", *_DRAW_ARGS])
+@triton.jit(do_not_specialize=["m", "span_tiles", "splits", "da_ptr", "low_rank_scale", "dropout_scale", *_DRAW_ARGS])
 def _glu_dropout_grad_kernel(
     g_ptr,
     a_ptr,
@@ -659,6 +674,7 @@ def _glu_dropout_grad_kernel(
     dgate_ptr,
     dup_ptr,
     part_ptr,
+    da_ptr,
     words_ptr,
     m,
     k,
@@ -670,6 +686,7 @@ def _glu_dropout_grad_kernel(
     dgate_row,
     dup_row,
     span_tiles,
+    splits,
     low_rank_scale,
     dropout_scale,
     buffer_ptr,
@@ -727,7 +744,14 @@ def _glu_dropout_grad_kernel(
         dup = dout * activated
         tl.store(dgate_ptr + lines * dgate_row + cols[None, :], dgate, mask=in_tile)
         tl.store(dup_ptr + lines * dup_row + cols[None, :], dup, mask=in_tile)
-    tl.store(part_ptr + (split.to(tl.int64) * rank + ranks[:, None]) * k + cols[None, :], acc, mask=a_mask)
+    if splits == 1:
+        tl.store(
+            da_ptr + ranks[:, None] * k + cols[None, :],
+            (acc * low_rank_scale).to(da_ptr.dtype.element_ty),
+            mask=a_mask,
+        )
+    else:
+        tl.store(part_ptr + (split.to(tl.int64) * rank + ranks[:, None]) * k + cols[None, :], acc, mask=a_mask)
 
 
 @gluon.jit
@@ -805,6 +829,8 @@ def _gluon_factor(
     do_not_specialize=[
         "m",
         "span_tiles",
+        "splits",
+        "da_ptr",
         "low_rank_scale",
         "dropout_scale",
         *_DRAW_ARGS,
@@ -824,6 +850,7 @@ def _dropout_grad_gluon_kernel(
     x_ptr,
     dx_ptr,
     part_ptr,
+    da_ptr,
     m,
     k,
     rank,
@@ -831,6 +858,7 @@ def _dropout_grad_gluon_kernel(
     x_row,
     dx_row,
     span_tiles,
+    splits,
     low_rank_scale,
     dropout_scale,
     buffer_ptr,
@@ -1027,12 +1055,20 @@ def _dropout_grad_gluon_kernel(
     part_mask = gl.expand_dims(ranks_m < rank, 1)
     part_offsets = gl.expand_dims(ranks_m, 1) * k + cols_m
     slab = rank.to(gl.int64) * k
-    linear = (split * ADAPTERS).to(gl.int64)
-    gl.store(part_ptr + linear * slab + part_offsets, acc, mask=part_mask)
-    if ADAPTERS > 1:
-        gl.store(part_ptr + (linear + 1) * slab + part_offsets, acc1, mask=part_mask)
-    if ADAPTERS > 2:
-        gl.store(part_ptr + (linear + 2) * slab + part_offsets, acc2, mask=part_mask)
+    if splits == 1:
+        da_dtype = da_ptr.dtype.element_ty
+        gl.store(da_ptr + part_offsets, (acc * low_rank_scale).to(da_dtype), mask=part_mask)
+        if ADAPTERS > 1:
+            gl.store(da_ptr + slab + part_offsets, (acc1 * low_rank_scale).to(da_dtype), mask=part_mask)
+        if ADAPTERS > 2:
+            gl.store(da_ptr + 2 * slab + part_offsets, (acc2 * low_rank_scale).to(da_dtype), mask=part_mask)
+    else:
+        linear = (split * ADAPTERS).to(gl.int64)
+        gl.store(part_ptr + linear * slab + part_offsets, acc, mask=part_mask)
+        if ADAPTERS > 1:
+            gl.store(part_ptr + (linear + 1) * slab + part_offsets, acc1, mask=part_mask)
+        if ADAPTERS > 2:
+            gl.store(part_ptr + (linear + 2) * slab + part_offsets, acc2, mask=part_mask)
 
 
 @gluon.jit
@@ -1071,7 +1107,7 @@ def _gluon_issue_glu_tile(
     )  # fmt: skip
 
 
-@gluon.jit(do_not_specialize=["m", "span_tiles", "low_rank_scale", "dropout_scale", *_DRAW_ARGS])
+@gluon.jit(do_not_specialize=["m", "span_tiles", "splits", "da_ptr", "low_rank_scale", "dropout_scale", *_DRAW_ARGS])
 def _glu_dropout_grad_gluon_kernel(
     g_ptr,
     a_ptr,
@@ -1081,6 +1117,7 @@ def _glu_dropout_grad_gluon_kernel(
     dgate_ptr,
     dup_ptr,
     part_ptr,
+    da_ptr,
     m,
     k,
     rank,
@@ -1091,6 +1128,7 @@ def _glu_dropout_grad_gluon_kernel(
     dgate_row,
     dup_row,
     span_tiles,
+    splits,
     low_rank_scale,
     dropout_scale,
     buffer_ptr,
@@ -1205,7 +1243,11 @@ def _glu_dropout_grad_gluon_kernel(
     # Offsets in 64 bits built on the loop's columns give a split of no tiles a block of its own that writes the
     # accumulator's zeros before the wait above, and ptxas then serializes every MMA of the kernel (warning C7515).
     part_offsets = gl.expand_dims(ranks_m, 1) * k + cols_m
-    gl.store(part_ptr + split.to(gl.int64) * rank * k + part_offsets, acc, mask=gl.expand_dims(ranks_m < rank, 1))
+    in_rank = gl.expand_dims(ranks_m < rank, 1)
+    if splits == 1:
+        gl.store(da_ptr + part_offsets, (acc * low_rank_scale).to(da_ptr.dtype.element_ty), mask=in_rank)
+    else:
+        gl.store(part_ptr + split.to(gl.int64) * rank * k + part_offsets, acc, mask=in_rank)
 
 
 def _rank_block(rank: int) -> int:
@@ -1623,6 +1665,7 @@ def _dropout_grads(
                 rows,
                 dx,
                 part,
+                da[first],
                 m,
                 k,
                 rank,
@@ -1630,6 +1673,7 @@ def _dropout_grads(
                 rows.stride(0),
                 dx.stride(0),
                 span,
+                splits,
                 scale,
                 draws[first].scale,
                 *draws[first].kernel_args(),
@@ -1652,6 +1696,7 @@ def _dropout_grads(
                 rows,
                 dx,
                 part,
+                da[first],
                 *_launch_slots(words, launched),
                 m,
                 k,
@@ -1660,6 +1705,7 @@ def _dropout_grads(
                 rows.stride(0),
                 dx.stride(0),
                 span,
+                splits,
                 scale,
                 draws[first].scale,
                 *draws[first].kernel_args(),
@@ -1672,7 +1718,8 @@ def _dropout_grads(
                 MASK_BITS=bits is not None,
                 num_warps=warps,
             )
-        _sum_splits(part, da[first], rank, k, rank * k, k, scale)
+        if splits > 1:
+            _sum_splits(part, da[first], rank, k, rank * k, k, scale)
     return dx, da
 
 
@@ -1707,7 +1754,7 @@ def _glu_dropout_grads(
     span = triton.cdiv(triton.cdiv(m, block_m), splits)
     splits = triton.cdiv(triton.cdiv(m, block_m), span)
     part = torch.empty(splits, 1, rank, k, device=gate.device, dtype=torch.float32)
-    tensors = (g, lora_a, gate, up, dh, dgate, dup, part)
+    tensors = (g, lora_a, gate, up, dh, dgate, dup, part, da)
     strides = (g.stride(0), gate.stride(0), up.stride(0), dh.stride(0), dgate.stride(0), dup.stride(0))
     gluon = None if bits is not None else _gluon_glu_launch(m, k)
     if gluon is not None and _supports_gluon_grads(gate, [up, dh, g], rank, block_m, gluon[0]):
@@ -1721,6 +1768,7 @@ def _glu_dropout_grads(
             rank,
             *strides,
             span,
+            splits,
             scale,
             draw.scale,
             *draw.kernel_args(),
@@ -1744,6 +1792,7 @@ def _glu_dropout_grads(
             rank,
             *strides,
             span,
+            splits,
             scale,
             draw.scale,
             *draw.kernel_args(),
@@ -1753,7 +1802,8 @@ def _glu_dropout_grads(
             MASK_BITS=bits is not None,
             num_warps=warps,
         )
-    _sum_splits(part, da, rank, k, rank * k, k, scale)
+    if splits > 1:
+        _sum_splits(part, da, rank, k, rank * k, k, scale)
     return dgate, dup, da
 
 

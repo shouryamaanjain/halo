@@ -1043,18 +1043,28 @@ def _glu_grads_case(rows: int, width: int):
 
 def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: int):
     """A fused backward the Gluon kernel takes gives the Triton kernel's gate, up and A gradients on the same row tiles
-    and splits bit for bit, on its inputs contiguous and with their rows apart in wider buffers; on Hopper each call
-    runs the Gluon kernel once."""
+    and splits bit for bit, on its own splits and on one split, whose launch stores the A gradient itself, on its
+    inputs contiguous and with their rows apart in wider buffers; on Hopper each call runs the Gluon kernel once."""
     gate, up, low_grad, lora_a, dh, draw = _glu_grads_case(rows, width)
-    with mock.patch.object(lora_kernels, "_gluon_glu_launch", lambda m, k: None):
-        want = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0)
     apart = [_rows_apart(t, pad) for t, pad in ((gate, 8), (up, 16), (low_grad, 24), (dh, 32))]
-    for where, (gate_in, up_in, low_in, dh_in) in (("contiguous", (gate, up, low_grad, dh)), ("rows apart", apart)):
-        with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
-            got = lora_kernels._glu_dropout_grads(gate_in, up_in, low_in, lora_a, dh_in, draw, 2.0)
-        assert _glu_gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once on Hopper"
-        for name, a, b in zip(("gate's", "up's", "A's"), got, want, strict=True):
-            assert torch.equal(a, b), f"{rows}x{width}, {where}: {name} gradient differs from the Triton kernel's"
+    real = lora_kernels._grad_launch
+    for splits in (None, 1):
+        pin = mock.patch.object(
+            lora_kernels, "_grad_launch", lambda m, k, count, s, splits=splits: (*real(m, k, count, s)[:3], splits)
+        )
+        with pin if splits else contextlib.nullcontext():
+            with mock.patch.object(lora_kernels, "_gluon_glu_launch", lambda m, k: None):
+                want = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0)
+            for where, (gate_in, up_in, low_in, dh_in) in (
+                ("contiguous", (gate, up, low_grad, dh)),
+                ("rows apart", apart),
+            ):
+                where = f"{rows}x{width}, {splits or 'own'} splits, {where}"
+                with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
+                    got = lora_kernels._glu_dropout_grads(gate_in, up_in, low_in, lora_a, dh_in, draw, 2.0)
+                assert _glu_gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once"
+                for name, a, b in zip(("gate's", "up's", "A's"), got, want, strict=True):
+                    assert torch.equal(a, b), f"{where}: {name} gradient differs from the Triton kernel's"
 
 
 def test_a_captured_gluon_glu_dropout_backward_replays_the_eager_gradients():
