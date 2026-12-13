@@ -1602,8 +1602,9 @@ def _grad_launch(m: int, k: int, adapters: int, stored: bool) -> tuple[int, int,
 def _gluon_launch(m: int, k: int, adapters: int, stored: bool) -> tuple[int, int, int, int | None] | None:
     """Column tile, warps, ring depth and register cap of :func:`_dropout_grad_gluon_kernel` on a launch over the masks
     of ``adapters`` adapters of an input ``m`` rows ``k`` wide, drawn again or ``stored``, which takes its row tiles
-    and splits from :func:`_grad_launch`; ``None`` where the Triton kernel runs it. Over 2,048 rows, the reference
-    row's eager points, each launch takes 64 x 32 tiles on four warps. Drawing the masks, three adapters, q, k and v,
+    and splits from :func:`_grad_launch`; ``None`` where the Triton kernel runs it. Each launch it takes runs 64 x 32
+    tiles on four warps: one reading stored bits at any row count, and one drawing the masks over 2,048 rows, the
+    reference row's eager points. Drawing the masks, three adapters, q, k and v,
     with two buffers ran 25% and 26% faster a call than the Triton kernel at 4,096 and 6,144 rows, two, gate and up,
     22% and 23% faster, and one up to 4,096 wide, o, with three buffers 10% to 11% faster. On 64 x 64 tiles on eight
     warps with three buffers three adapters ran 24% and 23% faster than the Triton kernel; three buffers ran them 4% to
@@ -1613,32 +1614,43 @@ def _gluon_launch(m: int, k: int, adapters: int, stored: bool) -> tuple[int, int
     takes two buffers: q, k and v's launch took 17% and 18% less time than the Triton kernel on bits, gate and up's 16%
     and 18% less and o's 11% and 17% less. At 4,096 rows three buffers ran three adapters 15% slower than the Triton
     kernel, two 6% faster and one within 1% of two buffers, and 64 x 64 tiles on eight warps ran from 2% slower than it
-    to 5% faster (the same replay). One adapter wider than 4,096 keeps the Triton kernel. The tiles are those of
-    ``_tile_rows`` rows where the warm-up sets it."""
+    to 5% faster (the same replay). At the graph points' 1,024 and 2,048 rows, where the layer graphs store every
+    mask, q, k and v's launch took 12% and 13% less time than the Triton kernel on bits, gate and up's 6% less and as
+    much, and o's 7% and 4% less. There three buffers ran q, k and v 23% and 24% slower than the Triton kernel and
+    the others from 1% slower to 3% faster than two buffers, and 64 x 64 tiles on eight warps ran from as fast as the
+    Triton kernel to 22% slower (the same replay). One adapter wider than 4,096 keeps the Triton kernel. The tiles
+    are those of ``_tile_rows`` rows where the warm-up sets it."""
     rows = m if _tile_rows is None else _tile_rows
-    if rows <= 2048 or (adapters == 1 and k > 4096):
+    if adapters == 1 and k > 4096:
         return None
     if stored:
         return 32, 4, 2, None
+    if rows <= 2048:
+        return None
     return (32, 4, 3, None) if adapters == 1 else (32, 4, 2, None)
 
 
 def _gluon_glu_launch(m: int, k: int, stored: bool) -> tuple[int, int, int, int | None] | None:
     """Column tile, warps, ring depth and register cap of :func:`_glu_dropout_grad_gluon_kernel` on a call of
     :func:`_glu_dropout_grads` over an input ``m`` rows ``k`` wide, drawing its mask again or reading it ``stored``,
-    which takes its row tiles and splits from :func:`_grad_launch`; ``None`` where the Triton kernel runs it. Over
-    2,048 rows, the down projection at the reference row's eager points, a call takes 64 x 32 tiles on four warps.
+    which takes its row tiles and splits from :func:`_grad_launch`; ``None`` where the Triton kernel runs it. A call
+    it takes runs 64 x 32 tiles on four warps: one reading stored bits at any row count, and one drawing the mask over
+    2,048 rows, the down projection at the reference row's eager points.
     Drawing the mask, three buffers ran 27.6% faster a call than the Triton kernel at 4,096 rows and 27.0% faster at
     6,144. Two buffers ran 22.9% and 22.8% faster, four 28.3% and 25.0%, and eight warps with three buffers 28.6% and
     26.6% (CUDA graph replay on the H100, nine interleaved rounds, each config bit for bit the Triton kernel's);
     64-column tiles on four or eight warps with two buffers ran 0.2% to 3% slower than 32-column ones with two (plain
     launches, nine rounds). Reading stored bits, two buffers took 9% and 7% less time than the Triton kernel on bits
     and three 8% and 6% less, and 64 x 64 tiles on eight warps with two buffers ran 11% and 7% slower than it (the same
-    replay). The tiles are those of ``_tile_rows`` rows where the warm-up sets it."""
+    replay). At the graph points' 1,024 and 2,048 rows two buffers took 4% and 5% less time than the Triton kernel on
+    bits, three 3% and 5% less, and 64 x 64 tiles on eight warps with two buffers 22% more (the same replay). The
+    tiles are those of ``_tile_rows`` rows where the warm-up sets it."""
     rows = m if _tile_rows is None else _tile_rows
+    if stored:
+        return 32, 4, 2, None
     if rows <= 2048:
         return None
-    return (32, 4, 2, None) if stored else (32, 4, 3, None)
+    return 32, 4, 3, None
 
 
 def _supports_gluon_grads(

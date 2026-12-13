@@ -34,6 +34,10 @@ HIGH_WORD_OFFSET = 4 * (2**32 - 3)
 # (rows, width, adapters) of backward calls the Gluon kernel takes on Hopper: the reference row's q, k and v, its gate
 # and up and its o at its eager points' row counts, and rows ending mid-tile.
 GLUON_SHAPES = ((4096, 6656, 3), (6144, 6656, 2), (4096, 4096, 1), (3000, 6656, 3), (2049, 6656, 2), (3000, 4096, 1))
+# (rows, width, adapters) of backward calls at 2,048 rows or fewer, the reference row's graph points', which the Gluon
+# kernel takes on Hopper only where they read stored bits: q, k and v's, gate and up's, and o's on rows ending
+# mid-tile.
+GLUON_STORED_SHAPES = ((2048, 6656, 3), (1024, 6656, 2), (1000, 4096, 1))
 # (rows, width, adapters) of forward calls the Gluon kernel takes on Hopper: the reference row's q, k and v, gate and up,
 # o and down, on rows ending mid-tile.
 # The last two: rows under one row tile at one column tile a split, and sixteen splits of which the last runs 12
@@ -202,12 +206,13 @@ def _rank64_case(rows: int, width: int, adapters: int):
     return x, gs, lora_as, held, draws
 
 
-def test_the_gluon_backward_is_the_triton_kernels(rows: int, width: int, adapters: int) -> None:
+def test_the_gluon_backward_is_the_triton_kernels(rows: int, width: int, adapters: int, drawing: bool = True) -> None:
     """A call the Gluon kernel takes against the Triton kernel on the same row tiles and splits: the input gradient,
     fresh and added into a held one, and each A's gradient equal bit for bit, drawing the masks again and reading them
     from stored bits, on the call's own splits and on one split, whose launch stores the A gradients itself. On Hopper
-    the call runs the Gluon kernel, once. The stored bits are random, about half of them set, so a kernel that drew
-    the masks in place of reading them would differ."""
+    a call reading stored bits runs the Gluon kernel, once, and so does one drawing the masks where ``drawing``; one
+    that does not runs the Triton kernel alone. The stored bits are random, about half of them set, so a kernel that
+    drew the masks in place of reading them would differ."""
     x, gs, lora_as, held, draws = _rank64_case(rows, width, adapters)
     generator = torch.Generator(device="cuda").manual_seed(rows + adapters)
     random_bits = torch.randint(0, 256, (adapters, rows, width // 8), generator=generator, device="cuda")
@@ -222,7 +227,8 @@ def test_the_gluon_backward_is_the_triton_kernels(rows: int, width: int, adapter
         with pin if splits else contextlib.nullcontext():
             with mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as launches:
                 got = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone(), bits)
-            assert _gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once on Hopper"
+            runs = int(_hopper() and (bits is not None or drawing))
+            assert _gluon_runs(launches) == runs, f"{where}: the Gluon kernel ran {_gluon_runs(launches)} times"
             with mock.patch.object(lora_linear, "_gluon_launch", lambda m, k, adapters, stored: None):
                 want = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone(), bits)
             if bits is not None:
@@ -463,7 +469,7 @@ def test_a_captured_gluon_forward_replays_the_eager_masks() -> None:
 
 
 def test_the_warm_up_compiles_every_gluon_kernel_a_call_takes() -> None:
-    """After the warm-up for an input 6,656 wide at rank 64, backward calls of two and three adapters over 2,049 to
+    """After the warm-up for an input 6,656 wide at rank 64, backward calls of two and three adapters over 1,000 to
     6,144 rows, fresh and added into, drawing their masks and reading them as bits, and forward calls of one to three
     adapters over 1,000 to 6,144 rows, storing bits and not, compile no binary of either Gluon kernel."""
     device = torch.cuda.current_device()
@@ -474,7 +480,7 @@ def test_the_warm_up_compiles_every_gluon_kernel_a_call_takes() -> None:
     lora_linear.warm_lora_linear_kernels(torch.device("cuda", device), torch.bfloat16, 6656, 64)
     warm = [len(kernel.device_caches[device][0]) for kernel in kernels]
     assert min(warm) > 0 or not _hopper(), f"the warm-up compiled {warm} binaries of the Gluon kernels"
-    for rows, adapters in itertools.product((2049, 3000, 6144), (2, 3)):
+    for rows, adapters in itertools.product((1000, 2048, 2049, 3000, 6144), (2, 3)):
         x, gs, lora_as, held, draws = _rank64_case(rows, 6656, adapters)
         bits = torch.zeros(adapters, rows, 6656 // 8, device="cuda", dtype=torch.uint8)
         for into, stored in itertools.product((None, held), (None, bits)):
@@ -678,6 +684,12 @@ def run(ctx) -> dict:
             checks,
             f"gluon_backward_is_triton[{rows}x{width}, {adapters} adapters]",
             lambda r=rows, w=width, a=adapters: test_the_gluon_backward_is_the_triton_kernels(r, w, a),
+        )
+    for rows, width, adapters in GLUON_STORED_SHAPES:
+        record_check(
+            checks,
+            f"gluon_backward_is_triton[{rows}x{width}, {adapters} adapters, stored]",
+            lambda r=rows, w=width, a=adapters: test_the_gluon_backward_is_the_triton_kernels(r, w, a, False),
         )
     for rows, width, adapters in GLUON_SHAPES:
         record_check(

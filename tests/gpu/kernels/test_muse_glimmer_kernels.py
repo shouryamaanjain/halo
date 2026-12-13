@@ -1065,6 +1065,10 @@ def test_the_glu_dropout_backward_reads_rows_apart():
 # Rank-64 GLU backwards over 2,048 rows, which run the Gluon kernel on Hopper: one ending on a part tile at gate and
 # up's width, and one at the reference row's down projection.
 GLU_GLUON_SHAPES = ((2100, 6656), (4096, 19968))
+# Rank-64 GLU backwards at 2,048 rows or fewer, the graph points', which run the Gluon kernel on Hopper only where
+# they read stored bits: the reference row's down projection at a graph point's rows, and one ending mid-tile at gate
+# and up's width.
+GLU_GLUON_STORED_SHAPES = ((2048, 19968), (1000, 6656))
 
 
 def _hopper() -> bool:
@@ -1086,12 +1090,13 @@ def _glu_grads_case(rows: int, width: int):
     return gate, up, low_grad, linear.lora_a.detach(), dh, draw_dropout(gate, DROPOUT)
 
 
-def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: int):
+def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: int, drawing: bool = True):
     """A fused backward the Gluon kernel takes gives the Triton kernel's gate, up and A gradients on the same row tiles
     and splits bit for bit, drawing the mask again and reading it from stored bits, on its own splits and on one
     split, whose launch stores the A gradient itself, on its inputs contiguous and with their rows apart in wider
-    buffers; on Hopper each call runs the Gluon kernel once. The stored bits are random, about half of them set, so a
-    kernel that drew the mask in place of reading it would differ."""
+    buffers. On Hopper each call reading stored bits runs the Gluon kernel once, and so does each drawing the mask
+    where ``drawing``; one that does not runs the Triton kernel alone. The stored bits are random, about half of them
+    set, so a kernel that drew the mask in place of reading it would differ."""
     gate, up, low_grad, lora_a, dh, draw = _glu_grads_case(rows, width)
     apart = [_rows_apart(t, pad) for t, pad in ((gate, 8), (up, 16), (low_grad, 24), (dh, 32))]
     generator = torch.Generator(device="cuda").manual_seed(rows)
@@ -1113,7 +1118,10 @@ def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: 
                 where = f"{rows}x{width}, {masks}, {splits or 'own'} splits, {where}"
                 with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
                     got = lora_kernels._glu_dropout_grads(gate_in, up_in, low_in, lora_a, dh_in, draw, 2.0, bits)
-                assert _glu_gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once"
+                runs = int(_hopper() and (bits is not None or drawing))
+                assert _glu_gluon_runs(launches) == runs, (
+                    f"{where}: the Gluon kernel ran {_glu_gluon_runs(launches)} times"
+                )
                 for name, a, b in zip(("gate's", "up's", "A's"), got, want, strict=True):
                     assert torch.equal(a, b), f"{where}: {name} gradient differs from the Triton kernel's"
                 if bits is not None:
@@ -1172,7 +1180,7 @@ def test_a_captured_gluon_glu_dropout_backward_replays_the_eager_gradients():
 
 def test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes():
     """After ``warm_silu_glu_linear_kernels`` for a GLU 6,656 wide at rank 64, which builds the Gluon kernel on Hopper,
-    fused backward calls over 2,049 to 6,144 rows, drawing the mask and reading it as bits, build no binary of it."""
+    fused backward calls over 1,000 to 6,144 rows, drawing the mask and reading it as bits, build no binary of it."""
     device = torch.cuda.current_device()
     kernel = lora_kernels._glu_dropout_grad_gluon_kernel
     kernel.device_caches.clear()
@@ -1180,7 +1188,7 @@ def test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes():
     lora_kernels.warm_silu_glu_linear_kernels(torch.device("cuda", device), torch.bfloat16, 6656, 64)
     warm = len(kernel.device_caches[device][0])
     assert warm > 0 or not _hopper(), "the warm-up built no binary of the Gluon kernel"
-    for rows in (2049, 3000, 6144):
+    for rows in (1000, 2048, 2049, 3000, 6144):
         case = _glu_grads_case(rows, 6656)
         for bits in (None, torch.zeros(1, rows, 6656 // 8, device="cuda", dtype=torch.uint8)):
             lora_kernels._glu_dropout_grads(*case, 2.0, bits)
@@ -1738,6 +1746,12 @@ def run(ctx) -> dict:
             checks,
             f"gluon_glu_backward_is_triton[{rows}x{width}]",
             lambda r=rows, w=width: test_the_gluon_glu_dropout_backward_is_the_triton_kernels(r, w),
+        )
+    for rows, width in GLU_GLUON_STORED_SHAPES:
+        record_check(
+            checks,
+            f"gluon_glu_backward_is_triton[{rows}x{width}, stored]",
+            lambda r=rows, w=width: test_the_gluon_glu_dropout_backward_is_the_triton_kernels(r, w, False),
         )
     for rows, width in GLU_GLUON_SHAPES:
         record_check(
