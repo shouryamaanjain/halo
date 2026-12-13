@@ -108,16 +108,21 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
     ),
     # The forward of gate and up with their LoRA B products folded in along the inner dimension, 6,720 wide (see
     # lora_linear's fold), and their input gradients into the padded gradient: the fastest of 5 and 7 kernels, timed
-    # as above at 1,024, 2,048 and 6,144 rows, the row counts the fold runs at.
+    # as above at 1,024, 2,048 and 6,144 rows. At 4,096 rows cuBLAS's pick ran the two input gradients, beta 0 then 1,
+    # in 3,090 us to the 2,048-row tile's 3,406 us and 3,389 us or more on each of 7 other tiles (CUDA graphs of 10
+    # pairs, median of 7 replays), and the forward in 1,459 us to 1,487 us or more on 10 tiles.
     (19968, 6720, False): (
         (1024, QuackTile(256, 208)),
         (2048, QuackTile(128, 192, pingpong=True)),
+        (4096, None),
         (6144, QuackTile(256, 192)),
         (8192, None),
     ),
     (6720, 19968, True): (
         (1024, QuackTile(256, 208)),
         (2048, QuackTile(128, 224)),
+        (4096, None),
+        (6144, QuackTile(128, 224)),
         (8192, None),
     ),
     # The forward of o with its LoRA B product folded in, 4,160 wide, and its input gradient into the padded gradient:
