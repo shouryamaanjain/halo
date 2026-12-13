@@ -10,9 +10,9 @@
  "cpus_pinned": null,
  "warm_up": "run",
  "base_commit": "d18283633f241412d888c2d9a3c3858698be38bd",
- "head_commit": "4255310591a6217191d759e23762878a1a8585b7",
+ "head_commit": "87997f7c8a533e484f77adc929e24da72bb8f80e",
  "head": {
-  "commit": "4255310591a6217191d759e23762878a1a8585b7",
+  "commit": "87997f7c8a533e484f77adc929e24da72bb8f80e",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -410,32 +410,32 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/1024x1"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/1024x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/1024x2"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/1024x2"
     },
     {
      "batch": 4,
      "outcome": "fits",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/1024x4"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/1024x4"
     },
     {
      "batch": 8,
      "outcome": "does not fit",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/1024x8"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/1024x8"
     },
     {
      "batch": 6,
      "outcome": "fits",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/1024x6"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/1024x6"
     },
     {
      "batch": 7,
      "outcome": "does not fit",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/1024x7"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/1024x7"
     }
    ]
   },
@@ -447,22 +447,22 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/2048x1"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/2048x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/2048x2"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/2048x2"
     },
     {
      "batch": 4,
      "outcome": "does not fit",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/2048x4"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/2048x4"
     },
     {
      "batch": 3,
      "outcome": "fits",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/2048x3"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/2048x3"
     }
    ]
   },
@@ -474,12 +474,12 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/4096x1"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/4096x1"
     },
     {
      "batch": 2,
      "outcome": "does not fit",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/4096x2"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/4096x2"
     }
    ]
   },
@@ -491,7 +491,7 @@
     {
      "batch": 1,
      "outcome": "does not fit",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/8192x1"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/8192x1"
     }
    ]
   },
@@ -503,7 +503,7 @@
     {
      "batch": 1,
      "outcome": "does not fit",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/16384x1"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/16384x1"
     }
    ]
   },
@@ -515,7 +515,7 @@
     {
      "batch": 1,
      "outcome": "does not fit",
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/max-batch/32768x1"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/max-batch/32768x1"
     }
    ]
   }
@@ -529,14 +529,14 @@
    "base_peak_allocated_gib": 61.05186128616333,
    "head_fits": true,
    "head_peak_allocated_gib": 65.84159231185913,
-   "base_rate": 1159.9750608012564,
+   "base_rate": 1159.5756957115232,
    "base_repeats": [
-    1169.0684745765539,
-    1159.9750608012564,
-    1157.954544060189
+    1159.5756957115232,
+    1150.592551547268,
+    1163.761807237584
    ],
-   "base_time_to_first_step_s": 36.11744737625122,
-   "base_time_to_window_s": 39.568315505981445,
+   "base_time_to_first_step_s": 36.36596608161926,
+   "base_time_to_window_s": 39.82965278625488,
    "base_step1_grad_norm": 2.3125,
    "base_step1_grad_norm_range": [
     2.3125,
@@ -544,50 +544,50 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1169.0684745765539,
+     "tokens_per_second_per_gpu": 1159.5756957115232,
      "peak_mem_allocated_gib": 61.05186128616333,
      "peak_mem_reserved_gib": 61.9609375,
-     "time_to_first_step_s": 36.09299182891846,
-     "time_to_window_s": 39.51854085922241,
+     "time_to_first_step_s": 36.36596608161926,
+     "time_to_window_s": 39.82965278625488,
      "step1_loss": 0.9757155179977417,
-     "loss_mean": 0.7769362206260363,
+     "loss_mean": 0.775717418640852,
      "step1_grad_norm": 2.3125,
-     "grad_norm_median": 1.29296875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x1/base-1"
+     "grad_norm_median": 1.359375,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 1159.9750608012564,
+     "tokens_per_second_per_gpu": 1150.592551547268,
      "peak_mem_allocated_gib": 61.05186128616333,
      "peak_mem_reserved_gib": 61.9609375,
-     "time_to_first_step_s": 36.17331385612488,
-     "time_to_window_s": 39.61597204208374,
+     "time_to_first_step_s": 36.553261280059814,
+     "time_to_window_s": 40.03159141540527,
      "step1_loss": 0.9757155179977417,
-     "loss_mean": 0.7760708369314671,
+     "loss_mean": 0.7759307809174061,
      "step1_grad_norm": 2.3125,
-     "grad_norm_median": 1.3203125,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x1/base-2"
+     "grad_norm_median": 1.26953125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 1157.954544060189,
+     "tokens_per_second_per_gpu": 1163.761807237584,
      "peak_mem_allocated_gib": 61.05186128616333,
      "peak_mem_reserved_gib": 61.9609375,
-     "time_to_first_step_s": 36.11744737625122,
-     "time_to_window_s": 39.568315505981445,
+     "time_to_first_step_s": 36.25133514404297,
+     "time_to_window_s": 39.73051834106445,
      "step1_loss": 0.9757155179977417,
-     "loss_mean": 0.7763297284642855,
+     "loss_mean": 0.7766727805137634,
      "step1_grad_norm": 2.3125,
-     "grad_norm_median": 1.25,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x1/base-3"
+     "grad_norm_median": 1.234375,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x1/base-3"
     }
    ],
-   "head_rate": 5092.361750371061,
+   "head_rate": 5147.116829557257,
    "head_repeats": [
-    5079.540252913402,
-    5096.448848723726,
-    5092.361750371061
+    5147.116829557257,
+    5155.258628436925,
+    5133.175875659951
    ],
-   "head_time_to_first_step_s": 45.72813296318054,
-   "head_time_to_window_s": 48.17959260940552,
+   "head_time_to_first_step_s": 45.81357765197754,
+   "head_time_to_window_s": 48.28233075141907,
    "head_step1_grad_norm": 2.359375,
    "head_step1_grad_norm_range": [
     2.359375,
@@ -595,45 +595,45 @@
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5079.540252913402,
+     "tokens_per_second_per_gpu": 5147.116829557257,
+     "peak_mem_allocated_gib": 65.84159231185913,
+     "peak_mem_reserved_gib": 66.1875,
+     "time_to_first_step_s": 47.663352966308594,
+     "time_to_window_s": 50.07899713516235,
+     "step1_loss": 0.976676344871521,
+     "loss_mean": 0.7756014081339041,
+     "step1_grad_norm": 2.359375,
+     "grad_norm_median": 1.28515625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x1/head-1"
+    },
+    {
+     "tokens_per_second_per_gpu": 5155.258628436925,
      "peak_mem_allocated_gib": 65.84159231185913,
      "peak_mem_reserved_gib": 66.24609375,
-     "time_to_first_step_s": 45.743091344833374,
-     "time_to_window_s": 48.22481155395508,
+     "time_to_first_step_s": 45.59604859352112,
+     "time_to_window_s": 48.01660513877869,
      "step1_loss": 0.976676344871521,
-     "loss_mean": 0.7758479329446951,
+     "loss_mean": 0.7760833924015363,
      "step1_grad_norm": 2.359375,
-     "grad_norm_median": 1.34765625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x1/head-1"
+     "grad_norm_median": 1.35546875,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5096.448848723726,
+     "tokens_per_second_per_gpu": 5133.175875659951,
      "peak_mem_allocated_gib": 65.84159231185913,
-     "peak_mem_reserved_gib": 66.20703125,
-     "time_to_first_step_s": 45.51557493209839,
-     "time_to_window_s": 47.96704173088074,
+     "peak_mem_reserved_gib": 66.2265625,
+     "time_to_first_step_s": 45.81357765197754,
+     "time_to_window_s": 48.28233075141907,
      "step1_loss": 0.976676344871521,
-     "loss_mean": 0.7759208083152771,
+     "loss_mean": 0.7754088205595812,
      "step1_grad_norm": 2.359375,
-     "grad_norm_median": 1.32421875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x1/head-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 5092.361750371061,
-     "peak_mem_allocated_gib": 65.84159231185913,
-     "peak_mem_reserved_gib": 66.20703125,
-     "time_to_first_step_s": 45.72813296318054,
-     "time_to_window_s": 48.17959260940552,
-     "step1_loss": 0.976676344871521,
-     "loss_mean": 0.7748649964729944,
-     "step1_grad_norm": 2.359375,
-     "grad_norm_median": 1.25,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x1/head-3"
+     "grad_norm_median": 1.27734375,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x1/head-3"
     }
    ],
-   "noise_margin": 0.01,
+   "noise_margin": 0.01263706994471514,
    "within_noise": false,
-   "speedup": 4.39006140946987,
+   "speedup": 4.438793300508901,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -670,9 +670,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.7764455953405962,
-     "head_mean": 0.7755445792443222,
-     "allowed": 0.0038822279767029813,
+     "base_mean": 0.7761069933573405,
+     "head_mean": 0.7756978736983405,
+     "allowed": 0.0038805349667867025,
      "outside": []
     }
    },
@@ -694,66 +694,66 @@
    "base_fits": true,
    "base_peak_allocated_gib": 77.96790647506714,
    "head_fits": true,
-   "head_peak_allocated_gib": 75.17686128616333,
-   "base_rate": 2180.4268098152065,
+   "head_peak_allocated_gib": 75.15284395217896,
+   "base_rate": 2196.5250697462443,
    "base_repeats": [
-    2178.1350400765878,
-    2183.7482267734517,
-    2180.4268098152065
+    2198.630442781741,
+    2192.829988356885,
+    2196.5250697462443
    ],
-   "base_time_to_first_step_s": 37.99224066734314,
-   "base_time_to_window_s": 49.13855695724487,
-   "base_step1_grad_norm": 1.8828125,
+   "base_time_to_first_step_s": 38.04606914520264,
+   "base_time_to_window_s": 49.16558003425598,
+   "base_step1_grad_norm": 1.8671875,
    "base_step1_grad_norm_range": [
     1.8671875,
-    1.8828125
+    1.875
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2178.1350400765878,
+     "tokens_per_second_per_gpu": 2198.630442781741,
      "peak_mem_allocated_gib": 77.96790647506714,
      "peak_mem_reserved_gib": 78.447265625,
-     "time_to_first_step_s": 37.99224066734314,
-     "time_to_window_s": 49.13855695724487,
+     "time_to_first_step_s": 38.12609553337097,
+     "time_to_window_s": 49.23256039619446,
      "step1_loss": 0.8583764433860779,
-     "loss_mean": 0.8860872785250345,
-     "step1_grad_norm": 1.8828125,
-     "grad_norm_median": 0.55078125,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x6/base-1"
+     "loss_mean": 0.8865737890203794,
+     "step1_grad_norm": 1.875,
+     "grad_norm_median": 0.55859375,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x6/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2183.7482267734517,
+     "tokens_per_second_per_gpu": 2192.829988356885,
      "peak_mem_allocated_gib": 77.96790647506714,
      "peak_mem_reserved_gib": 78.447265625,
-     "time_to_first_step_s": 37.93738603591919,
-     "time_to_window_s": 49.09986853599548,
+     "time_to_first_step_s": 38.04606914520264,
+     "time_to_window_s": 49.16558003425598,
      "step1_loss": 0.8583764433860779,
-     "loss_mean": 0.8850366820891699,
+     "loss_mean": 0.8854438761870066,
      "step1_grad_norm": 1.8671875,
-     "grad_norm_median": 0.546875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x6/base-2"
+     "grad_norm_median": 0.54296875,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x6/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2180.4268098152065,
+     "tokens_per_second_per_gpu": 2196.5250697462443,
      "peak_mem_allocated_gib": 77.96790647506714,
      "peak_mem_reserved_gib": 78.447265625,
-     "time_to_first_step_s": 38.02702498435974,
-     "time_to_window_s": 49.183756828308105,
+     "time_to_first_step_s": 37.93919587135315,
+     "time_to_window_s": 49.02612376213074,
      "step1_loss": 0.8583764433860779,
-     "loss_mean": 0.8852071488897005,
-     "step1_grad_norm": 1.8828125,
-     "grad_norm_median": 0.54296875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x6/base-3"
+     "loss_mean": 0.885888084769249,
+     "step1_grad_norm": 1.8671875,
+     "grad_norm_median": 0.560546875,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x6/base-3"
     }
    ],
-   "head_rate": 4945.192356226564,
+   "head_rate": 5066.966698423621,
    "head_repeats": [
-    4940.010850163893,
-    4949.397378897047,
-    4945.192356226564
+    5066.966698423621,
+    5030.221021797348,
+    5071.6238143826595
    ],
-   "head_time_to_first_step_s": 46.61264777183533,
-   "head_time_to_window_s": 72.08216452598572,
+   "head_time_to_first_step_s": 46.67882466316223,
+   "head_time_to_window_s": 70.57702565193176,
    "head_step1_grad_norm": 1.375,
    "head_step1_grad_norm_range": [
     1.375,
@@ -761,45 +761,45 @@
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4940.010850163893,
-     "peak_mem_allocated_gib": 75.07725191116333,
-     "peak_mem_reserved_gib": 76.712890625,
-     "time_to_first_step_s": 46.61264777183533,
-     "time_to_window_s": 72.06857228279114,
+     "tokens_per_second_per_gpu": 5066.966698423621,
+     "peak_mem_allocated_gib": 75.15284395217896,
+     "peak_mem_reserved_gib": 76.595703125,
+     "time_to_first_step_s": 46.766472578048706,
+     "time_to_window_s": 70.70477652549744,
      "step1_loss": 0.8592956066131592,
-     "loss_mean": 0.8851984714468321,
+     "loss_mean": 0.8854371085762978,
      "step1_grad_norm": 1.375,
-     "grad_norm_median": 0.53515625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x6/head-1"
+     "grad_norm_median": 0.556640625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x6/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4949.397378897047,
-     "peak_mem_allocated_gib": 75.17686128616333,
-     "peak_mem_reserved_gib": 76.849609375,
-     "time_to_first_step_s": 46.647459745407104,
-     "time_to_window_s": 72.08216452598572,
+     "tokens_per_second_per_gpu": 5030.221021797348,
+     "peak_mem_allocated_gib": 75.15284395217896,
+     "peak_mem_reserved_gib": 76.654296875,
+     "time_to_first_step_s": 46.49718618392944,
+     "time_to_window_s": 70.40452432632446,
      "step1_loss": 0.8592956066131592,
-     "loss_mean": 0.8857830688357353,
+     "loss_mean": 0.8850662410259247,
      "step1_grad_norm": 1.375,
-     "grad_norm_median": 0.578125,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x6/head-2"
+     "grad_norm_median": 0.560546875,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x6/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 4945.192356226564,
-     "peak_mem_allocated_gib": 75.07725191116333,
-     "peak_mem_reserved_gib": 76.615234375,
-     "time_to_first_step_s": 46.604642391204834,
-     "time_to_window_s": 72.08253121376038,
+     "tokens_per_second_per_gpu": 5071.6238143826595,
+     "peak_mem_allocated_gib": 75.15284395217896,
+     "peak_mem_reserved_gib": 76.673828125,
+     "time_to_first_step_s": 46.67882466316223,
+     "time_to_window_s": 70.57702565193176,
      "step1_loss": 0.8592956066131592,
-     "loss_mean": 0.8844646116097769,
+     "loss_mean": 0.8847670207420985,
      "step1_grad_norm": 1.375,
-     "grad_norm_median": 0.5390625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/1024x6/head-3"
+     "grad_norm_median": 0.5625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/1024x6/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 2.2679928232242172,
+   "speedup": 2.3068103197242302,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -836,9 +836,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8854437031679683,
-     "head_mean": 0.8851487172974482,
-     "allowed": 0.0044272185158398415,
+     "base_mean": 0.885968583325545,
+     "head_mean": 0.8850901234481069,
+     "allowed": 0.004429842916627725,
      "outside": []
     }
    },
@@ -861,14 +861,14 @@
    "base_peak_allocated_gib": 64.43556642532349,
    "head_fits": true,
    "head_peak_allocated_gib": 75.63600301742554,
-   "base_rate": 1886.6507717759864,
+   "base_rate": 1896.8347818486902,
    "base_repeats": [
-    1886.09105594897,
-    1886.6507717759864,
-    1890.2490128781358
+    1888.985116451926,
+    1896.8347818486902,
+    1903.4392127023168
    ],
-   "base_time_to_first_step_s": 36.254265785217285,
-   "base_time_to_window_s": 40.4921932220459,
+   "base_time_to_first_step_s": 36.631094455718994,
+   "base_time_to_window_s": 40.848575592041016,
    "base_step1_grad_norm": 1.90625,
    "base_step1_grad_norm_range": [
     1.90625,
@@ -876,50 +876,50 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1886.09105594897,
+     "tokens_per_second_per_gpu": 1888.985116451926,
      "peak_mem_allocated_gib": 64.43556642532349,
      "peak_mem_reserved_gib": 65.833984375,
-     "time_to_first_step_s": 36.185181617736816,
-     "time_to_window_s": 40.41743779182434,
+     "time_to_first_step_s": 36.790934324264526,
+     "time_to_window_s": 41.04157257080078,
      "step1_loss": 1.1906427145004272,
-     "loss_mean": 0.8233534432947636,
+     "loss_mean": 0.8232606450716654,
      "step1_grad_norm": 1.90625,
-     "grad_norm_median": 0.94140625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x1/base-1"
+     "grad_norm_median": 0.900390625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 1886.6507717759864,
+     "tokens_per_second_per_gpu": 1896.8347818486902,
      "peak_mem_allocated_gib": 64.43556642532349,
      "peak_mem_reserved_gib": 65.833984375,
-     "time_to_first_step_s": 36.254265785217285,
-     "time_to_window_s": 40.4921932220459,
+     "time_to_first_step_s": 36.631094455718994,
+     "time_to_window_s": 40.848575592041016,
      "step1_loss": 1.1906427145004272,
-     "loss_mean": 0.8233891862134138,
+     "loss_mean": 0.8231106648842493,
      "step1_grad_norm": 1.90625,
-     "grad_norm_median": 0.8515625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x1/base-2"
+     "grad_norm_median": 0.927734375,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 1890.2490128781358,
+     "tokens_per_second_per_gpu": 1903.4392127023168,
      "peak_mem_allocated_gib": 64.43556642532349,
      "peak_mem_reserved_gib": 65.833984375,
-     "time_to_first_step_s": 36.40311145782471,
-     "time_to_window_s": 40.63022065162659,
+     "time_to_first_step_s": 36.51554489135742,
+     "time_to_window_s": 40.721662759780884,
      "step1_loss": 1.1906427145004272,
-     "loss_mean": 0.8235866911709309,
+     "loss_mean": 0.8235165576140085,
      "step1_grad_norm": 1.90625,
-     "grad_norm_median": 0.9296875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x1/base-3"
+     "grad_norm_median": 0.8828125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x1/base-3"
     }
    ],
-   "head_rate": 5147.73888949086,
+   "head_rate": 5198.143891464345,
    "head_repeats": [
-    5140.484133424002,
-    5147.73888949086,
-    5150.4414083387
+    5198.143891464345,
+    5198.33784408997,
+    5196.35343702973
    ],
-   "head_time_to_first_step_s": 45.78667616844177,
-   "head_time_to_window_s": 48.57275366783142,
+   "head_time_to_first_step_s": 45.843931913375854,
+   "head_time_to_window_s": 48.67393970489502,
    "head_step1_grad_norm": 1.9140625,
    "head_step1_grad_norm_range": [
     1.9140625,
@@ -927,45 +927,45 @@
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5140.484133424002,
+     "tokens_per_second_per_gpu": 5198.143891464345,
      "peak_mem_allocated_gib": 75.63600301742554,
-     "peak_mem_reserved_gib": 76.40234375,
-     "time_to_first_step_s": 45.78667616844177,
-     "time_to_window_s": 48.57275366783142,
+     "peak_mem_reserved_gib": 76.48046875,
+     "time_to_first_step_s": 45.91049551963806,
+     "time_to_window_s": 48.69353461265564,
      "step1_loss": 1.191026210784912,
-     "loss_mean": 0.8225782252848148,
+     "loss_mean": 0.8243084078033766,
      "step1_grad_norm": 1.9140625,
-     "grad_norm_median": 0.884765625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x1/head-1"
+     "grad_norm_median": 0.9296875,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 5147.73888949086,
+     "tokens_per_second_per_gpu": 5198.33784408997,
      "peak_mem_allocated_gib": 75.63600301742554,
      "peak_mem_reserved_gib": 76.44140625,
-     "time_to_first_step_s": 45.75762987136841,
-     "time_to_window_s": 48.56496238708496,
+     "time_to_first_step_s": 45.81254458427429,
+     "time_to_window_s": 48.5823929309845,
      "step1_loss": 1.191026210784912,
-     "loss_mean": 0.8226976891358694,
+     "loss_mean": 0.8229732600351175,
      "step1_grad_norm": 1.9140625,
-     "grad_norm_median": 0.90625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x1/head-2"
+     "grad_norm_median": 0.861328125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5150.4414083387,
+     "tokens_per_second_per_gpu": 5196.35343702973,
      "peak_mem_allocated_gib": 75.63600301742554,
-     "peak_mem_reserved_gib": 76.44140625,
-     "time_to_first_step_s": 45.88046169281006,
-     "time_to_window_s": 48.7106773853302,
+     "peak_mem_reserved_gib": 76.51953125,
+     "time_to_first_step_s": 45.843931913375854,
+     "time_to_window_s": 48.67393970489502,
      "step1_loss": 1.191026210784912,
-     "loss_mean": 0.8230158997078737,
+     "loss_mean": 0.8237130418419838,
      "step1_grad_norm": 1.9140625,
-     "grad_norm_median": 0.91015625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x1/head-3"
+     "grad_norm_median": 0.90234375,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x1/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 2.728506497598954,
+   "speedup": 2.7404305009623124,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1002,9 +1002,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.823443106893036,
-     "head_mean": 0.8227639380428527,
-     "allowed": 0.00411721553446518,
+     "base_mean": 0.8232959558566412,
+     "head_mean": 0.8236649032268261,
+     "allowed": 0.004116479779283206,
      "outside": []
     }
    },
@@ -1026,112 +1026,112 @@
    "base_fits": true,
    "base_peak_allocated_gib": 77.96840238571167,
    "head_fits": true,
-   "head_peak_allocated_gib": 75.17735719680786,
-   "base_rate": 2171.6781743011375,
+   "head_peak_allocated_gib": 75.15333986282349,
+   "base_rate": 2178.154086796717,
    "base_repeats": [
-    2169.7266929176053,
-    2171.6781743011375,
-    2171.9673870903216
+    2179.05652071917,
+    2166.918659532195,
+    2178.154086796717
    ],
-   "base_time_to_first_step_s": 37.99151563644409,
-   "base_time_to_window_s": 49.201037645339966,
+   "base_time_to_first_step_s": 38.24180555343628,
+   "base_time_to_window_s": 49.3956081867218,
    "base_step1_grad_norm": 1.90625,
    "base_step1_grad_norm_range": [
-    1.90625,
-    1.90625
+    1.890625,
+    1.9140625
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2169.7266929176053,
+     "tokens_per_second_per_gpu": 2179.05652071917,
      "peak_mem_allocated_gib": 77.96840238571167,
      "peak_mem_reserved_gib": 78.447265625,
-     "time_to_first_step_s": 37.99151563644409,
-     "time_to_window_s": 49.201037645339966,
+     "time_to_first_step_s": 38.18153667449951,
+     "time_to_window_s": 49.36322379112244,
      "step1_loss": 1.0262290239334106,
-     "loss_mean": 0.8711275160312653,
-     "step1_grad_norm": 1.90625,
-     "grad_norm_median": 0.54296875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x3/base-1"
+     "loss_mean": 0.8689192036787668,
+     "step1_grad_norm": 1.890625,
+     "grad_norm_median": 0.556640625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x3/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2171.6781743011375,
+     "tokens_per_second_per_gpu": 2166.918659532195,
      "peak_mem_allocated_gib": 77.96840238571167,
      "peak_mem_reserved_gib": 78.447265625,
-     "time_to_first_step_s": 38.07869052886963,
-     "time_to_window_s": 49.29720330238342,
+     "time_to_first_step_s": 38.27874422073364,
+     "time_to_window_s": 49.460421085357666,
      "step1_loss": 1.0262290239334106,
-     "loss_mean": 0.8685519148906072,
+     "loss_mean": 0.8692512338360151,
      "step1_grad_norm": 1.90625,
-     "grad_norm_median": 0.6328125,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x3/base-2"
+     "grad_norm_median": 0.595703125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x3/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2171.9673870903216,
+     "tokens_per_second_per_gpu": 2178.154086796717,
      "peak_mem_allocated_gib": 77.96840238571167,
      "peak_mem_reserved_gib": 78.447265625,
-     "time_to_first_step_s": 37.875020027160645,
-     "time_to_window_s": 49.09448599815369,
+     "time_to_first_step_s": 38.24180555343628,
+     "time_to_window_s": 49.3956081867218,
      "step1_loss": 1.0262290239334106,
-     "loss_mean": 0.8697454382975897,
-     "step1_grad_norm": 1.90625,
-     "grad_norm_median": 0.55859375,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x3/base-3"
+     "loss_mean": 0.8688510408004125,
+     "step1_grad_norm": 1.9140625,
+     "grad_norm_median": 0.5234375,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x3/base-3"
     }
    ],
-   "head_rate": 4914.26215828373,
+   "head_rate": 4963.225631348919,
    "head_repeats": [
-    4908.845430277163,
-    4914.26215828373,
-    4914.923027422461
+    4500.126790800336,
+    4966.836811782139,
+    4963.225631348919
    ],
-   "head_time_to_first_step_s": 46.59113574028015,
-   "head_time_to_window_s": 72.06233191490173,
+   "head_time_to_first_step_s": 46.8707172870636,
+   "head_time_to_window_s": 70.8411979675293,
    "head_step1_grad_norm": 1.203125,
    "head_step1_grad_norm_range": [
     1.203125,
-    1.203125
+    1.2109375
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4908.845430277163,
-     "peak_mem_allocated_gib": 75.17735719680786,
-     "peak_mem_reserved_gib": 76.71484375,
-     "time_to_first_step_s": 46.81630825996399,
-     "time_to_window_s": 72.30423855781555,
+     "tokens_per_second_per_gpu": 4500.126790800336,
+     "peak_mem_allocated_gib": 75.15333986282349,
+     "peak_mem_reserved_gib": 76.67578125,
+     "time_to_first_step_s": 46.8707172870636,
+     "time_to_window_s": 70.8411979675293,
      "step1_loss": 1.0265913009643555,
-     "loss_mean": 0.8686983411510786,
+     "loss_mean": 0.8692420050501823,
      "step1_grad_norm": 1.203125,
-     "grad_norm_median": 0.546875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x3/head-1"
+     "grad_norm_median": 0.53125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x3/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4914.26215828373,
-     "peak_mem_allocated_gib": 75.17735719680786,
-     "peak_mem_reserved_gib": 76.79296875,
-     "time_to_first_step_s": 46.59113574028015,
-     "time_to_window_s": 72.06233191490173,
+     "tokens_per_second_per_gpu": 4966.836811782139,
+     "peak_mem_allocated_gib": 75.15333986282349,
+     "peak_mem_reserved_gib": 76.67578125,
+     "time_to_first_step_s": 46.695080518722534,
+     "time_to_window_s": 70.6818904876709,
      "step1_loss": 1.0265913009643555,
-     "loss_mean": 0.8690840005874634,
-     "step1_grad_norm": 1.203125,
-     "grad_norm_median": 0.546875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x3/head-2"
+     "loss_mean": 0.8691045890251795,
+     "step1_grad_norm": 1.2109375,
+     "grad_norm_median": 0.533203125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x3/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 4914.923027422461,
-     "peak_mem_allocated_gib": 75.17735719680786,
-     "peak_mem_reserved_gib": 76.75390625,
-     "time_to_first_step_s": 46.50408315658569,
-     "time_to_window_s": 71.99525165557861,
+     "tokens_per_second_per_gpu": 4963.225631348919,
+     "peak_mem_allocated_gib": 75.15333986282349,
+     "peak_mem_reserved_gib": 76.59765625,
+     "time_to_first_step_s": 47.6192946434021,
+     "time_to_window_s": 72.51650881767273,
      "step1_loss": 1.0265913009643555,
-     "loss_mean": 0.8685431033372879,
+     "loss_mean": 0.8686326295137405,
      "step1_grad_norm": 1.203125,
-     "grad_norm_median": 0.513671875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/2048x3/head-3"
+     "grad_norm_median": 0.572265625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/2048x3/head-3"
     }
    ],
-   "noise_margin": 0.01,
+   "noise_margin": 0.011771641695381202,
    "within_noise": false,
-   "speedup": 2.262886930686761,
+   "speedup": 2.2786384404273448,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1168,9 +1168,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8698082897398208,
-     "head_mean": 0.86877514835861,
-     "allowed": 0.0043490414486991045,
+     "base_mean": 0.8690071594383982,
+     "head_mean": 0.8689930745297008,
+     "allowed": 0.004345035797191991,
      "outside": []
     }
    },
@@ -1192,15 +1192,15 @@
    "base_fits": true,
    "base_peak_allocated_gib": 71.2029767036438,
    "head_fits": true,
-   "head_peak_allocated_gib": 75.73904800415039,
-   "base_rate": 2162.201472826972,
+   "head_peak_allocated_gib": 75.60400247573853,
+   "base_rate": 2152.017189844414,
    "base_repeats": [
-    2146.993842431484,
-    2162.201472826972,
-    2167.5252265036074
+    2157.3258452567707,
+    2152.017189844414,
+    2146.652576283226
    ],
-   "base_time_to_first_step_s": 37.29360270500183,
-   "base_time_to_window_s": 44.78636050224304,
+   "base_time_to_first_step_s": 37.35360503196716,
+   "base_time_to_window_s": 44.848928928375244,
    "base_step1_grad_norm": 1.21875,
    "base_step1_grad_norm_range": [
     1.21875,
@@ -1208,50 +1208,50 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 2146.993842431484,
+     "tokens_per_second_per_gpu": 2157.3258452567707,
      "peak_mem_allocated_gib": 71.2029767036438,
      "peak_mem_reserved_gib": 73.525390625,
-     "time_to_first_step_s": 37.16374611854553,
-     "time_to_window_s": 44.68761110305786,
+     "time_to_first_step_s": 37.305927991867065,
+     "time_to_window_s": 44.816179037094116,
      "step1_loss": 1.06813645362854,
-     "loss_mean": 0.8587967157363892,
+     "loss_mean": 0.8588134124875069,
      "step1_grad_norm": 1.21875,
-     "grad_norm_median": 0.681640625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/4096x1/base-1"
+     "grad_norm_median": 0.642578125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/4096x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 2162.201472826972,
+     "tokens_per_second_per_gpu": 2152.017189844414,
      "peak_mem_allocated_gib": 71.2029767036438,
      "peak_mem_reserved_gib": 73.525390625,
-     "time_to_first_step_s": 37.29360270500183,
-     "time_to_window_s": 44.78636050224304,
+     "time_to_first_step_s": 37.35360503196716,
+     "time_to_window_s": 44.848928928375244,
      "step1_loss": 1.06813645362854,
-     "loss_mean": 0.8588274717330933,
+     "loss_mean": 0.8590735445419947,
      "step1_grad_norm": 1.21875,
-     "grad_norm_median": 0.630859375,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/4096x1/base-2"
+     "grad_norm_median": 0.619140625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/4096x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 2167.5252265036074,
+     "tokens_per_second_per_gpu": 2146.652576283226,
      "peak_mem_allocated_gib": 71.2029767036438,
      "peak_mem_reserved_gib": 73.525390625,
-     "time_to_first_step_s": 37.29733681678772,
-     "time_to_window_s": 44.78851103782654,
+     "time_to_first_step_s": 37.38548016548157,
+     "time_to_window_s": 44.89929485321045,
      "step1_loss": 1.06813645362854,
-     "loss_mean": 0.8592635095119476,
+     "loss_mean": 0.8597082098325094,
      "step1_grad_norm": 1.21875,
-     "grad_norm_median": 0.6015625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/4096x1/base-3"
+     "grad_norm_median": 0.638671875,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/4096x1/base-3"
     }
    ],
-   "head_rate": 4858.3797828847,
+   "head_rate": 4884.535630597172,
    "head_repeats": [
-    4806.59374225728,
-    4858.3797828847,
-    4861.145701589524
+    4884.535630597172,
+    4759.42609003611,
+    5024.39868887663
    ],
-   "head_time_to_first_step_s": 46.17338967323303,
-   "head_time_to_window_s": 64.02974891662598,
+   "head_time_to_first_step_s": 46.29136848449707,
+   "head_time_to_window_s": 62.34585690498352,
    "head_step1_grad_norm": 1.2109375,
    "head_step1_grad_norm_range": [
     1.2109375,
@@ -1259,45 +1259,45 @@
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4806.59374225728,
-     "peak_mem_allocated_gib": 75.28137588500977,
-     "peak_mem_reserved_gib": 76.26953125,
-     "time_to_first_step_s": 46.07257533073425,
-     "time_to_window_s": 63.953216552734375,
+     "tokens_per_second_per_gpu": 4884.535630597172,
+     "peak_mem_allocated_gib": 75.52991247177124,
+     "peak_mem_reserved_gib": 76.71875,
+     "time_to_first_step_s": 46.406489610672,
+     "time_to_window_s": 53.688271284103394,
      "step1_loss": 1.0679807662963867,
-     "loss_mean": 0.8579364468653997,
+     "loss_mean": 0.8584985285997391,
      "step1_grad_norm": 1.2109375,
-     "grad_norm_median": 0.630859375,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/4096x1/head-1"
+     "grad_norm_median": 0.67578125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/4096x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4858.3797828847,
-     "peak_mem_allocated_gib": 75.73904800415039,
-     "peak_mem_reserved_gib": 76.58203125,
-     "time_to_first_step_s": 46.25534701347351,
-     "time_to_window_s": 64.16532325744629,
+     "tokens_per_second_per_gpu": 4759.42609003611,
+     "peak_mem_allocated_gib": 75.60400247573853,
+     "peak_mem_reserved_gib": 76.6015625,
+     "time_to_first_step_s": 46.29136848449707,
+     "time_to_window_s": 62.59821343421936,
      "step1_loss": 1.0679807662963867,
-     "loss_mean": 0.8584805155793825,
-     "step1_grad_norm": 1.2109375,
-     "grad_norm_median": 0.630859375,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/4096x1/head-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 4861.145701589524,
-     "peak_mem_allocated_gib": 75.73904180526733,
-     "peak_mem_reserved_gib": 76.89453125,
-     "time_to_first_step_s": 46.17338967323303,
-     "time_to_window_s": 64.02974891662598,
-     "step1_loss": 1.0679807662963867,
-     "loss_mean": 0.8587694987654686,
+     "loss_mean": 0.858167921503385,
      "step1_grad_norm": 1.2109375,
      "grad_norm_median": 0.666015625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/4096x1/head-3"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/4096x1/head-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 5024.39868887663,
+     "peak_mem_allocated_gib": 75.49412488937378,
+     "peak_mem_reserved_gib": 76.3671875,
+     "time_to_first_step_s": 46.089871406555176,
+     "time_to_window_s": 62.34585690498352,
+     "step1_loss": 1.0679807662963867,
+     "loss_mean": 0.858333595097065,
+     "step1_grad_norm": 1.2109375,
+     "grad_norm_median": 0.61328125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/4096x1/head-3"
     }
    ],
-   "noise_margin": 0.01899118498451442,
+   "noise_margin": 0.056212450536785426,
    "within_noise": false,
-   "speedup": 2.246959797198088,
+   "speedup": 2.2697474972076375,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1334,9 +1334,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8589625656604767,
-     "head_mean": 0.8583954870700836,
-     "allowed": 0.0042948128283023836,
+     "base_mean": 0.8591983889540037,
+     "head_mean": 0.858333348400063,
+     "allowed": 0.004295991944770018,
      "outside": []
     }
    },
@@ -1358,15 +1358,15 @@
    "base_fits": false,
    "base_peak_allocated_gib": null,
    "head_fits": true,
-   "head_peak_allocated_gib": 75.49601650238037,
-   "head_rate": 4446.322814292742,
+   "head_peak_allocated_gib": 75.39086723327637,
+   "head_rate": 4352.365779730408,
    "head_repeats": [
-    4439.811670645072,
-    4450.586342946158,
-    4446.322814292742
+    4352.365779730408,
+    4333.968120374473,
+    4381.162787487151
    ],
-   "head_time_to_first_step_s": 47.236199140548706,
-   "head_time_to_window_s": 84.9432909488678,
+   "head_time_to_first_step_s": 47.31367373466492,
+   "head_time_to_window_s": 82.30853152275085,
    "head_step1_grad_norm": 0.96484375,
    "head_step1_grad_norm_range": [
     0.96484375,
@@ -1374,40 +1374,40 @@
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4439.811670645072,
-     "peak_mem_allocated_gib": 75.49601650238037,
-     "peak_mem_reserved_gib": 77.40234375,
-     "time_to_first_step_s": 49.0663640499115,
-     "time_to_window_s": 87.38546466827393,
+     "tokens_per_second_per_gpu": 4352.365779730408,
+     "peak_mem_allocated_gib": 74.97803258895874,
+     "peak_mem_reserved_gib": 77.01171875,
+     "time_to_first_step_s": 49.40165305137634,
+     "time_to_window_s": 86.21672415733337,
      "step1_loss": 1.00523841381073,
-     "loss_mean": 0.8722883015871048,
+     "loss_mean": 0.873132606347402,
      "step1_grad_norm": 0.96484375,
-     "grad_norm_median": 0.4560546875,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/8192x1/head-1"
+     "grad_norm_median": 0.4697265625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/8192x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4450.586342946158,
-     "peak_mem_allocated_gib": 75.49601650238037,
-     "peak_mem_reserved_gib": 77.75390625,
-     "time_to_first_step_s": 47.22431039810181,
-     "time_to_window_s": 84.90112614631653,
+     "tokens_per_second_per_gpu": 4333.968120374473,
+     "peak_mem_allocated_gib": 74.97803258895874,
+     "peak_mem_reserved_gib": 77.01171875,
+     "time_to_first_step_s": 47.30749440193176,
+     "time_to_window_s": 82.30853152275085,
      "step1_loss": 1.00523841381073,
-     "loss_mean": 0.8720669075846672,
+     "loss_mean": 0.872247522075971,
      "step1_grad_norm": 0.96484375,
-     "grad_norm_median": 0.4609375,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/8192x1/head-2"
+     "grad_norm_median": 0.44140625,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/8192x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 4446.322814292742,
-     "peak_mem_allocated_gib": 75.49601650238037,
-     "peak_mem_reserved_gib": 77.75390625,
-     "time_to_first_step_s": 47.236199140548706,
-     "time_to_window_s": 84.9432909488678,
+     "tokens_per_second_per_gpu": 4381.162787487151,
+     "peak_mem_allocated_gib": 75.39086723327637,
+     "peak_mem_reserved_gib": 77.32421875,
+     "time_to_first_step_s": 47.31367373466492,
+     "time_to_window_s": 82.15602278709412,
      "step1_loss": 1.00523841381073,
-     "loss_mean": 0.8729338149229685,
+     "loss_mean": 0.872801440457503,
      "step1_grad_norm": 0.96484375,
-     "grad_norm_median": 0.470703125,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/8192x1/head-3"
+     "grad_norm_median": 0.46484375,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/8192x1/head-3"
     }
    ]
   },
@@ -1419,14 +1419,14 @@
    "base_peak_allocated_gib": null,
    "head_fits": true,
    "head_peak_allocated_gib": 75.78055334091187,
-   "head_rate": 3674.7133582707147,
+   "head_rate": 3653.087275407136,
    "head_repeats": [
-    3681.6591242030977,
-    3674.7133582707147,
-    3645.617377040024
+    3655.966111857899,
+    3645.8825822728563,
+    3653.087275407136
    ],
-   "head_time_to_first_step_s": 49.710166692733765,
-   "head_time_to_window_s": 68.25778126716614,
+   "head_time_to_first_step_s": 49.80996036529541,
+   "head_time_to_window_s": 68.36887979507446,
    "head_step1_grad_norm": 0.984375,
    "head_step1_grad_norm_range": [
     0.984375,
@@ -1434,40 +1434,40 @@
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 3681.6591242030977,
+     "tokens_per_second_per_gpu": 3655.966111857899,
      "peak_mem_allocated_gib": 75.78055334091187,
-     "peak_mem_reserved_gib": 76.328125,
-     "time_to_first_step_s": 49.710166692733765,
-     "time_to_window_s": 68.25778126716614,
+     "peak_mem_reserved_gib": 76.25,
+     "time_to_first_step_s": 49.73547291755676,
+     "time_to_window_s": 68.29361367225647,
      "step1_loss": 0.8827184438705444,
-     "loss_mean": 0.8857564578453699,
-     "step1_grad_norm": 0.984375,
-     "grad_norm_median": 0.3486328125,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/16384x1/head-1"
-    },
-    {
-     "tokens_per_second_per_gpu": 3674.7133582707147,
-     "peak_mem_allocated_gib": 75.78055334091187,
-     "peak_mem_reserved_gib": 76.328125,
-     "time_to_first_step_s": 49.83751130104065,
-     "time_to_window_s": 68.39595222473145,
-     "step1_loss": 0.8827184438705444,
-     "loss_mean": 0.8860184848308563,
-     "step1_grad_norm": 0.984375,
-     "grad_norm_median": 0.353515625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/16384x1/head-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 3645.617377040024,
-     "peak_mem_allocated_gib": 75.78055334091187,
-     "peak_mem_reserved_gib": 76.4453125,
-     "time_to_first_step_s": 49.61441969871521,
-     "time_to_window_s": 68.23030376434326,
-     "step1_loss": 0.8827184438705444,
-     "loss_mean": 0.8857910186052322,
+     "loss_mean": 0.887658583621184,
      "step1_grad_norm": 0.984375,
      "grad_norm_median": 0.3515625,
-     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131606-42553105/16384x1/head-3"
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/16384x1/head-1"
+    },
+    {
+     "tokens_per_second_per_gpu": 3645.8825822728563,
+     "peak_mem_allocated_gib": 75.78055334091187,
+     "peak_mem_reserved_gib": 76.326171875,
+     "time_to_first_step_s": 49.92818593978882,
+     "time_to_window_s": 68.54929614067078,
+     "step1_loss": 0.8827184438705444,
+     "loss_mean": 0.888062042494615,
+     "step1_grad_norm": 0.984375,
+     "grad_norm_median": 0.345703125,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/16384x1/head-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 3653.087275407136,
+     "peak_mem_allocated_gib": 75.78055334091187,
+     "peak_mem_reserved_gib": 76.306640625,
+     "time_to_first_step_s": 49.80996036529541,
+     "time_to_window_s": 68.36887979507446,
+     "step1_loss": 0.8827184438705444,
+     "loss_mean": 0.8860247482856115,
+     "step1_grad_norm": 0.984375,
+     "grad_norm_median": 0.3623046875,
+     "dir": "/opt/dlami/nvme/halo/reference/results/final-12131954-87997f7c/16384x1/head-3"
     }
    ]
   },
@@ -1482,7 +1482,7 @@
   }
  ],
  "verdict": {
-  "gain": 2.6795328393860633,
+  "gain": 2.7061365877613075,
   "points_measured": 5,
   "points_outside_noise": 5,
   "points_fit_on_head_only": [
@@ -1492,7 +1492,7 @@
   "failed": [],
   "pass": true
  },
- "wall_seconds": 5261.4,
- "launch_seconds": 5151.1,
+ "wall_seconds": 5235.8,
+ "launch_seconds": 5125.3,
  "launches": 65
 }
