@@ -7,6 +7,7 @@ budget, keys and stand-down, and the frozen weights it holds on the host from a 
 
 import contextlib
 import copy
+import gc
 import os
 import types
 import weakref
@@ -312,6 +313,36 @@ def test_a_layer_mixing_rebuilt_and_torch_masks_runs_eagerly() -> None:
     _same_run(_eager(mixed, steps), graphed)
 
 
+def test_a_layer_with_a_backward_hook_runs_eagerly(model) -> None:
+    """A full backward hook on a layer reads the gradient of its output once the layer's backward ran, where a replay
+    writes the input's gradient over it, so that layer runs eagerly while the others replay; the hook reads the eager
+    run's gradients and the steps match the eager ones bit for bit."""
+    steps = _batches(CAPTURE_STEP + 2)
+
+    def run(train_model, graphs: bool) -> tuple[tuple, list[int], list[torch.Tensor]]:
+        seen, counts = [], []
+        hook = _layers(train_model)[1].register_full_backward_hook(lambda m, gi, go: seen.append(go[0].clone()))
+        try:
+            if graphs:
+                done, counts = _captured_per_step(train_model, steps)
+            else:
+                with mock.patch.dict(os.environ, {"HALO_RECOMPUTE_STASH": "0"}):
+                    done = _train(train_model, steps, graphs=False)
+        finally:
+            hook.remove()
+        return done, counts, seen
+
+    eager, _, eager_seen = run(copy.deepcopy(model), graphs=False)
+    graphed, counts, seen = run(copy.deepcopy(model), graphs=True)
+    assert counts == [0] * CAPTURE_STEP + [LAYERS - 1] * 2, counts
+    _same_run(eager, graphed)
+    assert len(seen) == len(eager_seen) == len(steps), (len(seen), len(eager_seen))
+    differ = [
+        step for step, (got, want) in enumerate(zip(seen, eager_seen, strict=True)) if not torch.equal(got, want)
+    ]
+    assert not differ, f"the hook read another gradient of the layer's output at steps {differ}"
+
+
 def test_another_step_restarts_the_count(model) -> None:
     """A step of another length between two alike breaks the run of steps a capture waits for."""
     lengths = [LENGTH, LENGTH, LENGTH + 32] + [LENGTH] * (CAPTURE_STEP + 1)
@@ -527,17 +558,25 @@ def test_two_forwards_before_one_backward(model) -> None:
     _same_run(eager, stashed)
 
 
-def _copies_per_step(model, steps, **train) -> tuple[tuple, list[tuple[int, int]]]:
-    """The run, and each step's copies of the hidden states and of their gradient into the graphs' buffers, which a
-    buffer already holding the tensor skips."""
+def _copies_per_step(model, steps, **train) -> tuple[tuple, list[tuple[int, int]], list[bool]]:
+    """The run, each step's copies of the hidden states and of their gradient into the graphs' buffers, which a buffer
+    already holding the tensor skips, and whether each backward replay handed out the input's gradient in the memory of
+    the buffer its graph wrote it to."""
     width = TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"]
     copied = []
     copy_from = layer_graphs._Buffer.copy_from
+    replay_backward = layer_graphs._LayerGraphs.replay_backward
+    in_place = []
 
     def counted(buffer, source):
         if buffer.tensor.shape[-1] == width and not buffer.holds(source):
             copied.append(buffer)
         return copy_from(buffer, source)
+
+    def handed(graphs, grad_output):
+        input_grad, param_grads = replay_backward(graphs, grad_output)
+        in_place.append(input_grad.data_ptr() == graphs.grad.tensor.data_ptr())
+        return input_grad, param_grads
 
     totals = [(0, 0)]
 
@@ -546,24 +585,30 @@ def _copies_per_step(model, steps, **train) -> tuple[tuple, list[tuple[int, int]
         grads = sum(any(buffer is g for g in grad) for buffer in copied)
         totals.append((len(copied) - grads, grads))
 
-    with mock.patch.object(layer_graphs._Buffer, "copy_from", counted):
+    with (
+        mock.patch.object(layer_graphs._Buffer, "copy_from", counted),
+        mock.patch.object(layer_graphs._LayerGraphs, "replay_backward", handed),
+    ):
         run = _train(model, steps, graphs=True, watch=watch, **train)
-    return run, [(h - ph, g - pg) for (ph, pg), (h, g) in zip(totals, totals[1:], strict=False)]
+    return run, [(h - ph, g - pg) for (ph, pg), (h, g) in zip(totals, totals[1:], strict=False)], in_place
 
 
 def test_each_replay_reads_the_last_ones_result_in_place(model) -> None:
     """A replayed layer reads the hidden states the previous layer's forward replay wrote, and the gradient the next
     layer's backward replay wrote, where they lie: a step of layers that keep their activations copies in the first
-    layer's input and the last layer's incoming gradient alone. A layer that recomputes copies its input in again for its
+    layer's input and the last layer's incoming gradient alone, and every backward replay hands out its input's
+    gradient in the buffer its graph wrote, copying none out. A layer that recomputes copies its input in again for its
     backward, as the next layer's forward wrote the shared buffer it reads, but the last one; bit for bit either way."""
     steps = _batches(CAPTURE_STEP + 3)
     eager = _eager(model, steps)
-    kept, counts = _copies_per_step(copy.deepcopy(model), steps)
+    kept, counts, in_place = _copies_per_step(copy.deepcopy(model), steps)
     assert _kept(kept[2]) == LAYERS and counts[CAPTURE_STEP + 1 :] == [(1, 1)] * 2, counts
+    assert len(in_place) == 3 * LAYERS and all(in_place), in_place
     _same_run(eager, kept)
     with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": "0"}):
-        recomputed, counts = _copies_per_step(copy.deepcopy(model), steps)
+        recomputed, counts, in_place = _copies_per_step(copy.deepcopy(model), steps)
     assert _kept(recomputed[2]) == 0 and counts[CAPTURE_STEP + 1 :] == [(LAYERS, 1)] * 2, counts
+    assert len(in_place) == 3 * LAYERS and all(in_place), in_place
     _same_run(eager, recomputed)
 
 
@@ -1101,6 +1146,9 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool
                 return
             budget = recompute_stash._budget
             away = budget.host.away if budget.host is not None else 0
+            # Cyclic garbage of earlier checks, a deep-copied model's say, holds device memory until a collection
+            # frees it, which would otherwise land between one run's reading and another's.
+            gc.collect()
             memory[host_weights, codec] = (torch.cuda.memory_allocated(), budget.held, away)
             for index, layer in enumerate(layers):
                 held = _held(layer)
@@ -1418,6 +1466,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "another_step_restarts_the_count", lambda: test_another_step_restarts_the_count(model))
     record_check(checks, "mixed_masks_run_eagerly", test_a_layer_mixing_rebuilt_and_torch_masks_runs_eagerly)
+    record_check(checks, "backward_hook_runs_eagerly", lambda: test_a_layer_with_a_backward_hook_runs_eagerly(model))
     record_check(
         checks, "rebuilds_as_captured", lambda: test_each_backward_rebuilds_its_activations_as_the_capture_chose(model)
     )

@@ -155,6 +155,13 @@ class _Buffer:
             self.tensor.copy_(source)
             self.hold(source)
 
+    def hand_out(self) -> torch.Tensor:
+        """The buffer's memory as a tensor of its own, noted as held: for a reader done with it before a graph writes
+        the buffer again."""
+        alias = self.tensor.detach()
+        self.hold(alias)
+        return alias
+
 
 class _Session:
     """Process-wide: the graphs' pool and capture stream, the buffers the layers share, the calls of the optimizer step
@@ -538,17 +545,16 @@ class _LayerGraphs:
         return self.owner is token and max(self.session.replayed_at[: self.index], default=0) < self.written
 
     def replay_backward(self, grad_output: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
-        """The input's gradient and each parameter's, copied out of the shared buffers; the parameters' views of one
-        flat copy, which the gradient accumulation keeps as they are. The buffer the input's gradient came from holds
-        it for the backward it goes to next."""
+        """The input's gradient in the shared buffer the backward graph wrote it to, and each parameter's, copied out:
+        the parameters' views of one flat copy, which the gradient accumulation keeps as they are. The backward the
+        input's gradient goes to next reads it in place, before its own graph writes that buffer; a gradient that
+        reaches it as another tensor, such as a sum with another path's or a hook's, is copied in."""
         self.grad.copy_from(grad_output)
         self.backward_graph.replay()
         self.session.tick(self.index)
         self.owner = None
         views = _unflatten_dense_tensors(self.param_grads.clone(), self.params)
-        input_grad = self.grad.tensor.clone()
-        self.grad.hold(input_grad)
-        return input_grad, [v if has else None for v, has in zip(views, self.has_grad, strict=True)]
+        return self.grad.hand_out(), [v if has else None for v, has in zip(views, self.has_grad, strict=True)]
 
     def _replay_drawing(self, graph: torch.cuda.CUDAGraph, drawn: int) -> None:
         """Replay ``graph`` from the generator's state, advancing it past the graph's draws as their eager calls do."""
@@ -612,13 +618,15 @@ class _ReplayedLayer(torch.autograd.Function):
 
 
 def _graph_call(layer, hidden_states, args, kwargs, graph_key) -> tuple[Hashable, list] | None:
-    """The call's key and argument tensors where it can replay graphs: a training layer under a non-reentrant checkpoint
-    on the device, in a one-rank run outside torch.compile, under gradients, on a contiguous CUDA tensor, which the
-    family's key accepts. A multi-rank run shards or exchanges inside its layers (FSDP2's unshard, EP, TP), which a
-    replay would skip."""
+    """The call's key and argument tensors where it can replay graphs: a training layer with no backward hook of its own
+    under a non-reentrant checkpoint on the device, in a one-rank run outside torch.compile, under gradients, on a
+    contiguous CUDA tensor, which the family's key accepts. A multi-rank run shards or exchanges inside its layers
+    (FSDP2's unshard, EP, TP), which a replay would skip. A backward hook on the layer may read the gradient of its
+    output once the backward ran, and the replay writes the input's gradient over it, in the buffer the two share."""
     if not (
         layer.training
         and getattr(layer, "gradient_checkpointing", False)
+        and not (layer._backward_hooks or layer._backward_pre_hooks)
         and torch.is_grad_enabled()
         and type(hidden_states) is torch.Tensor
         and hidden_states.is_cuda
