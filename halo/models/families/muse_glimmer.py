@@ -512,14 +512,21 @@ def _stash_modules(layer: nn.Module, x: torch.Tensor, position_embeddings, kwarg
 
 
 def _stash_sizes(modules: list[nn.Module], x: torch.Tensor) -> tuple[int, ...]:
-    """Bytes of the outputs of ``modules`` on ``x``, the first with the low-rank activations of the LoRA ones, which a
-    stashing call keeps whatever else it stashes: they spare its recompute the dropout and the A product of each."""
+    """Bytes of the outputs of ``modules`` on ``x``, the first with the low-rank activations of the LoRA ones and the
+    last norm's reciprocal standard deviations, which a stashing call keeps whatever else it stashes: they spare its
+    recompute the dropout and the A product of each, and the last norm."""
     rows = x.numel() // x.shape[-1]
     sizes = [rows * module.out_features * x.element_size() for module in modules]
     if sizes:
         ranks = (module.r[module.active_adapters[0]] for module in modules if type(module) is lora_layer.Linear)
-        sizes[0] += sum(rows * rank * x.element_size() for rank in ranks)
+        sizes[0] += sum(rows * rank * x.element_size() for rank in ranks) + _rstd_bytes(rows)
     return tuple(sizes)
+
+
+def _rstd_bytes(rows: int) -> int:
+    """Bytes of the stashed reciprocal standard deviations of ``rows`` rows: whole 512-byte blocks of the caching
+    allocator, so the stash's bytes are the memory it holds."""
+    return -(-rows * torch.float32.itemsize // 512) * 512
 
 
 def _frozen_weights(layer: nn.Module) -> list[torch.Tensor]:
@@ -638,8 +645,8 @@ def _decoder_layer_forward(
     if not known and cache is None:
         count = plan_stash(self, layer_input, _stash_sizes(modules, normed), _frozen_weights(self))
     # The stash holds the outputs, the MLP's three projections before the attention's five, then the low-rank
-    # activations of every LoRA projection among the modules.
-    outputs, stashed_low_ranks = (known[:-1], known[-1]) if known else ((), None)
+    # activations of every LoRA projection among the modules and the last norm's reciprocal standard deviations.
+    outputs, stashed_low_ranks, stashed_rstd = (known[:-2], known[-2], known[-1]) if known else ((), None, None)
     low_ranks = _LowRanks(modules, stashed_low_ranks, record=count > 0)
     mlp_projections = _Projections(outputs[:3], min(count, 3), low_ranks)
     attention_projections = _Projections(outputs[3:], max(count - 3, 0), low_ranks)
@@ -665,11 +672,27 @@ def _decoder_layer_forward(
         _mlp_folded_input(self.mlp, hidden_states),
     )
     mlp_output = _mlp_parts(self.mlp, normed, mlp_projections) if known or count else self.mlp(normed)
+    rows = normed.numel() // normed.shape[-1]
+    rstd = None
     if count:
         kept = (*mlp_projections.kept, *attention_projections.kept)
-        stash_output(self, layer_input, (*kept, low_ranks.buffer(normed)))
+        # Its first rows written by the last norm below, after the stash took the buffer.
+        buffer = torch.empty(_rstd_bytes(rows) // torch.float32.itemsize, device=normed.device, dtype=torch.float32)
+        stash_output(self, layer_input, (*kept, low_ranks.buffer(normed), buffer))
+        rstd = buffer[:rows]
     low_ranks.verify_taken()
-    return sandwich_residual(mlp_output, hidden_states, post_feedforward.weight, post_feedforward.eps)
+    if stashed_rstd is not None:
+        # The recompute's backward reads the norm's input, the down output stashed beside these, and never the sum:
+        # the layer's next call holds that as its input.
+        return sandwich_residual(
+            mlp_output,
+            hidden_states,
+            post_feedforward.weight,
+            post_feedforward.eps,
+            rstd=stashed_rstd[:rows],
+            sum_unread=True,
+        )
+    return sandwich_residual(mlp_output, hidden_states, post_feedforward.weight, post_feedforward.eps, rstd=rstd)
 
 
 def _attention_parts(

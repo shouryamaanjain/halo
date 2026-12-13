@@ -163,6 +163,8 @@ class _SandwichNorm(torch.autograd.Function):
         next_eps: float,
         into: torch.Tensor | None,
         passes_input: bool,
+        rstd: torch.Tensor | None,
+        sum_unread: bool,
     ):
         hidden = weight.numel()
         if residual is not None and (residual.shape != x.shape or residual.dtype != x.dtype):
@@ -171,7 +173,18 @@ class _SandwichNorm(torch.autograd.Function):
                 f"{tuple(x.shape)} input; the kernel takes one shape and dtype for both."
             )
         rows = _rows(x, hidden)
-        rstd = torch.empty(rows.shape[0], device=x.device, dtype=torch.float32)
+        if rstd is None:
+            rstd = torch.empty(rows.shape[0], device=x.device, dtype=torch.float32)
+        elif (
+            rstd.shape != (rows.shape[0],)
+            or rstd.dtype != torch.float32
+            or rstd.device != x.device
+            or not rstd.is_contiguous()
+        ):
+            raise ValueError(
+                f"sandwich_residual takes the norm's reciprocal standard deviations as {rows.shape[0]} contiguous "
+                f"float32 values on {x.device}, not a {rstd.dtype} {tuple(rstd.shape)} tensor on {rstd.device}."
+            )
         has_residual, has_next = residual is not None, next_weight is not None
         # The output returned last, the next norm's or with none the sum's, goes into ``into`` where given.
         if into is not None:
@@ -179,25 +192,26 @@ class _SandwichNorm(torch.autograd.Function):
         returned = into.view(-1, hidden) if into is not None else torch.empty_like(rows)
         out, next_out = (torch.empty_like(rows), returned) if has_next else (returned, returned)
         next_rstd = torch.empty_like(rstd) if has_next else rstd
-        launch(
-            _sandwich_fwd_kernel,
-            (rows.shape[0],),
-            rows,
-            _rows(residual, hidden) if has_residual else rows,
-            weight,
-            next_weight if has_next else weight,
-            out,
-            next_out,
-            rstd,
-            next_rstd,
-            hidden,
-            returned.stride(0),
-            eps,
-            next_eps,
-            HAS_RESIDUAL=has_residual,
-            HAS_NEXT=has_next,
-            **_launch(hidden),
-        )
+        if not sum_unread:
+            launch(
+                _sandwich_fwd_kernel,
+                (rows.shape[0],),
+                rows,
+                _rows(residual, hidden) if has_residual else rows,
+                weight,
+                next_weight if has_next else weight,
+                out,
+                next_out,
+                rstd,
+                next_rstd,
+                hidden,
+                returned.stride(0),
+                eps,
+                next_eps,
+                HAS_RESIDUAL=has_residual,
+                HAS_NEXT=has_next,
+                **_launch(hidden),
+            )
         ctx.has_residual, ctx.has_next, ctx.passes_input = has_residual, has_next, passes_input
         ctx.save_for_backward(rows, out if has_next else None, rstd, next_rstd)
         # Frozen: held as they are, past the saved-tensor hooks.
@@ -246,7 +260,8 @@ class _SandwichNorm(torch.autograd.Function):
             **_launch(hidden),
         )
         shape = grad_out.shape
-        return dx.view(shape), dsum.view(shape) if ctx.has_residual else None, None, None, None, None, None, None
+        unused = (None,) * 8
+        return dx.view(shape), dsum.view(shape) if ctx.has_residual else None, *unused
 
 
 def _check_into(into: torch.Tensor, x: torch.Tensor) -> None:
@@ -273,7 +288,7 @@ def sandwich_norm(
     out. With ``passes_input``, the pair ``(normed, x)``, ``x`` as a view of it: a later use of that view sends its
     gradient to the norm's backward, which sums it into the input's gradient in its kernel, where autograd would add
     the two in a kernel of its own."""
-    return _SandwichNorm.apply(x, None, weight, eps, None, 0.0, into, passes_input)
+    return _SandwichNorm.apply(x, None, weight, eps, None, 0.0, into, passes_input, None, False)
 
 
 def sandwich_residual(
@@ -284,15 +299,26 @@ def sandwich_residual(
     next_weight: torch.Tensor | None = None,
     next_eps: float = 0.0,
     next_into: torch.Tensor | None = None,
+    *,
+    rstd: torch.Tensor | None = None,
+    sum_unread: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """``residual + norm(x)``, and with ``next_weight`` also ``next_norm`` of that sum, as the pair ``(sum, normed)``:
     written into ``next_into`` where given, a view of ``x``'s shape whose rows may sit apart in a wider buffer, which the
-    backward then takes the gradient of as laid out."""
+    backward then takes the gradient of as laid out. The norm's reciprocal standard deviations, one float32 a row, go
+    into ``rstd`` where given. With ``sum_unread`` they are the ones a call on the same ``x`` wrote there, as a
+    recompute takes them from its forward, and no kernel runs: the backward reads them and ``x``, and the sum comes
+    back unwritten, for a caller that reads only its gradient."""
     if next_into is not None and next_weight is None:
         raise ValueError(
             "sandwich_residual writes into a given buffer only the next norm's output, given next_weight."
         )
-    return _SandwichNorm.apply(x, residual, weight, eps, next_weight, next_eps, next_into, False)
+    if sum_unread and (rstd is None or next_weight is not None):
+        raise ValueError(
+            "sandwich_residual leaves the sum unwritten only given the norm's reciprocal standard deviations and no "
+            "next norm, whose backward reads the sum."
+        )
+    return _SandwichNorm.apply(x, residual, weight, eps, next_weight, next_eps, next_into, False, rstd, sum_unread)
 
 
 def warm_sandwich_norm_kernels(

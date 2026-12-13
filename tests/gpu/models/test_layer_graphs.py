@@ -18,7 +18,7 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.kernels import lora_linear, projection_gemm, weight_codec
+from halo.kernels import lora_linear, projection_gemm, sandwich_norm, weight_codec
 from halo.kernels.projection_gemm import QuackTile
 from halo.models import layer_graphs, recompute_stash
 from halo.models.attention.fa3_varlen import install_flash_attention_3_direct_varlen
@@ -42,8 +42,9 @@ DELAY_BYTES = 256 * 2**20
 HEAD_DIM = 64
 RANK = 8
 # A layer's stashed outputs at LENGTH tokens in the stash's order: the MLP's down, gate and up projections, then the
-# attention's q, k, v, gate and o, the first stashed with the low-rank activations of the seven LoRA projections.
-_LOW_RANK_BYTES = 7 * LENGTH * RANK * torch.bfloat16.itemsize
+# attention's q, k, v, gate and o, the first stashed with the low-rank activations of the seven LoRA projections and
+# the last norm's reciprocal standard deviations.
+_LOW_RANK_BYTES = 7 * LENGTH * RANK * torch.bfloat16.itemsize + family._rstd_bytes(LENGTH)
 _WIDTHS = (
     TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
     TINY_MUSE_GLIMMER_TEXT_CONFIG["intermediate_size"],
@@ -406,18 +407,19 @@ def test_each_capture_recomputes_around_the_outputs_it_stashed(model) -> None:
         graphed = _train(copy.deepcopy(model), steps, graphs=True, watch=watch)
     counts = [graphs.stashed_count for graphs in _graphs_of(graphed[2])]
     assert counts == [1 + index % len(STASH_SIZES) for index in range(LAYERS)], counts
-    # The low-rank activations close each stash, in the first output's bytes.
-    assert [len(graphs.stashed) for graphs in _graphs_of(graphed[2])] == [count + 1 for count in counts]
+    # The low-rank activations and the last norm's reciprocal standard deviations close each stash, in the first
+    # output's bytes.
+    assert [len(graphs.stashed) for graphs in _graphs_of(graphed[2])] == [count + 2 for count in counts]
     want = sum(sum(STASH_SIZES[:count]) for count in counts)
     assert live[CAPTURE_STEP] == want, f"the captures hold {live[CAPTURE_STEP]} bytes in their pool, not {want}"
     _same_run(_eager(model, steps), graphed)
 
 
 def _stand_in_capture(keeps: bool, count: int) -> types.SimpleNamespace:
-    """A captured layer as the session's policies read it, its stash of ``count`` outputs closed by another tensor, as
-    the family's low-rank activations close it."""
+    """A captured layer as the session's policies read it, its stash of ``count`` outputs closed by two other tensors,
+    as the family's low-rank activations and last norm's reciprocal standard deviations close it."""
     layer = types.SimpleNamespace()
-    graphs = types.SimpleNamespace(keeps=keeps, stashes=count > 0, stashed=(0,) * (count + 1), stashed_count=count)
+    graphs = types.SimpleNamespace(keeps=keeps, stashes=count > 0, stashed=(0,) * (count + 2), stashed_count=count)
     layer.__dict__[layer_graphs._GRAPHS_ATTR] = graphs
     return layer
 
@@ -890,6 +892,27 @@ def test_the_eager_stash_skips_the_stashed_projections(model) -> None:
         plain, counts = _stashed_per_step(copy.deepcopy(model), steps)
     assert counts == [0] * len(steps), counts
     _same_run(eager, plain)
+
+
+def test_a_stashing_recompute_launches_no_last_norm(model) -> None:
+    """From the fourth step each layer's recompute takes its last norm's reciprocal standard deviations from the stash
+    and launches no kernel for that norm, so a step runs one sandwich norm kernel a layer fewer, bit for bit."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps)
+    launched = []
+    launch = sandwich_norm.launch
+
+    def counted(kernel, *args, **kwargs):
+        launched.extend((1,) if kernel is sandwich_norm._sandwich_fwd_kernel else ())
+        return launch(kernel, *args, **kwargs)
+
+    totals = [0]
+    with mock.patch.object(sandwich_norm, "launch", counted):
+        run = _train(copy.deepcopy(model), steps, graphs=False, watch=lambda *_: totals.append(len(launched)))
+    counts = [after - before for before, after in zip(totals, totals[1:], strict=False)]
+    before = counts[STASH_STEP - 1]
+    assert counts[STASH_STEP:] == [before - LAYERS] * 2 and before > LAYERS, counts
+    _same_run(eager, run)
 
 
 def test_the_eager_budget_leaves_each_later_layer_its_first_output(model) -> None:
@@ -1604,6 +1627,7 @@ def run(ctx) -> dict:
     record_check(checks, "offload_runs_eagerly", lambda: test_offloaded_checkpoints_run_eagerly(model))
     record_check(checks, "negative_control", lambda: test_another_dropout_draw_fails_the_comparison(model))
     record_check(checks, "eager_stash_skips", lambda: test_the_eager_stash_skips_the_stashed_projections(model))
+    record_check(checks, "recompute_skips_last_norm", lambda: test_a_stashing_recompute_launches_no_last_norm(model))
     record_check(
         checks,
         "eager_budget_reserves_firsts",

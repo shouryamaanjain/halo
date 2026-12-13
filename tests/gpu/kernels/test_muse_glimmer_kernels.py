@@ -1712,6 +1712,34 @@ def test_the_next_norm_writes_into_a_wider_buffer():
         assert torch.equal(got, want), f"the {name} differs written into a wider buffer"
 
 
+def test_the_last_norm_given_its_rstd_launches_nothing():
+    """A sandwich residual given the reciprocal standard deviations a call on the same input wrote, its sum unread,
+    launches no kernel, and its gradients equal that call's bit for bit. It refuses an unread sum without them, or
+    beside a next norm, whose backward reads the sum."""
+    generator = torch.Generator(device="cuda").manual_seed(4)
+    x, residual, cotangent = (
+        torch.randn(2, 48, 136, generator=generator, device="cuda").to(torch.bfloat16) for _ in range(3)
+    )
+    weight = torch.randn(136, generator=generator, device="cuda").to(torch.bfloat16) / 4
+    rstd = torch.empty(96, device="cuda", dtype=torch.float32)
+    grads = []
+    for unread in (False, True):
+        inputs = [t.detach().clone().requires_grad_() for t in (x, residual)]
+        with mock.patch.object(sandwich_norm, "launch", wraps=sandwich_norm.launch) as launched:
+            out = sandwich_norm.sandwich_residual(*inputs, weight, 1e-6, rstd=rstd, sum_unread=unread)
+        assert launched.call_count == int(not unread), f"{launched.call_count} launches, the sum unread: {unread}"
+        out.backward(cotangent)
+        grads.append([t.grad for t in inputs])
+    for name, got, want in zip(("input grad", "residual grad"), grads[1], grads[0], strict=True):
+        assert torch.equal(got, want), f"the {name} differs given the reciprocal standard deviations"
+    for kwargs in ({"sum_unread": True}, {"rstd": rstd, "sum_unread": True, "next_weight": weight}):
+        try:
+            sandwich_norm.sandwich_residual(x, residual, weight, 1e-6, **kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"sandwich_residual left the sum unwritten given {sorted(kwargs)}")
+
+
 def test_the_sigmoid_gate_writes_into_a_wider_buffer():
     """The attention's sigmoid gate written into a view of a wider buffer equals it written alone bit for bit, and so
     do its gradients, taken as laid out in a wider buffer too; a buffer of another shape or of rows out of line raises."""
@@ -1860,6 +1888,7 @@ def run(ctx) -> dict:
     record_check(checks, "rotary_tables_match_upstream", test_the_rotary_tables_match_upstreams_bit_for_bit)
     record_check(checks, "norm_into_wider_buffer", test_the_norm_writes_into_a_wider_buffer)
     record_check(checks, "next_norm_into_wider_buffer", test_the_next_norm_writes_into_a_wider_buffer)
+    record_check(checks, "last_norm_given_rstd_launches_nothing", test_the_last_norm_given_its_rstd_launches_nothing)
     record_check(checks, "sigmoid_gate_into_wider_buffer", test_the_sigmoid_gate_writes_into_a_wider_buffer)
     model = _tiny_model(torch.float32)
     record_check(checks, "model_fp32", lambda: test_model_matches_upstream_in_fp32(copy.deepcopy(model)))
