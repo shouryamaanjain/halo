@@ -1151,6 +1151,9 @@ def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool
 
     def held_run(host_weights: bool, codec: bool = True) -> None:
         # In a function of its own, so nothing of one run, such as its trained weights, is alive in the next's memory.
+        # Earlier tests' models stay alive in reference cycles through their layer graphs until a collection frees
+        # them, which here runs before the copy, never between two runs' measurements.
+        gc.collect()
         trained = copy.deepcopy(model)
         layers = _layers(trained)
         first = family._frozen_weights(layers[0])

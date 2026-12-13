@@ -17,8 +17,19 @@ def _gluon_glu_launch(m: int, k: int, adapters: int):
     return lora_linear._gluon_glu_launch(m, k) if adapters == 1 else None
 
 
+def _drawn_grad_launch(m: int, k: int, adapters: int):
+    """The fused backward's launch drawing its masks again."""
+    return lora_linear._grad_launch(m, k, adapters, False)
+
+
+def _stored_grad_launch(m: int, k: int, adapters: int):
+    """The fused backward's launch reading its masks from stored bits."""
+    return lora_linear._grad_launch(m, k, adapters, True)
+
+
 _LAUNCHES = (
-    lora_linear._grad_launch,
+    _drawn_grad_launch,
+    _stored_grad_launch,
     lora_linear._down_launch,
     lora_linear._gluon_launch,
     lora_linear._gluon_down_launch,
@@ -32,7 +43,7 @@ def _tiles(pick, m: int, k: int, adapters: int):
     picked = pick(m, k, adapters)
     if picked is None:
         return None
-    return picked[:3] if pick in (lora_linear._grad_launch, lora_linear._down_launch) else picked
+    return picked[:3] if pick in (_drawn_grad_launch, _stored_grad_launch, lora_linear._down_launch) else picked
 
 
 @pytest.mark.parametrize("adapters", (1, 2, 3))

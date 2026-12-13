@@ -155,9 +155,9 @@ def test_one_backward_call_is_the_calls_of_each_adapter(rank: int) -> None:
     _generator().set_offset(0)
     draws = [dropout_mask.draw_dropout(x, 0.1) for _ in range(4)]
     for count in (2, 4):
-        tiles = lora_linear._grad_launch(300, 1000, min(count, 3))
+        tiles = lora_linear._grad_launch(300, 1000, min(count, 3), False)
         for pinned in (True, False):
-            pin = mock.patch.object(lora_linear, "_grad_launch", lambda m, k, adapters, tiles=tiles: tiles)
+            pin = mock.patch.object(lora_linear, "_grad_launch", lambda m, k, adapters, stored, tiles=tiles: tiles)
             with pin if pinned else contextlib.nullcontext():
                 dx, das = _dropout_grads(gs[:count], lora_as[:count], x, draws[:count], 2.0, into.clone())
                 alone_dx, alone_das = into.clone(), []
@@ -474,7 +474,9 @@ def test_split_sums_add_in_split_order() -> None:
     rows, draw = _one_kept_element_a_split((300, k), 0, span, 0.5)
     grad_rows, grad_draw = _one_kept_element_a_split((8 * 64, k), 1, 64, 0.5)
     real = lora_linear._grad_launch
-    pin = mock.patch.object(lora_linear, "_grad_launch", lambda m, k, adapters: (*real(m, k, adapters)[:3], 8))
+    pin = mock.patch.object(
+        lora_linear, "_grad_launch", lambda m, k, adapters, stored: (*real(m, k, adapters, stored)[:3], 8)
+    )
     for count in (1, 2, 3):
         scales = [2.0**i for i in range(count)]
         lora_as = [torch.full((rank, k), scale, device="cuda", dtype=torch.bfloat16) for scale in scales]

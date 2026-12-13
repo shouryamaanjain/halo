@@ -1482,36 +1482,39 @@ def _dropout_down(
     return down
 
 
-def _grad_launch(m: int, k: int, adapters: int) -> tuple[int, int, int, int]:
+def _grad_launch(m: int, k: int, adapters: int, stored: bool) -> tuple[int, int, int, int]:
     """Row tile, column tile, warps and row splits of a launch of the fused backward over ``adapters`` adapters of an
-    input ``m`` rows ``k`` wide. Each adapter of a launch holds its A tile and the sums of its gradient in registers.
-    One adapter up to 4,096 wide, the attention's output projection, takes 64 x 32 tiles on four warps split three
-    times, 10% to 17% faster a call than 64 x 64 tiles on eight warps split four times. One over 16,384 wide, the MLP's
-    down projection, takes 32 x 64 tiles on four warps unsplit up to 2,048 rows and 64 x 32 tiles split three times up
-    to 4,096 rows and five times above, 16% to 21% faster than 64 x 64 tiles on eight warps split twice or five times;
-    one between keeps 64 x 64 tiles on eight warps, split twice up to 1,024 rows and five times above. Two adapters
-    take 64 x 64 tiles on eight warps unsplit up to 1,024 rows, 6% faster than 32 x 64 tiles on four warps split twice,
-    and those split five times up to 2,048 rows; above, 64-row tiles split five times, the row tiles of
-    :func:`_dropout_grad_gluon_kernel`, which takes these launches on Hopper. Three take 64 x 64 tiles on eight warps
-    unsplit up to 1,024 rows, 4% faster than 64 x 32 tiles on four warps, 32 x 64 tiles on four warps split five times
-    up to 2,048 rows, 14% faster than 64 x 32 tiles split five times, and those 64 x 32 tiles above. On an H100 at the
-    reference row's widths over 1,024 to 6,144 rows, among tiles 32 to 128 rows or columns on four or eight warps and 1
-    to 8 splits, each config is the fastest a call or within 1.2% of it, but for one adapter up to 4,096 wide on 1,025
-    to 2,048 rows, where 128 x 64 tiles on eight warps split twice ran 5% faster (CUDA graph replay, each config
-    sustained on its own, the three fastest of a screen against the earlier config in six paired rounds). The tiles are
-    those of ``_tile_rows`` rows where the warm-up sets it."""
+    input ``m`` rows ``k`` wide, which reads its masks from stored bits where ``stored``. Each adapter of a launch
+    holds its A tile and the sums of its gradient in registers. One adapter up to 4,096 wide, the attention's output
+    projection, takes 64 x 32 tiles on four warps split three times, 10% to 17% faster a call than 64 x 64 tiles on
+    eight warps split four times. One over 16,384 wide, the MLP's down projection, takes 64 x 32 tiles on four warps
+    split three times up to 4,096 rows and five times above, 16% to 21% faster than 64 x 64 tiles on eight warps split
+    twice or five times; one between keeps 64 x 64 tiles on eight warps, split twice up to 1,024 rows and five times
+    above. Two adapters take 64 x 64 tiles on eight warps unsplit up to 1,024 rows, 6% faster than 32 x 64 tiles on
+    four warps split twice, and those split five times up to 2,048 rows; above, 64-row tiles split five times, the
+    row tiles of :func:`_dropout_grad_gluon_kernel`, which takes these launches on Hopper. Three take 64 x 64 tiles on
+    eight warps unsplit up to 1,024 rows, 4% faster than 64 x 32 tiles on four warps, 32 x 64 tiles on four warps split
+    five times up to 2,048 rows, 14% faster than 64 x 32 tiles split five times, and those 64 x 32 tiles above. On an
+    H100 at the reference row's widths over 1,024 to 6,144 rows, among tiles 32 to 128 rows or columns on four or eight
+    warps and 1 to 8 splits, each config is the fastest a call or within 1.2% of it, but for one adapter up to 4,096
+    wide on 1,025 to 2,048 rows, where 128 x 64 tiles on eight warps split twice ran 5% faster (CUDA graph replay, each
+    config sustained on its own, the three fastest of a screen against the earlier config in six paired rounds).
+
+    Up to 2,048 rows, the graph points' row counts, two or three adapters reading stored bits take 64 x 64 tiles on
+    eight warps unsplit: on the fold's layout at 2,048 rows they took 37% and 12% less time a call than on 32 x 64
+    tiles split five times. One adapter over 16,384 wide takes 64 x 32 tiles on eight warps unsplit, the fastest of
+    twelve configs for :func:`_glu_dropout_grads` on the down projection's fold, on stored bits and drawing the mask
+    again at 1,024 and 2,048 rows. There that call took 28% less time than the unfused backward on 32 x 64 tiles on
+    four warps on stored bits, and 36% and 37% less drawing the mask again (CUDA graph replay on the H100, one run
+    each). The tiles are those of ``_tile_rows`` rows where the warm-up sets it."""
     rows = m if _tile_rows is None else _tile_rows
     if adapters == 1:
         if k <= 4096:
             return 64, 32, 4, 3
         if k > 16384:
-            return (32, 64, 4, 1) if rows <= 2048 else (64, 32, 4, 3 if m <= 4096 else 5)
+            return (64, 32, 8, 1) if rows <= 2048 else (64, 32, 4, 3 if m <= 4096 else 5)
         return 64, 64, 8, 2 if m <= 1024 else 5
-    if adapters == 2:
-        if rows <= 1024:
-            return 64, 64, 8, 1
-        return (32, 64, 4, 5) if rows <= 2048 else (64, 32, 4, 5)
-    if rows <= 1024:
+    if rows <= (2048 if stored else 1024):
         return 64, 64, 8, 1
     return (32, 64, 4, 5) if rows <= 2048 else (64, 32, 4, 5)
 
@@ -1596,7 +1599,7 @@ def _dropout_grads(
     da = torch.empty(count, rank, k, device=rows.device, dtype=rows.dtype)
     for launched in _launches(count):
         first = launched[0]
-        block_m, block_n, warps, splits = _grad_launch(m, k, len(launched))
+        block_m, block_n, warps, splits = _grad_launch(m, k, len(launched), bits is not None)
         row_tiles = triton.cdiv(m, block_m)
         span = triton.cdiv(row_tiles, splits)
         splits = triton.cdiv(row_tiles, span)
@@ -1700,7 +1703,7 @@ def _glu_dropout_grads(
     dgate = torch.empty(m, k, device=gate.device, dtype=gate.dtype)
     dup = torch.empty(m, k, device=gate.device, dtype=gate.dtype)
     da = torch.empty(rank, k, device=gate.device, dtype=gate.dtype)
-    block_m, block_n, warps, splits = _grad_launch(m, k, 1)
+    block_m, block_n, warps, splits = _grad_launch(m, k, 1, bits is not None)
     span = triton.cdiv(triton.cdiv(m, block_m), splits)
     splits = triton.cdiv(triton.cdiv(m, block_m), span)
     part = torch.empty(splits, 1, rank, k, device=gate.device, dtype=torch.float32)
@@ -1901,11 +1904,11 @@ class _SharedInputLinears(torch.autograd.Function):
 
 
 class _SiluGluLinear(torch.autograd.Function):
-    """One LoRA linear of :func:`silu_glu_linear` on the SiLU GLU of ``gate`` and ``up``, as fused_glu's SiLU combine
-    and :class:`_SharedInputLinears` run them. The forward makes the GLU only where it computes the linear's output or
-    low-rank activation, from up's GEMM where ``written`` holds it, and saves ``gate`` and ``up`` in its place. The
-    backward runs the base weight's input gradient, then :func:`_glu_dropout_grads`, which makes the GLU again on each
-    tile, adds the low-rank term's input gradient and takes the GLU's backward."""
+    """One LoRA linear of :func:`silu_glu_linear` that the fold does not take, on the SiLU GLU of ``gate`` and ``up``,
+    as fused_glu's SiLU combine and :class:`_SharedInputLinears` run them. The forward makes the GLU only where it
+    computes the linear's output or low-rank activation, from up's GEMM where ``written`` holds it, and saves ``gate``
+    and ``up`` in its place. The backward runs the base weight's input gradient, then :func:`_glu_dropout_grads`, which
+    makes the GLU again on each tile, adds the low-rank term's input gradient and takes the GLU's backward."""
 
     @staticmethod
     def forward(ctx, gate, up, written, rate, weight, lora_a, lora_b, known, known_low_rank):
@@ -2250,12 +2253,17 @@ class _Folded(torch.autograd.Function):
     one buffer of the input's layout, the first product over all of it and the rest added over their own columns, which
     leaves each adapter's ``grad @ B`` in its low-rank columns and the input gradient beside them. Given ``glu_then``,
     the linears the pair's GLU feeds, up's GEMM also writes the SiLU GLU of gate's output and its own where
-    :func:`_glu_product` runs it, returned last, else ``None`` there."""
+    :func:`_glu_product` runs it, returned last, else ``None`` there. Given ``gate`` and ``up``, the input is their
+    SiLU GLU under one LoRA projection, and the backward takes the GLU's backward with the dropout's in
+    :func:`_glu_dropout_grads`, which makes the GLU again from them, returning their gradients in place of the
+    input's."""
 
     @staticmethod
-    def forward(ctx, x, rank, layout, rate, glu_then, *tensors):
+    def forward(ctx, x, rank, layout, rate, glu_then, gate, up, *tensors):
         scaling, dropout_p = rate
         linears = [tensors[start : start + _PER_LINEAR] for start in range(0, len(tensors), _PER_LINEAR)]
+        if gate is not None and len(linears) != 1:
+            raise ValueError(f"A folded GLU's backward takes one LoRA projection on the GLU, not {len(linears)}.")
         lora = [index for index, (_, a, *_) in enumerate(linears) if a is not None]
         shape = x.shape
         rows, padded = _fold_rows(x, layout)
@@ -2308,8 +2316,9 @@ class _Folded(torch.autograd.Function):
                 outs.append(out.view(*shape[:-1], -1))
             else:
                 outs.append(projection_product(rows, weight.t()).view(*shape[:-1], -1))
-        ctx.save_for_backward(rows, *lows, *(() if bits is None else (bits,)))
-        ctx.stored_bits = bits is not None
+        # The GLU's backward reads gate's and up's outputs in place of the input.
+        ctx.save_for_backward(*((rows,) if gate is None else (gate, up)), *lows, *(() if bits is None else (bits,)))
+        ctx.stored_bits, ctx.glu = bits is not None, gate is not None
         # Frozen or updated only after the backward: held as they are, past the saved-tensor hooks, and the buffers
         # found again from the base weights, which the recompute stash may point elsewhere in between.
         ctx.weights = tuple((weight, a, b) for weight, a, b, _, _ in linears)
@@ -2321,19 +2330,23 @@ class _Folded(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, *grads):
-        rows, *lows = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        # The input's rows, or gate's and up's outputs as rows where the input is their GLU.
+        inputs = [t.reshape(-1, t.shape[-1]) for t in saved[: 2 if ctx.glu else 1]]
+        lows = list(saved[len(inputs) :])
         bits = lows.pop() if ctx.stored_bits else None
         layout, lora, rank = ctx.layout, ctx.lora, ctx.rank
-        m, width = rows.shape
+        like = inputs[0]
+        m, width = like.shape
         flat = {}
         for index, (grad, (weight, a, _)) in enumerate(zip(grads[: len(ctx.weights)], ctx.weights, strict=True)):
             if grad is None:
                 if a is None:
                     continue
-                grad = torch.zeros(m, weight.shape[0], device=rows.device, dtype=rows.dtype)
+                grad = torch.zeros(m, weight.shape[0], device=like.device, dtype=like.dtype)
             grad = grad.reshape(-1, grad.shape[-1])
             flat[index] = grad if grad.stride(-1) == 1 else grad.contiguous()
-        padded = torch.empty(m, layout.total, device=rows.device, dtype=rows.dtype)
+        padded = torch.empty(m, layout.total, device=like.device, dtype=like.dtype)
         for order, position in enumerate(layout.backward):
             index = lora[position]
             start, stop = layout.windows[position]
@@ -2348,21 +2361,26 @@ class _Folded(torch.autograd.Function):
             if a is None and index in flat:
                 projection_product(flat[index], weight, into, beta=1.0)
         gs = [padded[:, column : column + rank] for column in layout.slots]
-        dx, das = _dropout_grads(
-            gs, [ctx.weights[index][1] for index in lora], rows, ctx.draws, ctx.scaling, into, bits
-        )
-        # The low-rank activations hold the scale already.
+        lora_as = [ctx.weights[index][1] for index in lora]
         needs = ctx.needs_input_grad
+        if ctx.glu:
+            dgate, dup, da = _glu_dropout_grads(*inputs, gs[0], lora_as[0], into, ctx.draws[0], ctx.scaling, bits)
+            dx, das = None, [da]
+            glu_grads = (dgate.view(ctx.shape) if needs[5] else None, dup.view(ctx.shape) if needs[6] else None)
+        else:
+            dx, das = _dropout_grads(gs, lora_as, like, ctx.draws, ctx.scaling, into, bits)
+            dx, glu_grads = dx.view(ctx.shape) if needs[0] else None, (None, None)
+        # The low-rank activations hold the scale already.
         out = []
         for index, (_, _, b) in enumerate(ctx.weights):
-            first = 5 + index * _PER_LINEAR
+            first = 7 + index * _PER_LINEAR
             if index not in lora:
                 out += [None] * _PER_LINEAR
                 continue
             position = lora.index(index)
             db = torch.addmm(b, flat[index].t(), lows[position], beta=0) if needs[first + 2] else None
             out += [None, das[position] if needs[first + 1] else None, db, None, None]
-        return dx.view(ctx.shape) if needs[0] else None, None, None, None, None, *out
+        return dx, None, None, None, None, *glu_grads, *out
 
 
 def _shared_input(
@@ -2390,7 +2408,7 @@ def _shared_input(
         first = linears[lora[0]]
         # The pair's up GEMM runs after gate's, whose output its epilogue reads.
         glu = glu_then if layout.key == ("pair", 2) and lora == [0, 1] else None
-        results = _Folded.apply(x, rank, layout, (first.scaling, first.dropout_p), glu, *tensors)
+        results = _Folded.apply(x, rank, layout, (first.scaling, first.dropout_p), glu, None, None, *tensors)
         if glu is not None:
             *results, written = results
     else:
@@ -2445,9 +2463,9 @@ def shared_input_silu_glu(
 def supports_silu_glu_linear(gate: torch.Tensor, linear: LinearWeights) -> bool:
     """Whether :func:`silu_glu_linear` runs ``linear`` on the SiLU GLU of a gate output shaped as ``gate`` and an up
     output of its shape: a LoRA linear whose dropout the fused kernels draw, as :func:`shared_input_linears` would run
-    it on the GLU's output, at a row count the fold does not take it, on fused_glu's kernels, its weights of ``gate``'s
-    dtype and device, ``gate`` contiguous and 16-byte aligned and its width a multiple of 64, so a row's stored mask
-    bits fill the backward's words, where a draw can draw at this point. Draws nothing."""
+    it on the GLU's output, folded or not, on fused_glu's kernels, its weights of ``gate``'s dtype and device, ``gate``
+    contiguous and 16-byte aligned and its width a multiple of 64, so a row's stored mask bits fill the backward's
+    words, where a draw can draw at this point. Draws nothing."""
     if linear.lora_a is None or gate.dim() < 2 or not gate.is_cuda:
         return False
     width = gate.shape[-1]
@@ -2467,7 +2485,6 @@ def supports_silu_glu_linear(gate: torch.Tensor, linear: LinearWeights) -> bool:
             t.dtype == gate.dtype and t.device == gate.device for t in (linear.weight, linear.lora_a, linear.lora_b)
         )
         and supports_fused_dropout(gate.numel() // width, width, rank, gate.dtype, gate.device)
-        and _fold_layout(gate, [linear]) is None
         and supports_dropout_draw_now(gate.device)
     )
 
@@ -2481,12 +2498,16 @@ def silu_glu_linear(
     known_low_rank: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`shared_input_linears` of the LoRA ``linear`` on fused_glu's SiLU GLU of ``gate`` and ``up``, its output
-    and low-rank activation, the GLU's output neither kept nor, given both ``known`` and ``known_low_rank``, made.
-    ``written`` is that GLU where up's GEMM wrote it (``shared_input_silu_glu``). The forward equals the combine and
-    that call bit for bit, and so do the low-rank weights' gradients; the backward takes the base weight's input
-    gradient first and adds the low-rank term's to it in one rounding, as the fold's backward does, then the GLU's
-    backward on the sum, without storing the GLU's input gradient. Raises where :func:`supports_silu_glu_linear`
-    refuses the call, or on a ``written`` or ``up`` of another shape, dtype or device than ``gate``."""
+    and low-rank activation, the GLU's output made only where the call computes either, which ``known`` and
+    ``known_low_rank`` give. ``written`` is that GLU where up's GEMM wrote it (``shared_input_silu_glu``), into the
+    input the fold lays out where the fold takes ``linear``. Unfolded, the GLU's output is not kept; folded, the call
+    runs on the fold's buffer, as that call does on the GLU's output there, and the low-rank activation holds the
+    scale. An input the fold cannot read as rows of its buffer, as on a single row, runs unfolded, as that call runs
+    it. The forward equals the combine and that call bit for bit, and so do the low-rank weights' gradients; the
+    backward takes the base weight's input gradient first and adds the low-rank term's to it in one rounding, as the
+    fold's backward does, then the GLU's backward on the sum, without storing the GLU's input gradient. Raises where
+    :func:`supports_silu_glu_linear` refuses the call, or on a ``written`` or ``up`` of another shape, dtype or device
+    than ``gate``."""
     if not supports_silu_glu_linear(gate, linear):
         raise ValueError(
             f"silu_glu_linear does not run a linear {tuple(linear.weight.shape)} on a GLU {tuple(gate.shape)} "
@@ -2499,9 +2520,20 @@ def silu_glu_linear(
                 f"{tuple(gate.shape)} {gate.dtype} on {gate.device}."
             )
     rate = (linear.scaling, linear.dropout_p)
-    return _SiluGluLinear.apply(
-        gate, up, written, rate, linear.weight, linear.lora_a, linear.lora_b, known, known_low_rank
-    )
+    tensors = (linear.weight, linear.lora_a, linear.lora_b, known, known_low_rank)
+    found = _fold_layout(gate, [linear])
+    hidden = None
+    if found is not None:
+        hidden = folded_input(gate, [linear]) if written is None else written
+    # The fold reads its input as rows of its buffer, which a single row's view, contiguous, does not show.
+    if hidden is None or not _on_fold_layout(hidden, [linear]):
+        return _SiluGluLinear.apply(gate, up, written, rate, *tensors)
+    if written is None and (known is None or known_low_rank is None):
+        # Outside autograd: the fold's backward takes the GLU's backward from gate and up.
+        with torch.no_grad():
+            GluCombine.silu()(gate, up, hidden)
+    rank, layout = found
+    return _Folded.apply(hidden, rank, layout, rate, None, gate, up, *tensors)
 
 
 def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:
@@ -2579,7 +2611,8 @@ def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_featur
 
 def warm_silu_glu_linear_kernels(device: torch.device, dtype: torch.dtype, width: int, rank: int) -> None:
     """Compile :func:`silu_glu_linear`'s backward kernel for a GLU ``width`` wide under an adapter of ``rank``, on
-    every tile a launch picks by its rows, where the fused dropout takes that width. Draws nothing from a generator."""
+    every tile a launch picks by its rows, unfolded and folded, where the fused dropout takes that width. Draws nothing
+    from a generator."""
     if not supports_fused_dropout(16, width, rank, dtype, device):
         return
     options = {"device": device, "dtype": dtype}
@@ -2587,15 +2620,24 @@ def warm_silu_glu_linear_kernels(device: torch.device, dtype: torch.dtype, width
     buffer = torch.zeros(2, dtype=torch.int64, device=device)
     draw = DropoutDraw(seed=0, offset=0, buffer=buffer, from_buffer=False, threads=4096, threshold=1 << 31, scale=2.0)
     gate = torch.zeros(16, width, **options)
+    # The low-rank term's gradient and the base product's input gradient alone, and as the fold's backward writes them:
+    # columns of one wider buffer.
+    layout = _trailing_layout(width, rank, 1)
+    padded = torch.zeros(16, layout.total, **options)
+    grads = (
+        (torch.zeros(16, rank, **options), torch.zeros_like(gate)),
+        (padded[:, layout.slots[0] : layout.slots[0] + rank], padded[:, layout.lead : layout.lead + width]),
+    )
     stores = (False, True) if width % _BITS_ALIGN == 0 else (False,)
-    for store, tile_rows in itertools.product(stores, (None, *(bound + 1 for bound in _TILE_ROW_BOUNDS))):
+    tiles = (None, *(bound + 1 for bound in _TILE_ROW_BOUNDS))
+    for store, tile_rows, (g, dh) in itertools.product(stores, tiles, grads):
         with _picking_tiles_for(tile_rows):
             _glu_dropout_grads(
                 gate,
                 torch.zeros_like(gate),
-                torch.zeros(16, rank, **options),
+                g,
                 torch.zeros(rank, width, **options),
-                torch.zeros_like(gate),
+                dh,
                 draw,
                 2.0,
                 torch.zeros(1, 16, width // 8, device=device, dtype=torch.uint8) if store else None,

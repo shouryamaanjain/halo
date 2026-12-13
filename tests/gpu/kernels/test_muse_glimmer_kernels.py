@@ -340,7 +340,7 @@ def test_linears_on_one_input_match_each_alone(fused: bool):
     # A launch of several adapters takes other tiles, which split A's gradient sums over the rows elsewhere.
     with (
         mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "1" if fused else "0"}),
-        mock.patch.object(lora_kernels, "_grad_launch", lambda m, k, adapters: one_adapter(m, k, 1)),
+        mock.patch.object(lora_kernels, "_grad_launch", lambda m, k, adapters, stored: one_adapter(m, k, 1, stored)),
     ):
         alone = _shared_input_run(linears, x, cotangents, together=False)
         with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
@@ -864,14 +864,16 @@ def _glu_down(rows: int, width: int, out_features: int, rank: int):
 def _glu_down_run(linear, gate, up, cotangent, fused: bool, written=None, known=None, known_low_rank=None):
     """The output, low-rank activation, gate's and up's gradients, the adapter's gradients and the generator state
     after of ``linear`` on the SiLU GLU of ``gate`` and ``up``: through ``silu_glu_linear`` with ``fused``, else
-    through fused_glu's combine and ``shared_input_linears``."""
+    through fused_glu's combine, into the input the fold lays out where it takes ``linear``, and
+    ``shared_input_linears``."""
     linear.lora_a.grad = linear.lora_b.grad = None
     gate, up = gate.detach().clone().requires_grad_(), up.detach().clone().requires_grad_()
     torch.cuda.manual_seed(5)
     if fused:
         out, low = lora_kernels.silu_glu_linear(gate, up, written, linear, known, known_low_rank)
     else:
-        (out,), (low,) = shared_input_linears(GluCombine.silu()(gate, up), [linear], [known], [known_low_rank])
+        hidden = GluCombine.silu()(gate, up, lora_kernels.folded_input(gate, [linear]))
+        (out,), (low,) = shared_input_linears(hidden, [linear], [known], [known_low_rank])
     state = torch.cuda.get_rng_state()
     out.backward(cotangent)
     grads = (linear.lora_a.grad.clone(), linear.lora_b.grad.clone())
@@ -940,6 +942,55 @@ def test_a_linear_on_a_silu_glu_takes_its_gradients_from_gate_and_up(rows, width
             assert torch.equal(fused[2], plain[2]) and torch.equal(fused[3], plain[3]), (
                 f"{case}: gate's or up's gradient differs from the unfused backward's on cuBLAS"
             )
+
+
+# (rows, GLU width, down's out_features, rank) of down projections laid out for their fold at row counts it takes them:
+# the tiny model's widths and the reference row's at both graph points.
+GLU_FOLD_SHAPES = ((96, 256, 128, 8), (1024, 19968, 6656, 64), (2048, 19968, 6656, 64))
+
+
+def test_a_folded_linear_on_a_silu_glu_takes_the_folds_gradients(rows, width, out_features, rank):
+    """On a down projection laid out for its fold, at a row count the fold takes, ``silu_glu_linear`` returns the
+    output, low-rank activation, generator state and every gradient of fused_glu's combine into the fold's input and
+    ``shared_input_linears`` on it, bit for bit: making the GLU, given it where up's GEMM writes it, given the output,
+    and given the output and low-rank activation, when it runs no combine; each also storing its mask as bits, which
+    its backward reads where its forward drew the low-rank activation, and with those bits inverted gives another A
+    gradient. Its backward runs ``_glu_dropout_grads`` once and ``_dropout_grads`` never."""
+    gate, up, _, cotangent = _glu_down(rows, width, out_features, rank)
+    _, (linear,), _, _ = _fold_linears("down", rows, width, (out_features,), rank)
+    assert lora_kernels.supports_silu_glu_linear(gate, linear), "silu_glu_linear refused the folded call"
+    plain = _glu_down_run(linear, gate, up, cotangent, fused=False)
+    written = lora_kernels.folded_input(gate, [linear])
+    assert written is not None, "the fold does not take the call"
+    GluCombine.silu()(gate, up, written)
+    cases = ((None, None, None, 1), (written, None, None, 0), (None, plain[0], None, 1), (None, *plain[:2], 0))
+    grads_of = lora_kernels._glu_dropout_grads
+
+    def inverted(*args):
+        return grads_of(*args[:7], ~args[7])
+
+    for store, (given, known, low, combines) in itertools.product((False, True), cases):
+        with (
+            storing_dropout_bits() if store else contextlib.nullcontext(),
+            mock.patch.object(GluCombine, "__call__", autospec=True, side_effect=GluCombine.__call__) as calls,
+            mock.patch.object(lora_kernels, "_glu_dropout_grads", wraps=grads_of) as fused_grads,
+            mock.patch.object(lora_kernels, "_dropout_grads", wraps=lora_kernels._dropout_grads) as unfused_grads,
+        ):
+            fused = _glu_down_run(linear, gate, up, cotangent, True, given, known, low)
+        case = f"written {given is not None}, known {known is not None}, low {low is not None}, bits {store}"
+        assert calls.call_count == combines, f"{case}: {calls.call_count} combines, not {combines}"
+        assert (fused_grads.call_count, unfused_grads.call_count) == (1, 0), f"{case}: the backward ran other kernels"
+        read = fused_grads.call_args.args[7] is not None
+        assert read == (store and low is None), f"{case}: the backward read bits {read}"
+        if read:
+            with storing_dropout_bits(), mock.patch.object(lora_kernels, "_glu_dropout_grads", inverted):
+                other = _glu_down_run(linear, gate, up, cotangent, True, given, known, low)
+            assert not torch.equal(other[4][0], fused[4][0]), f"{case}: A's gradient ignored the bits"
+        for index, name in enumerate(("output", "low-rank activation", "gate's gradient", "up's gradient")):
+            assert torch.equal(fused[index], plain[index]), f"{case}: the {name} differs from the fold's"
+        for name, got, expected in zip(("A", "B"), fused[4], plain[4], strict=True):
+            assert torch.equal(got, expected), f"{case}: {name}'s gradient differs from the fold's"
+        assert torch.equal(fused[5], plain[5]), f"{case}: the call left the generator elsewhere"
 
 
 def _rows_apart(t: torch.Tensor, pad: int) -> torch.Tensor:
@@ -1058,9 +1109,9 @@ def test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes():
 
 def test_silu_glu_linear_refuses_what_it_does_not_run():
     """A frozen linear, a linear without dropout, a gate not contiguous, a width off a multiple of 64, a CUDA graph
-    capture outside ``drawing_into_graph``, which runs inside it, the fused GLU's kernels off, torch's dropout on, and a
-    down projection laid out for its fold at a row count the fold takes, which runs once the fold is off: refused, and
-    the call on a frozen linear raises."""
+    capture outside ``drawing_into_graph``, which runs inside it, the fused GLU's kernels off and torch's dropout on:
+    refused, and the call on a frozen linear raises. A down projection laid out for its fold runs with the fold on or
+    off, and unfolded on a single row or a GLU written outside the fold's input."""
     gate, up, linear, _ = _glu_down(96, 256, 128, 8)
     supports = lora_kernels.supports_silu_glu_linear
     assert supports(gate, linear)
@@ -1078,11 +1129,19 @@ def test_silu_glu_linear_refuses_what_it_does_not_run():
         refused["GLU kernels off"] = supports(gate, linear)
     with mock.patch.dict(os.environ, {"HALO_LORA_FUSED_DROPOUT": "0"}):
         refused["torch's dropout"] = supports(gate, linear)
-    _, folded, _, _ = _fold_linears("down", 96, 256, (128,), 8)
-    refused["folded"] = supports(gate, folded[0])
     assert not any(refused.values()), refused
-    with mock.patch.dict(os.environ, {"HALO_LORA_FOLD": "0"}):
-        assert supports(gate, folded[0]), "the fold's layout refused with the fold off"
+    _, folded, _, _ = _fold_linears("down", 96, 256, (128,), 8)
+    for fold in ("1", "0"):
+        with mock.patch.dict(os.environ, {"HALO_LORA_FOLD": fold}):
+            assert supports(gate, folded[0]), f"the fold's layout refused under HALO_LORA_FOLD={fold}"
+    # On a single row, whose view the fold cannot read as rows of its buffer, and on a GLU written outside the fold's
+    # input, the call runs unfolded.
+    one_gate, one_up, _, _ = _glu_down(1, 256, 128, 8)
+    assert lora_kernels._fold_layout(one_gate, folded[:1]) is not None, "the fold does not take a single row"
+    with mock.patch.object(lora_kernels._Folded, "apply", wraps=lora_kernels._Folded.apply) as folds:
+        lora_kernels.silu_glu_linear(one_gate, one_up, None, folded[0])
+        lora_kernels.silu_glu_linear(gate, up, GluCombine.silu()(gate, up), folded[0])
+    assert folds.call_count == 0, f"{folds.call_count} calls folded an input the fold cannot read as rows"
     try:
         lora_kernels.silu_glu_linear(gate, up, None, LinearWeights(linear.weight))
     except ValueError:
@@ -1464,6 +1523,12 @@ def run(ctx) -> dict:
             checks,
             f"silu_glu_linear{shape}",
             lambda: test_a_linear_on_a_silu_glu_takes_its_gradients_from_gate_and_up(*shape),
+        )
+    for shape in GLU_FOLD_SHAPES:
+        record_check(
+            checks,
+            f"silu_glu_linear_folded{shape}",
+            lambda: test_a_folded_linear_on_a_silu_glu_takes_the_folds_gradients(*shape),
         )
     record_check(checks, "glu_dropout_backward_rows_apart", test_the_glu_dropout_backward_reads_rows_apart)
     for rows, width in GLU_GLUON_SHAPES:
