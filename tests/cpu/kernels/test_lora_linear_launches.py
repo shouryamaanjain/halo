@@ -12,9 +12,24 @@ from halo.kernels import lora_linear
 _WIDTHS = (128, 256, 4096, 6656, 19968)
 
 
-def _gluon_glu_launch(m: int, k: int, adapters: int):
-    """The Gluon GLU backward's launch, which runs one adapter."""
-    return lora_linear._gluon_glu_launch(m, k) if adapters == 1 else None
+def _drawn_gluon_glu_launch(m: int, k: int, adapters: int):
+    """The Gluon GLU backward's launch drawing its mask again, which runs one adapter."""
+    return lora_linear._gluon_glu_launch(m, k, False) if adapters == 1 else None
+
+
+def _stored_gluon_glu_launch(m: int, k: int, adapters: int):
+    """The Gluon GLU backward's launch reading its mask from stored bits."""
+    return lora_linear._gluon_glu_launch(m, k, True) if adapters == 1 else None
+
+
+def _drawn_gluon_launch(m: int, k: int, adapters: int):
+    """The Gluon backward's launch drawing its masks again."""
+    return lora_linear._gluon_launch(m, k, adapters, False)
+
+
+def _stored_gluon_launch(m: int, k: int, adapters: int):
+    """The Gluon backward's launch reading its masks from stored bits."""
+    return lora_linear._gluon_launch(m, k, adapters, True)
 
 
 def _drawn_grad_launch(m: int, k: int, adapters: int):
@@ -31,9 +46,11 @@ _LAUNCHES = (
     _drawn_grad_launch,
     _stored_grad_launch,
     lora_linear._down_launch,
-    lora_linear._gluon_launch,
+    _drawn_gluon_launch,
+    _stored_gluon_launch,
     lora_linear._gluon_down_launch,
-    _gluon_glu_launch,
+    _drawn_gluon_glu_launch,
+    _stored_gluon_glu_launch,
 )
 
 

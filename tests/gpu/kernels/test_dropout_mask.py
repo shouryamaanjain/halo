@@ -204,24 +204,51 @@ def _rank64_case(rows: int, width: int, adapters: int):
 
 def test_the_gluon_backward_is_the_triton_kernels(rows: int, width: int, adapters: int) -> None:
     """A call the Gluon kernel takes against the Triton kernel on the same row tiles and splits: the input gradient,
-    fresh and added into a held one, and each A's gradient equal bit for bit, on the call's own splits and on one
-    split, whose launch stores the A gradients itself. On Hopper the call runs the Gluon kernel, once."""
+    fresh and added into a held one, and each A's gradient equal bit for bit, drawing the masks again and reading them
+    from stored bits, on the call's own splits and on one split, whose launch stores the A gradients itself. On Hopper
+    the call runs the Gluon kernel, once. The stored bits are random, about half of them set, so a kernel that drew
+    the masks in place of reading them would differ."""
     x, gs, lora_as, held, draws = _rank64_case(rows, width, adapters)
+    generator = torch.Generator(device="cuda").manual_seed(rows + adapters)
+    random_bits = torch.randint(0, 256, (adapters, rows, width // 8), generator=generator, device="cuda")
     real = lora_linear._grad_launch
-    for splits, into in itertools.product((None, 1), (None, held)):
+    for bits, splits, into in itertools.product((None, random_bits.to(torch.uint8)), (None, 1), (None, held)):
         mode = "fresh" if into is None else "added into"
-        where = f"{rows}x{width}, {adapters} adapters, {splits or 'own'} splits, {mode}"
+        masks = "drawn" if bits is None else "stored"
+        where = f"{rows}x{width}, {adapters} adapters, {masks}, {splits or 'own'} splits, {mode}"
         pin = mock.patch.object(
             lora_linear, "_grad_launch", lambda m, k, count, s, splits=splits: (*real(m, k, count, s)[:3], splits)
         )
         with pin if splits else contextlib.nullcontext():
             with mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as launches:
-                got = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone())
+                got = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone(), bits)
             assert _gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once on Hopper"
-            with mock.patch.object(lora_linear, "_gluon_launch", lambda m, k, adapters: None):
-                want = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone())
+            with mock.patch.object(lora_linear, "_gluon_launch", lambda m, k, adapters, stored: None):
+                want = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone(), bits)
+            if bits is not None:
+                drawn = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone())
+                assert not torch.equal(got[0], drawn[0]), f"{where}: the stored bits left the drawn input gradient"
         assert torch.equal(got[0], want[0]), f"{where}: the input gradient differs from the Triton kernel's"
         assert torch.equal(got[1], want[1]), f"{where}: an A gradient differs from the Triton kernel's"
+
+
+def test_the_gluon_backward_on_forward_bits_is_the_drawn_one(rows: int, width: int, adapters: int) -> None:
+    """On the bits the fused forward stores for its draws, as a checkpoint's recompute keeps them, a call the Gluon
+    kernel takes gives the input gradient, fresh and added into a held one, and each A's gradient of the call that
+    draws the masks again, bit for bit."""
+    x, gs, lora_as, held, draws = _rank64_case(rows, width, adapters)
+    with storing_dropout_bits():
+        bits = lora_linear._mask_bits(x, adapters)
+    _dropout_down(x, lora_as, draws, bits=bits)
+    for into in (None, held):
+        where = f"{rows}x{width}, {adapters} adapters, {'fresh' if into is None else 'added into'}"
+        with mock.patch.object(lora_linear, "launch", wraps=lora_linear.launch) as launches:
+            got = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone(), bits)
+        assert _gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once on Hopper"
+        want = _dropout_grads(gs, lora_as, x, draws, 2.0, None if into is None else into.clone())
+        assert torch.equal(got[0], want[0]), f"{where}: the input gradient on the bits differs from the drawn one"
+        for index, (a, b) in enumerate(zip(got[1], want[1], strict=True)):
+            assert torch.equal(a, b), f"{where}: adapter {index}'s A gradient on the bits differs from the drawn one"
 
 
 def test_the_a_gradients_go_into_given_tensors() -> None:
@@ -437,8 +464,8 @@ def test_a_captured_gluon_forward_replays_the_eager_masks() -> None:
 
 def test_the_warm_up_compiles_every_gluon_kernel_a_call_takes() -> None:
     """After the warm-up for an input 6,656 wide at rank 64, backward calls of two and three adapters over 2,049 to
-    6,144 rows, fresh and added into, and forward calls of one to three adapters over 1,000 to 6,144 rows, storing
-    bits and not, compile no binary of either Gluon kernel."""
+    6,144 rows, fresh and added into, drawing their masks and reading them as bits, and forward calls of one to three
+    adapters over 1,000 to 6,144 rows, storing bits and not, compile no binary of either Gluon kernel."""
     device = torch.cuda.current_device()
     kernels = (lora_linear._dropout_grad_gluon_kernel, lora_linear._dropout_down_gluon_kernel)
     for kernel in kernels:
@@ -449,8 +476,9 @@ def test_the_warm_up_compiles_every_gluon_kernel_a_call_takes() -> None:
     assert min(warm) > 0 or not _hopper(), f"the warm-up compiled {warm} binaries of the Gluon kernels"
     for rows, adapters in itertools.product((2049, 3000, 6144), (2, 3)):
         x, gs, lora_as, held, draws = _rank64_case(rows, 6656, adapters)
-        for into in (None, held):
-            _dropout_grads(gs, lora_as, x, draws, 2.0, into)
+        bits = torch.zeros(adapters, rows, 6656 // 8, device="cuda", dtype=torch.uint8)
+        for into, stored in itertools.product((None, held), (None, bits)):
+            _dropout_grads(gs, lora_as, x, draws, 2.0, into, stored)
     for rows, adapters in itertools.product((1000, 2049, 6144), (1, 2, 3)):
         x, _, lora_as, _, draws = _rank64_case(rows, 6656, adapters)
         for bits in (None, torch.empty(adapters, rows, 6656 // 8, device="cuda", dtype=torch.uint8)):
@@ -650,6 +678,12 @@ def run(ctx) -> dict:
             checks,
             f"gluon_backward_is_triton[{rows}x{width}, {adapters} adapters]",
             lambda r=rows, w=width, a=adapters: test_the_gluon_backward_is_the_triton_kernels(r, w, a),
+        )
+    for rows, width, adapters in GLUON_SHAPES:
+        record_check(
+            checks,
+            f"gluon_backward_forward_bits[{rows}x{width}, {adapters} adapters]",
+            lambda r=rows, w=width, a=adapters: test_the_gluon_backward_on_forward_bits_is_the_drawn_one(r, w, a),
         )
     record_check(checks, "a_gradients_into_given_tensors", test_the_a_gradients_go_into_given_tensors)
     record_check(checks, "gluon_backward_torchs_masks", test_the_gluon_backward_draws_torchs_masks)

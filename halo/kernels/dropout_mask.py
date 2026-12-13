@@ -1,12 +1,14 @@
 """torch's CUDA dropout mask, rebuilt inside a kernel from the generator state ``torch.native_dropout`` draws it from,
 so a kernel makes the mask where it reads it instead of loading a stored one. :func:`draw_dropout` advances the
 generator as that call would; under :func:`drawing_into_graph` a captured draw reads the state from a buffer, and under
-:func:`storing_dropout_bits` a forward stores the masks it rebuilds as bits for its backward."""
+:func:`storing_dropout_bits` a forward stores the masks it rebuilds as bits for its backward, and a checkpoint's
+recompute keeps them for the backward right after it (:func:`keeps_dropout_bits`)."""
 
 from __future__ import annotations
 
 import contextlib
 import functools
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -83,6 +85,8 @@ class _Scope:
 
 
 _scope = _Scope()
+# Bits keep_bits kept, by draws and input: the backward each was kept in, and the bits.
+_kept: dict[tuple, tuple[int, torch.Tensor]] = {}
 
 
 @functools.cache
@@ -202,6 +206,49 @@ def stores_dropout_bits() -> bool:
     """Whether a fused dropout's forward stores its masks as bits: inside :func:`storing_dropout_bits`, the knob
     ``HALO_DROPOUT_BITS`` on (default), read per call."""
     return _scope.storing > 0 and env_flag("HALO_DROPOUT_BITS", True)
+
+
+def _graph_task() -> int:
+    """The autograd graph task this thread runs, ``-1`` outside a backward; a forward inside one is a checkpoint's
+    recompute."""
+    return torch._C._current_graph_task_id()
+
+
+def keeps_dropout_bits() -> bool:
+    """Whether a fused dropout's forward keeps the masks it rebuilds as bits for :func:`take_kept_bits`: in a
+    checkpoint's recompute, outside :func:`storing_dropout_bits` and a CUDA graph capture, the knob
+    ``HALO_KEEP_DROPOUT_BITS`` on (default), read per call. The recompute must save the tensors its forward saved,
+    which held no bits, so the bits wait here for the backward right after it, which reads them in place of drawing
+    the masks again."""
+    return (
+        _scope.storing == 0
+        and _graph_task() != -1
+        and not torch.cuda.is_current_stream_capturing()
+        and env_flag("HALO_KEEP_DROPOUT_BITS", True)
+    )
+
+
+def _kept_key(shape: Sequence[int], draws: Sequence[DropoutDraw]) -> tuple:
+    """The first draw's seed and offset, then the input's shape and every draw's stream."""
+    streams = tuple((d.seed, d.offset, d.from_buffer, d.threads, d.threshold) for d in draws)
+    return (draws[0].seed, draws[0].offset, tuple(shape), streams)
+
+
+def keep_bits(shape: Sequence[int], draws: Sequence[DropoutDraw], bits: torch.Tensor) -> None:
+    """Keep ``bits``, the masks of ``draws`` on an input of ``shape`` as a fused dropout stored them, for
+    :func:`take_kept_bits`. Bits kept in an earlier backward, or for a later draw on the same seed, were left by a
+    backward that did not take them, and go: a backward's recomputes run from the last layer to the first."""
+    task, seed, offset = _graph_task(), draws[0].seed, draws[0].offset
+    for key in [key for key, (kept_in, _) in _kept.items() if kept_in != task or (key[0] == seed and key[1] > offset)]:
+        del _kept[key]
+    _kept[_kept_key(shape, draws)] = (task, bits)
+
+
+def take_kept_bits(shape: Sequence[int], draws: Sequence[DropoutDraw]) -> torch.Tensor | None:
+    """The bits :func:`keep_bits` kept for ``draws`` on an input of ``shape``, kept no longer; ``None`` where it kept
+    none."""
+    kept = _kept.pop(_kept_key(shape, draws), None)
+    return None if kept is None else kept[1]
 
 
 def fill_draw_buffer(buffer: torch.Tensor) -> int:

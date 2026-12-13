@@ -23,11 +23,12 @@ from peft import LoraConfig, get_peft_model
 from peft.tuners.lora import layer as lora_layer
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils.checkpoint import checkpoint
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.kernels import fused_glu, gated_attention, projection_gemm, sandwich_norm, triton_launch
+from halo.kernels import dropout_mask, fused_glu, gated_attention, projection_gemm, sandwich_norm, triton_launch
 from halo.kernels import lora_linear as lora_kernels
 from halo.kernels.dropout_mask import (
     draw_dropout,
@@ -732,30 +733,47 @@ def _fold_linears(kind: str, rows: int, in_features: int, outs: tuple[int, ...],
     return unfolded, folded, randn(rows, in_features), [randn(rows, out_features) for out_features in outs]
 
 
-def _fold_run(linears, x, cotangents, fold: bool, known=None, known_low_ranks=None, knob_off: bool = False):
+def _fold_run(
+    linears,
+    x,
+    cotangents,
+    fold: bool,
+    known=None,
+    known_low_ranks=None,
+    knob_off: bool = False,
+    checkpointed: bool = False,
+):
     """Outputs, low-rank activations, the gradient of the input of the call before, the adapters' gradients and the
     generator state after, of ``linears`` on what that call writes, into a buffer laid out for the fold or alone: the
     next norm of a sandwich residual on ``x`` before a gate and up pair, as before the MLP, a sandwich norm before q,
     k and v, as before the attention, and ``x`` times a sigmoid gate before a lone projection, as before o.
-    ``knob_off`` turns the fold off between the two calls."""
+    ``knob_off`` turns the fold off between the two calls; ``checkpointed`` runs both under a non-reentrant
+    checkpoint, whose recompute runs them again in the backward."""
     for linear in linears:
         if linear.lora_a is not None:
             linear.lora_a.grad = linear.lora_b.grad = None
     x = x.detach().clone().requires_grad_()
-    into = lora_kernels.folded_input(x, linears)
-    assert (into is not None) == fold, "the fold took the projections where it should not, or refused them"
     torch.cuda.manual_seed(5)
-    weight = torch.zeros(x.shape[-1], device="cuda", dtype=x.dtype)
-    if len(linears) == 2:
-        _, written = sandwich_norm.sandwich_residual(x, torch.zeros_like(x), weight, 1e-6, weight, 1e-6, into)
-    elif len(linears) > 2:
-        written = sandwich_norm.sandwich_norm(x, weight, 1e-6, into)
+
+    def forward(x):
+        into = lora_kernels.folded_input(x, linears)
+        assert (into is not None) == fold, "the fold took the projections where it should not, or refused them"
+        weight = torch.zeros(x.shape[-1], device="cuda", dtype=x.dtype)
+        if len(linears) == 2:
+            _, written = sandwich_norm.sandwich_residual(x, torch.zeros_like(x), weight, 1e-6, weight, 1e-6, into)
+        elif len(linears) > 2:
+            written = sandwich_norm.sandwich_norm(x, weight, 1e-6, into)
+        else:
+            gate = torch.linspace(-3.0, 3.0, x.numel(), device="cuda").view_as(x).to(x.dtype)
+            written = gated_attention.sigmoid_gate(x, gate, into)
+        assert into is None or written.data_ptr() == into.data_ptr(), "the call before wrote elsewhere than the buffer"
+        with mock.patch.dict(os.environ, {"HALO_LORA_FOLD": "0"} if knob_off else {}):
+            return shared_input_linears(written, linears, known, known_low_ranks)
+
+    if checkpointed:
+        outs, low_ranks = checkpoint(forward, x, use_reentrant=False)
     else:
-        gate = torch.linspace(-3.0, 3.0, x.numel(), device="cuda").view_as(x).to(x.dtype)
-        written = gated_attention.sigmoid_gate(x, gate, into)
-    assert into is None or written.data_ptr() == into.data_ptr(), "the call before wrote elsewhere than the buffer"
-    with mock.patch.dict(os.environ, {"HALO_LORA_FOLD": "0"} if knob_off else {}):
-        outs, low_ranks = shared_input_linears(written, linears, known, known_low_ranks)
+        outs, low_ranks = forward(x)
     state = torch.cuda.get_rng_state()
     torch.autograd.backward(outs, cotangents)
     grads = [w.grad.clone() for linear in linears if linear.lora_a is not None for w in (linear.lora_a, linear.lora_b)]
@@ -1070,28 +1088,52 @@ def _glu_grads_case(rows: int, width: int):
 
 def test_the_gluon_glu_dropout_backward_is_the_triton_kernels(rows: int, width: int):
     """A fused backward the Gluon kernel takes gives the Triton kernel's gate, up and A gradients on the same row tiles
-    and splits bit for bit, on its own splits and on one split, whose launch stores the A gradient itself, on its
-    inputs contiguous and with their rows apart in wider buffers; on Hopper each call runs the Gluon kernel once."""
+    and splits bit for bit, drawing the mask again and reading it from stored bits, on its own splits and on one
+    split, whose launch stores the A gradient itself, on its inputs contiguous and with their rows apart in wider
+    buffers; on Hopper each call runs the Gluon kernel once. The stored bits are random, about half of them set, so a
+    kernel that drew the mask in place of reading it would differ."""
     gate, up, low_grad, lora_a, dh, draw = _glu_grads_case(rows, width)
     apart = [_rows_apart(t, pad) for t, pad in ((gate, 8), (up, 16), (low_grad, 24), (dh, 32))]
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    random_bits = torch.randint(0, 256, (1, rows, width // 8), generator=generator, device="cuda").to(torch.uint8)
     real = lora_kernels._grad_launch
-    for splits in (None, 1):
+    for bits, splits in itertools.product((None, random_bits), (None, 1)):
         pin = mock.patch.object(
             lora_kernels, "_grad_launch", lambda m, k, count, s, splits=splits: (*real(m, k, count, s)[:3], splits)
         )
         with pin if splits else contextlib.nullcontext():
-            with mock.patch.object(lora_kernels, "_gluon_glu_launch", lambda m, k: None):
-                want = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0)
+            with mock.patch.object(lora_kernels, "_gluon_glu_launch", lambda m, k, stored: None):
+                want = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0, bits)
+            drawn = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0)
             for where, (gate_in, up_in, low_in, dh_in) in (
                 ("contiguous", (gate, up, low_grad, dh)),
                 ("rows apart", apart),
             ):
-                where = f"{rows}x{width}, {splits or 'own'} splits, {where}"
+                masks = "drawn" if bits is None else "stored"
+                where = f"{rows}x{width}, {masks}, {splits or 'own'} splits, {where}"
                 with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
-                    got = lora_kernels._glu_dropout_grads(gate_in, up_in, low_in, lora_a, dh_in, draw, 2.0)
+                    got = lora_kernels._glu_dropout_grads(gate_in, up_in, low_in, lora_a, dh_in, draw, 2.0, bits)
                 assert _glu_gluon_runs(launches) == int(_hopper()), f"{where}: the Gluon kernel ran other than once"
                 for name, a, b in zip(("gate's", "up's", "A's"), got, want, strict=True):
                     assert torch.equal(a, b), f"{where}: {name} gradient differs from the Triton kernel's"
+                if bits is not None:
+                    assert not torch.equal(got[0], drawn[0]), f"{where}: the stored bits left the drawn gradient"
+
+
+def test_the_gluon_glu_backward_on_forward_bits_is_the_drawn_one(rows: int, width: int):
+    """On the bits the fused forward stores for the GLU's draw, as a checkpoint's recompute keeps them, a fused
+    backward the Gluon kernel takes gives the gate, up and A gradients of the call that draws the mask again, bit for
+    bit."""
+    gate, up, low_grad, lora_a, dh, draw = _glu_grads_case(rows, width)
+    with storing_dropout_bits():
+        bits = lora_kernels._mask_bits(gate, 1)
+    lora_kernels._dropout_down(gate, [lora_a], [draw], bits=bits)
+    with mock.patch.object(lora_kernels, "launch", wraps=lora_kernels.launch) as launches:
+        got = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0, bits)
+    assert _glu_gluon_runs(launches) == int(_hopper()), f"{rows}x{width}: the Gluon kernel ran other than once"
+    want = lora_kernels._glu_dropout_grads(gate, up, low_grad, lora_a, dh, draw, 2.0)
+    for name, a, b in zip(("gate's", "up's", "A's"), got, want, strict=True):
+        assert torch.equal(a, b), f"{rows}x{width}: {name} gradient on the bits differs from the drawn one"
 
 
 def test_a_captured_gluon_glu_dropout_backward_replays_the_eager_gradients():
@@ -1130,7 +1172,7 @@ def test_a_captured_gluon_glu_dropout_backward_replays_the_eager_gradients():
 
 def test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes():
     """After ``warm_silu_glu_linear_kernels`` for a GLU 6,656 wide at rank 64, which builds the Gluon kernel on Hopper,
-    fused backward calls over 2,049 to 6,144 rows build no binary of it."""
+    fused backward calls over 2,049 to 6,144 rows, drawing the mask and reading it as bits, build no binary of it."""
     device = torch.cuda.current_device()
     kernel = lora_kernels._glu_dropout_grad_gluon_kernel
     kernel.device_caches.clear()
@@ -1139,7 +1181,9 @@ def test_the_glu_warm_up_builds_the_gluon_kernel_a_call_takes():
     warm = len(kernel.device_caches[device][0])
     assert warm > 0 or not _hopper(), "the warm-up built no binary of the Gluon kernel"
     for rows in (2049, 3000, 6144):
-        lora_kernels._glu_dropout_grads(*_glu_grads_case(rows, 6656), 2.0)
+        case = _glu_grads_case(rows, 6656)
+        for bits in (None, torch.zeros(1, rows, 6656 // 8, device="cuda", dtype=torch.uint8)):
+            lora_kernels._glu_dropout_grads(*case, 2.0, bits)
     built = len(kernel.device_caches[device][0]) - warm
     assert built == 0, f"calls built {built} binaries of the Gluon kernel after the warm-up"
 
@@ -1375,6 +1419,88 @@ def test_masks_stored_as_bits_change_no_result(kind: str, shape: tuple):
         what = ("outputs", "low-rank activations", "input gradient", "adapter gradients", "generator state")
         for index, label in enumerate(what):
             assert _equal(stored[index], drawn[index]), f"{name}: the {label} differ from the drawn masks' run"
+
+
+# The fold's calls whose recompute keeps their masks: each kind at the tiny model's widths, on the Triton kernels,
+# and q, k and v's, gate and up's and o's at 4,096 rows, an eager point's, on the Gluon kernels.
+KEPT_FOLD_SHAPES = (
+    *((kind, shapes[0]) for kind, shapes in FOLD_SHAPES.items()),
+    ("qkv", (4096, 6656, (4096, 256, 256, 4096), 64)),
+    ("gate_up", (4096, 6656, (19968, 19968), 64)),
+    ("o", (4096, 4096, (6656,), 64)),
+)
+
+
+def test_a_folded_recompute_keeps_its_masks_for_the_backward(kind: str, shape: tuple):
+    """Under a non-reentrant checkpoint, folded projections' recompute keeps the dropout masks it rebuilds as bits and
+    their backward reads them in place of drawing them again: outputs, low-rank activations, gradients and the
+    generator state after equal those of the calls that store their masks, bit for bit, and no bits stay kept. Under
+    HALO_KEEP_DROPOUT_BITS=0 the backward draws them again."""
+    _, folded, x, cotangents = _fold_linears(kind, *shape)
+    name = f"{kind}{shape[:2]}"
+    stored, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True), store=True)
+    assert reads and all(reads), f"{name}: a backward inside storing_dropout_bits drew its masks again"
+    with mock.patch.dict(os.environ, {"HALO_KEEP_DROPOUT_BITS": "0"}):
+        _, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True, checkpointed=True), store=False)
+    assert reads and not any(reads), f"{name}: a backward under HALO_KEEP_DROPOUT_BITS=0 read bits"
+    kept, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True, checkpointed=True), store=False)
+    assert reads and all(reads), f"{name}: a backward after the recompute drew its masks again"
+    assert not dropout_mask._kept, f"{name}: bits stayed kept after the backward"
+    what = ("outputs", "low-rank activations", "input gradient", "adapter gradients", "generator state")
+    for index, label in enumerate(what):
+        assert _equal(kept[index], stored[index]), f"{name}: the {label} differ from the stored masks' run"
+
+
+def _dropout_backward_reads(run):
+    """``run()``, and whether each call of the fused dropout's backward, plain or on a SiLU GLU, read its masks as
+    bits."""
+    plain = mock.patch.object(lora_kernels, "_dropout_grads", wraps=lora_kernels._dropout_grads)
+    glu = mock.patch.object(lora_kernels, "_glu_dropout_grads", wraps=lora_kernels._glu_dropout_grads)
+    with plain as plain_calls, glu as glu_calls:
+        result = run()
+    calls = [(call, 6) for call in plain_calls.call_args_list] + [(call, 7) for call in glu_calls.call_args_list]
+    reads = [(call.args[at] if len(call.args) > at else call.kwargs.get("bits")) is not None for call, at in calls]
+    return result, reads
+
+
+def test_a_recompute_keeps_its_masks_for_the_backward():
+    """Under non-reentrant gradient checkpointing, a layer's recompute keeps the dropout masks its fused forwards
+    rebuild as bits, and the backward right after it reads them in place of drawing them again, wherever a backward
+    inside storing_dropout_bits reads stored ones: the loss and output equal those of a step under
+    HALO_KEEP_DROPOUT_BITS=0, and every gradient those of the step that stores its masks, bit for bit; no bits stay
+    kept after the step, and with the kept bits inverted the A gradients differ. The tiny model's rank runs the Triton
+    kernels, whose binaries on bits and on drawn masks can round an element of an A gradient one bf16 step apart, so
+    the gradients are held to the step that stores its masks."""
+    model = _tiny_model(torch.bfloat16)
+    model.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    tokens = _tokens(70)
+
+    def step():
+        return _model_run(model, "1", tokens)
+
+    with mock.patch.dict(os.environ, {"HALO_KEEP_DROPOUT_BITS": "0"}):
+        drawn, drawn_reads = _dropout_backward_reads(step)
+    kept, kept_reads = _dropout_backward_reads(step)
+    assert not dropout_mask._kept, "bits stayed kept after the step"
+    with storing_dropout_bits():
+        stored, stored_reads = _dropout_backward_reads(step)
+    assert drawn_reads and not any(drawn_reads), "a backward under HALO_KEEP_DROPOUT_BITS=0 read bits"
+    assert any(stored_reads) and kept_reads == stored_reads, f"reads of kept bits {kept_reads}, stored {stored_reads}"
+    assert torch.equal(kept[0], drawn[0]) and torch.equal(kept[1], drawn[1]), "the loss or output differs"
+    assert kept[2].keys() == stored[2].keys()
+    for name, grad in kept[2].items():
+        assert torch.equal(grad, stored[2][name]), f"{name}'s gradient differs from the stored masks' step"
+    take = lora_kernels.take_kept_bits
+
+    def inverted(shape, draws):
+        bits = take(shape, draws)
+        return None if bits is None else ~bits
+
+    with mock.patch.object(lora_kernels, "take_kept_bits", inverted):
+        other = step()
+    assert any(not torch.equal(other[2][name], grad) for name, grad in kept[2].items() if "lora_A" in name), (
+        "the A gradients ignored the kept bits"
+    )
 
 
 def test_the_fold_relays_every_frozen_weight_in_address_order():
@@ -1613,6 +1739,12 @@ def run(ctx) -> dict:
             f"gluon_glu_backward_is_triton[{rows}x{width}]",
             lambda r=rows, w=width: test_the_gluon_glu_dropout_backward_is_the_triton_kernels(r, w),
         )
+    for rows, width in GLU_GLUON_SHAPES:
+        record_check(
+            checks,
+            f"gluon_glu_backward_forward_bits[{rows}x{width}]",
+            lambda r=rows, w=width: test_the_gluon_glu_backward_on_forward_bits_is_the_drawn_one(r, w),
+        )
     record_check(
         checks, "gluon_glu_backward_captured", test_a_captured_gluon_glu_dropout_backward_replays_the_eager_gradients
     )
@@ -1647,6 +1779,12 @@ def run(ctx) -> dict:
             record_check(
                 checks, f"bits[{kind}]{shape[:2]}", lambda: test_masks_stored_as_bits_change_no_result(kind, shape)
             )
+    for kind, shape in KEPT_FOLD_SHAPES:
+        record_check(
+            checks,
+            f"kept_bits[{kind}]{shape[:2]}",
+            lambda k=kind, s=shape: test_a_folded_recompute_keeps_its_masks_for_the_backward(k, s),
+        )
     record_check(checks, "fold_relays_in_address_order", test_the_fold_relays_every_frozen_weight_in_address_order)
     record_check(checks, "relay_refusals", test_the_relay_refuses_a_weight_twice_or_a_trainable_one)
     record_check(checks, "fold_b_copies", test_the_fold_copies_each_b_beside_its_weight)
@@ -1663,6 +1801,7 @@ def run(ctx) -> dict:
             f"checkpointing[reentrant={reentrant}]",
             lambda: test_checkpointing_matches_the_plain_backward(copy.deepcopy(model), reentrant),
         )
+    record_check(checks, "recompute_keeps_masks", test_a_recompute_keeps_its_masks_for_the_backward)
     record_check(checks, "model_bf16", test_model_in_bf16_is_no_worse_than_upstream)
     record_check(checks, "folded_mlp_glu_from_up", test_the_folded_mlp_takes_its_glu_from_ups_gemm)
     record_check(checks, "hooked_module", lambda: test_a_hooked_module_runs_upstream(copy.deepcopy(model)))
