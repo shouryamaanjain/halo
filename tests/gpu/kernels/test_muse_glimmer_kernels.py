@@ -1740,6 +1740,48 @@ def test_the_last_norm_given_its_rstd_launches_nothing():
         raise AssertionError(f"sandwich_residual left the sum unwritten given {sorted(kwargs)}")
 
 
+def test_the_passing_norm_writes_its_input_grad_into_a_given_buffer():
+    """Given a buffer for the gradient of the input it passes on, a norm's backward writes that gradient there and
+    returns it there, equal bit for bit to the one it makes alone; a norm on another input leaves the buffer as it was.
+    A buffer of another shape or dtype, or not contiguous, raises, and so does one given inside another."""
+    generator = torch.Generator(device="cuda").manual_seed(4)
+    x, cotangent, passed = (
+        torch.randn(2, 48, 136, generator=generator, device="cuda").to(torch.bfloat16) for _ in range(3)
+    )
+    weight = torch.randn(136, generator=generator, device="cuda").to(torch.bfloat16) / 4
+
+    def input_grad(leaf, given):
+        normed, passed_on = sandwich_norm.sandwich_norm(leaf, weight, 1e-6, passes_input=True)
+        with sandwich_norm.writing_input_grad_into(*given) if given else contextlib.nullcontext():
+            (grad,) = torch.autograd.grad((normed, passed_on), leaf, (cotangent, passed))
+        return grad
+
+    alone = input_grad(x.detach().clone().requires_grad_(), None)
+    leaf, buffer = x.detach().clone().requires_grad_(), torch.full_like(x, float("nan"))
+    grad = input_grad(leaf, (leaf, buffer))
+    assert grad.data_ptr() == buffer.data_ptr(), "the norm wrote the input's gradient elsewhere than the buffer given"
+    assert torch.equal(grad, alone), "the input's gradient differs written into the buffer given"
+    buffer = torch.full_like(x, float("nan"))
+    grad = input_grad(x.detach().clone().requires_grad_(), (x, buffer))
+    assert grad.data_ptr() != buffer.data_ptr() and buffer.isnan().all(), "a norm on another input took the buffer"
+    assert torch.equal(grad, alone), "a norm on another input gave another gradient"
+    wider = torch.empty(2, 48, 136 + 8, device="cuda", dtype=torch.bfloat16)
+    for bad in (buffer[:1], buffer.float(), wider[..., :136]):
+        try:
+            with sandwich_norm.writing_input_grad_into(x, bad):
+                pass
+        except ValueError:
+            continue
+        raise AssertionError(f"writing_input_grad_into took a {bad.dtype} {tuple(bad.shape)} {bad.stride()} buffer")
+    with sandwich_norm.writing_input_grad_into(x, buffer):
+        try:
+            with sandwich_norm.writing_input_grad_into(x, buffer):
+                pass
+        except RuntimeError:
+            return
+    raise AssertionError("writing_input_grad_into took a buffer inside another")
+
+
 def test_the_sigmoid_gate_writes_into_a_wider_buffer():
     """The attention's sigmoid gate written into a view of a wider buffer equals it written alone bit for bit, and so
     do its gradients, taken as laid out in a wider buffer too; a buffer of another shape or of rows out of line raises."""
@@ -1889,6 +1931,9 @@ def run(ctx) -> dict:
     record_check(checks, "norm_into_wider_buffer", test_the_norm_writes_into_a_wider_buffer)
     record_check(checks, "next_norm_into_wider_buffer", test_the_next_norm_writes_into_a_wider_buffer)
     record_check(checks, "last_norm_given_rstd_launches_nothing", test_the_last_norm_given_its_rstd_launches_nothing)
+    record_check(
+        checks, "passing_norm_input_grad_into", test_the_passing_norm_writes_its_input_grad_into_a_given_buffer
+    )
     record_check(checks, "sigmoid_gate_into_wider_buffer", test_the_sigmoid_gate_writes_into_a_wider_buffer)
     model = _tiny_model(torch.float32)
     record_check(checks, "model_fp32", lambda: test_model_matches_upstream_in_fp32(copy.deepcopy(model)))

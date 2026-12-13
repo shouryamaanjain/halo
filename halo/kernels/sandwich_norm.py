@@ -6,7 +6,8 @@ the eager form's. The weights are frozen: the backward returns no weight gradien
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import contextlib
+from collections.abc import Iterable, Iterator
 
 import torch
 import triton
@@ -151,6 +152,47 @@ def _strided_rows(t: torch.Tensor, hidden: int) -> torch.Tensor:
     return _rows(t, hidden)
 
 
+# Inside writing_input_grad_into: the input whose norm's backward writes its gradient into the buffer beside it.
+_input_grad_into: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
+@contextlib.contextmanager
+def writing_input_grad_into(x: torch.Tensor, buffer: torch.Tensor) -> Iterator[None]:
+    """Inside, the backward of the norm that passes ``x`` on writes ``x``'s gradient into ``buffer`` and returns it
+    there, where it would make a tensor of its own: a layer graph's backward, where the gradient arriving at the
+    layer's output and the one it leaves for the input share one buffer, then copies nothing there. The backward may
+    read that buffer until that norm's: with the norm the layer's first call on ``x``, its backward runs after every
+    other one of the layer's, and each row of its kernel reads all it needs before it writes. Raises ``ValueError`` on
+    a buffer not contiguous or not of ``x``'s shape, dtype and device, and ``RuntimeError`` inside another."""
+    global _input_grad_into
+    if _input_grad_into is not None:
+        raise RuntimeError("writing_input_grad_into does not nest: its buffer takes one gradient.")
+    if buffer.shape != x.shape or buffer.dtype != x.dtype or buffer.device != x.device or not buffer.is_contiguous():
+        raise ValueError(
+            f"writing_input_grad_into takes a contiguous buffer of the input's shape, dtype and device: "
+            f"{tuple(buffer.shape)} {buffer.stride()} {buffer.dtype} on {buffer.device} for {tuple(x.shape)} "
+            f"{x.dtype} on {x.device}."
+        )
+    _input_grad_into = (x, buffer)
+    try:
+        yield
+    finally:
+        _input_grad_into = None
+
+
+def _take_input_grad_into(rows: torch.Tensor) -> torch.Tensor | None:
+    """The buffer :func:`writing_input_grad_into` gave the gradient of the input that ``rows`` views, as rows, taken;
+    ``None`` for any other input."""
+    global _input_grad_into
+    if _input_grad_into is None:
+        return None
+    x, buffer = _input_grad_into
+    if rows.data_ptr() != x.data_ptr() or rows.numel() != x.numel() or not rows.is_contiguous():
+        return None
+    _input_grad_into = None
+    return buffer.view(rows.shape)
+
+
 class _SandwichNorm(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -236,7 +278,9 @@ class _SandwichNorm(torch.autograd.Function):
         # The output returned last arrives as its consumer laid it out; the sum beside a next norm, contiguous.
         grad_rows = _rows(grad_out, hidden) if has_next else _strided_rows(grad_out, hidden)
         grad_next_rows = _strided_rows(grad_next, hidden) if has_next else grad_rows
-        dx = torch.empty_like(rows)
+        # Into the buffer writing_input_grad_into gave for the gradient of the input this norm passes on.
+        taken = _take_input_grad_into(rows) if ctx.passes_input else None
+        dx = taken if taken is not None else torch.empty_like(rows)
         # The sum's gradient: the output's own, or with a next norm both of its consumers' summed.
         dsum = torch.empty_like(rows) if has_next else grad_rows
         launch(

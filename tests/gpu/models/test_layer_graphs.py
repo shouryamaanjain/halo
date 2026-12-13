@@ -304,6 +304,46 @@ def test_graphs_replay_the_eager_steps(model, **train) -> None:
     _same_run(_eager(model, steps, **train), graphed)
 
 
+def test_each_backward_graph_writes_the_input_gradient_in_place(model) -> None:
+    """The norm on each layer's input writes the input's gradient into the buffer the arriving gradient shares, and no
+    backward graph's capture copies a gradient there, whether the layer keeps its activations, recomputes around its
+    stash or replays its forward; bit for bit."""
+    steps = _batches(CAPTURE_STEP + 3)
+    eager = _eager(model, steps)
+    capture, copy_ = layer_graphs._LayerGraphs.capture, torch.Tensor.copy_
+    for env, kept, stashing in (
+        ({}, LAYERS, 0),
+        ({"HALO_LAYER_GRAPHS_KEEP": "0"}, 0, LAYERS),
+        ({"HALO_LAYER_GRAPHS_KEEP": "0", "HALO_RECOMPUTE_STASH": "0"}, 0, 0),
+    ):
+        capturing, copied = [], []
+
+        def tracked(graphs, *args, **kwargs):
+            capturing.append(graphs)
+            try:
+                return capture(graphs, *args, **kwargs)
+            finally:
+                capturing.pop()
+
+        def recorded(dst, src, *args, **kwargs):
+            if capturing and dst.data_ptr() == capturing[-1].grad.tensor.data_ptr():
+                copied.append(capturing[-1].index)
+            return copy_(dst, src, *args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(layer_graphs._LayerGraphs, "capture", tracked),
+            mock.patch.object(torch.Tensor, "copy_", recorded),
+        ):
+            graphed, counts = _captured_per_step(copy.deepcopy(model), steps)
+        session = graphed[2]
+        assert counts == [0] * CAPTURE_STEP + [LAYERS] * 3, (env, counts)
+        assert (_kept(session), _stashing(session)) == (kept, stashing), (env, _kept(session), _stashing(session))
+        written = [graphs.grad_written for graphs in _graphs_of(session)]
+        assert all(written) and not copied, (env, written, copied)
+        _same_run(eager, graphed)
+
+
 def test_a_layer_mixing_rebuilt_and_torch_masks_runs_eagerly() -> None:
     """A down projection whose adapter is too wide for the kernels to rebuild its dropout mask, beside projections
     whose masks they rebuild, keeps every layer eager, since one graph would draw both kinds from the same offsets; the
@@ -1562,6 +1602,9 @@ def run(ctx) -> dict:
     model = _model()
     checks: dict[str, bool] = {}
     record_check(checks, "replays_the_eager_steps", lambda: test_graphs_replay_the_eager_steps(model))
+    record_check(
+        checks, "input_grad_in_place", lambda: test_each_backward_graph_writes_the_input_gradient_in_place(model)
+    )
     record_check(checks, "folded_unfolded_gradients", lambda: test_folded_layers_give_the_unfolded_gradients(model))
     record_check(checks, "folded_replays_eager", lambda: test_graphs_replay_the_eager_steps(model, fold=True))
     record_check(

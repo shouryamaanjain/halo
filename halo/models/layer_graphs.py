@@ -20,6 +20,7 @@ from torch.optim.optimizer import register_optimizer_step_post_hook
 from halo.env import env_flag
 from halo.kernels.dropout_mask import drawing_into_graph, fill_draw_buffer, finish_graph_draws, storing_dropout_bits
 from halo.kernels.lora_linear import writing_grads_into
+from halo.kernels.sandwich_norm import writing_input_grad_into
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.recompute_stash import (
     capturing_into_graph,
@@ -401,6 +402,9 @@ class _LayerGraphs:
         # The gradient arriving at the output and the one the backward graph leaves for the input share a buffer, which
         # then holds the next backward's incoming gradient.
         self.grad = session.buffer("grad", hidden_states)
+        # Whether the backward of the norm on the input writes the input's gradient into that buffer itself, so the
+        # backward graph copies nothing there.
+        self.grad_written = False
         dtypes = {p.dtype for p in self.params}
         if len(dtypes) > 1:
             raise RuntimeError(
@@ -461,12 +465,15 @@ class _LayerGraphs:
             return out
 
         def run_backward(out):
-            with writing_grads_into(aliases, param_views):
+            with writing_grads_into(aliases, param_views), writing_input_grad_into(x, self.grad.tensor):
                 grads = torch.autograd.grad(
                     out, (x, *aliases), self.grad.tensor, allow_unused=True, retain_graph=self.keeps
                 )
-            # Last, once the backward read the gradient arriving at the output in the same buffer.
-            self.grad.tensor.copy_(grads[0])
+            # The norm on the input writes its gradient there last, once the backward read the gradient arriving at the
+            # output in the same buffer; any other gradient is copied there then.
+            self.grad_written = grads[0].data_ptr() == self.grad.tensor.data_ptr()
+            if not self.grad_written:
+                self.grad.tensor.copy_(grads[0])
             # A gradient the backward wrote into its view, as a folded projection's, is there already.
             pairs = [
                 (view, g)
