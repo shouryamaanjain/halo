@@ -1,8 +1,8 @@
 """torch's CUDA dropout mask, rebuilt inside a kernel from the generator state ``torch.native_dropout`` draws it from,
 so a kernel makes the mask where it reads it instead of loading a stored one. :func:`draw_dropout` advances the
 generator as that call would; under :func:`drawing_into_graph` a captured draw reads the state from a buffer, and under
-:func:`storing_dropout_bits` a forward stores the masks it rebuilds as bits for its backward, and a checkpoint's
-recompute keeps them for the backward right after it (:func:`keeps_dropout_bits`)."""
+:func:`storing_dropout_bits` a forward stores the masks it rebuilds as bits for its backward, and under
+``HALO_KEEP_DROPOUT_BITS=1`` a checkpoint's recompute keeps them for its backward (:func:`keeps_dropout_bits`)."""
 
 from __future__ import annotations
 
@@ -217,14 +217,14 @@ def _graph_task() -> int:
 def keeps_dropout_bits() -> bool:
     """Whether a fused dropout's forward keeps the masks it rebuilds as bits for :func:`take_kept_bits`: in a
     checkpoint's recompute, outside :func:`storing_dropout_bits` and a CUDA graph capture, the knob
-    ``HALO_KEEP_DROPOUT_BITS`` on (default), read per call. The recompute must save the tensors its forward saved,
-    which held no bits, so the bits wait here for the backward right after it, which reads them in place of drawing
-    the masks again."""
+    ``HALO_KEEP_DROPOUT_BITS`` on (off by default), read per call. The recompute must save the tensors its forward
+    saved, which held no bits, so the bits wait here for the backward right after it, which reads them in place of
+    drawing the masks again."""
     return (
-        _scope.storing == 0
+        env_flag("HALO_KEEP_DROPOUT_BITS", False)
+        and _scope.storing == 0
         and _graph_task() != -1
         and not torch.cuda.is_current_stream_capturing()
-        and env_flag("HALO_KEEP_DROPOUT_BITS", True)
     )
 
 

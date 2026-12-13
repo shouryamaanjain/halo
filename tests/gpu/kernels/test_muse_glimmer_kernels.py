@@ -1442,8 +1442,8 @@ KEPT_FOLD_SHAPES = (
 def test_a_folded_recompute_keeps_its_masks_for_the_backward(kind: str, shape: tuple):
     """Under a non-reentrant checkpoint, folded projections' recompute keeps the dropout masks it rebuilds as bits and
     their backward reads them in place of drawing them again: outputs, low-rank activations, gradients and the
-    generator state after equal those of the calls that store their masks, bit for bit, and no bits stay kept. Under
-    HALO_KEEP_DROPOUT_BITS=0 the backward draws them again."""
+    generator state after equal those of the calls that store their masks, bit for bit, and no bits stay kept, under
+    HALO_KEEP_DROPOUT_BITS=1. Under HALO_KEEP_DROPOUT_BITS=0, the default, the backward draws them again."""
     _, folded, x, cotangents = _fold_linears(kind, *shape)
     name = f"{kind}{shape[:2]}"
     stored, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True), store=True)
@@ -1451,7 +1451,8 @@ def test_a_folded_recompute_keeps_its_masks_for_the_backward(kind: str, shape: t
     with mock.patch.dict(os.environ, {"HALO_KEEP_DROPOUT_BITS": "0"}):
         _, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True, checkpointed=True), store=False)
     assert reads and not any(reads), f"{name}: a backward under HALO_KEEP_DROPOUT_BITS=0 read bits"
-    kept, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True, checkpointed=True), store=False)
+    with mock.patch.dict(os.environ, {"HALO_KEEP_DROPOUT_BITS": "1"}):
+        kept, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True, checkpointed=True), store=False)
     assert reads and all(reads), f"{name}: a backward after the recompute drew its masks again"
     assert not dropout_mask._kept, f"{name}: bits stayed kept after the backward"
     what = ("outputs", "low-rank activations", "input gradient", "adapter gradients", "generator state")
@@ -1472,13 +1473,13 @@ def _dropout_backward_reads(run):
 
 
 def test_a_recompute_keeps_its_masks_for_the_backward():
-    """Under non-reentrant gradient checkpointing, a layer's recompute keeps the dropout masks its fused forwards
-    rebuild as bits, and the backward right after it reads them in place of drawing them again, wherever a backward
-    inside storing_dropout_bits reads stored ones: the loss and output equal those of a step under
-    HALO_KEEP_DROPOUT_BITS=0, and every gradient those of the step that stores its masks, bit for bit; no bits stay
-    kept after the step, and with the kept bits inverted the A gradients differ. The tiny model's rank runs the Triton
-    kernels, whose binaries on bits and on drawn masks can round an element of an A gradient one bf16 step apart, so
-    the gradients are held to the step that stores its masks."""
+    """Under non-reentrant gradient checkpointing and HALO_KEEP_DROPOUT_BITS=1, a layer's recompute keeps the dropout
+    masks its fused forwards rebuild as bits, and the backward right after it reads them in place of drawing them
+    again, wherever a backward inside storing_dropout_bits reads stored ones: the loss and output equal those of a
+    step with the knob unset, which reads no bits, and every gradient those of the step that stores its masks, bit
+    for bit; no bits stay kept after the step, and with the kept bits inverted the A gradients differ. The tiny
+    model's rank runs the Triton kernels, whose binaries on bits and on drawn masks can round an element of an A
+    gradient one bf16 step apart, so the gradients are held to the step that stores its masks."""
     model = _tiny_model(torch.bfloat16)
     model.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     tokens = _tokens(70)
@@ -1486,13 +1487,15 @@ def test_a_recompute_keeps_its_masks_for_the_backward():
     def step():
         return _model_run(model, "1", tokens)
 
-    with mock.patch.dict(os.environ, {"HALO_KEEP_DROPOUT_BITS": "0"}):
+    with mock.patch.dict(os.environ):
+        os.environ.pop("HALO_KEEP_DROPOUT_BITS", None)
         drawn, drawn_reads = _dropout_backward_reads(step)
-    kept, kept_reads = _dropout_backward_reads(step)
+    with mock.patch.dict(os.environ, {"HALO_KEEP_DROPOUT_BITS": "1"}):
+        kept, kept_reads = _dropout_backward_reads(step)
     assert not dropout_mask._kept, "bits stayed kept after the step"
     with storing_dropout_bits():
         stored, stored_reads = _dropout_backward_reads(step)
-    assert drawn_reads and not any(drawn_reads), "a backward under HALO_KEEP_DROPOUT_BITS=0 read bits"
+    assert drawn_reads and not any(drawn_reads), "a backward with HALO_KEEP_DROPOUT_BITS unset read bits"
     assert any(stored_reads) and kept_reads == stored_reads, f"reads of kept bits {kept_reads}, stored {stored_reads}"
     assert torch.equal(kept[0], drawn[0]) and torch.equal(kept[1], drawn[1]), "the loss or output differs"
     assert kept[2].keys() == stored[2].keys()
@@ -1504,7 +1507,10 @@ def test_a_recompute_keeps_its_masks_for_the_backward():
         bits = take(shape, draws)
         return None if bits is None else ~bits
 
-    with mock.patch.object(lora_kernels, "take_kept_bits", inverted):
+    with (
+        mock.patch.object(lora_kernels, "take_kept_bits", inverted),
+        mock.patch.dict(os.environ, {"HALO_KEEP_DROPOUT_BITS": "1"}),
+    ):
         other = step()
     assert any(not torch.equal(other[2][name], grad) for name, grad in kept[2].items() if "lora_A" in name), (
         "the A gradients ignored the kept bits"

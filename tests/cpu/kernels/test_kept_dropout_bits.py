@@ -1,6 +1,7 @@
 """The mask bits a checkpoint's recompute keeps for its backward (``halo/kernels/dropout_mask.py``): each goes once to
 the backward that takes it by its draws and input shape, and bits no backward took go when later ones are kept."""
 
+import os
 from unittest import mock
 
 import pytest
@@ -57,18 +58,27 @@ def test_bits_no_backward_took_go_when_later_ones_are_kept() -> None:
 
 
 def test_bits_are_kept_only_in_a_backward() -> None:
-    """Outside a backward no forward is a recompute, so none keeps bits; nor does a recompute under a CUDA graph
-    capture, inside storing_dropout_bits or under HALO_KEEP_DROPOUT_BITS=0."""
-    assert not dropout_mask.keeps_dropout_bits(), "a forward outside a backward keeps bits"
-    with mock.patch.object(dropout_mask, "_graph_task", return_value=3):
-        with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
-            assert not dropout_mask.keeps_dropout_bits(), "a recompute under a CUDA graph capture keeps bits"
-        with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
-            assert dropout_mask.keeps_dropout_bits(), "a recompute keeps no bits"
-            with mock.patch.dict("os.environ", {"HALO_KEEP_DROPOUT_BITS": "0"}):
-                assert not dropout_mask.keeps_dropout_bits(), "HALO_KEEP_DROPOUT_BITS=0 keeps bits"
-            with dropout_mask.storing_dropout_bits():
-                assert not dropout_mask.keeps_dropout_bits(), "a forward storing its bits also keeps them"
+    """Under HALO_KEEP_DROPOUT_BITS=1, a recompute keeps bits. Outside a backward no forward is a recompute, so none
+    keeps bits; nor does a recompute under a CUDA graph capture, inside storing_dropout_bits, under
+    HALO_KEEP_DROPOUT_BITS=0 or with the knob unset."""
+    with mock.patch.dict("os.environ", {"HALO_KEEP_DROPOUT_BITS": "1"}):
+        assert not dropout_mask.keeps_dropout_bits(), "a forward outside a backward keeps bits"
+        with mock.patch.object(dropout_mask, "_graph_task", return_value=3):
+            with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+                assert not dropout_mask.keeps_dropout_bits(), "a recompute under a CUDA graph capture keeps bits"
+            with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+                assert dropout_mask.keeps_dropout_bits(), "a recompute keeps no bits"
+                with mock.patch.dict("os.environ", {"HALO_KEEP_DROPOUT_BITS": "0"}):
+                    assert not dropout_mask.keeps_dropout_bits(), "HALO_KEEP_DROPOUT_BITS=0 keeps bits"
+                with dropout_mask.storing_dropout_bits():
+                    assert not dropout_mask.keeps_dropout_bits(), "a forward storing its bits also keeps them"
+    with (
+        mock.patch.dict("os.environ"),
+        mock.patch.object(dropout_mask, "_graph_task", return_value=3),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+    ):
+        os.environ.pop("HALO_KEEP_DROPOUT_BITS", None)
+        assert not dropout_mask.keeps_dropout_bits(), "a recompute keeps bits with the knob unset"
 
 
 if __name__ == "__main__":
