@@ -5,7 +5,8 @@ labels' view; its memory against the eager form's; and Muse Glimmer's composite 
 transformers' ``ForCausalLMLoss`` computes it, a missing label shift caught. The fused softcapped head against the eager
 head ahead of the kernel, bit for bit, with its argmax hits, in chunks of rows holding one chunk's plane, its gradient
 made in the forward and scaled by the one that arrives, projecting only the rows it is given and NaN where they leave
-out a scored one, alone and as the composite's head, which projects its scored rows."""
+out a scored one, alone and as the composite's head, which projects its scored rows. At the release's shapes, the
+head's products over 1,024 and 1,280 rows on the projection table's kernels, with cuBLAS's bits."""
 
 import copy
 import os
@@ -15,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from transformers.loss.loss_utils import ForCausalLMLoss
 
-from halo.kernels import cross_entropy
+from halo.kernels import cross_entropy, projection_gemm
 from halo.kernels.cross_entropy import (
     fused_cross_entropy_sum,
     resolve_head_rows,
@@ -24,9 +25,11 @@ from halo.kernels.cross_entropy import (
     warm_softcapped_head_kernels,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.projection_gemm import projection_product
 from halo.models.families import muse_glimmer as family
 from halo.models.head_transform import HeadTransform
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY
 
 VOCAB = 202048
@@ -34,6 +37,8 @@ ROWS = 257
 # The release's head: its output multiplier and final softcap, and a hidden width the head tests project from.
 LOGIT_SCALE, SOFTCAP = 0.19611613513818404, 20.0
 HEAD_WIDTH = 512
+# The release's hidden width, the width of the head's gradient GEMM.
+RELEASE_WIDTH = 6656
 # Columns the head inputs tie on every row, and the one of them torch's argmax names.
 TIED_COLUMNS = (5, 17, 100)
 
@@ -316,6 +321,51 @@ def test_softcapped_head_chunks_are_the_eager_head() -> None:
     _assert_within_a_rounding(leaf.grad, want_grad)
 
 
+def test_head_products_take_the_table_at_the_release_shapes() -> None:
+    """On the H100 SXM at the release's head, 202,048 rows of 6,656: the hidden states' gradient over a chunk of 1,024
+    rows and the logits over 1,024 and 1,280 rows run on the projection table's QuACK tiles, the gradient over 1,280
+    rows on cuBLAS's mm, each with the bits of cuBLAS's mm; the fused head over 1,024 rows makes its sum and gradient
+    through the tiles, bit for bit the eager head's."""
+    if not projection_gemm._on_table_gpu(torch.cuda.current_device()):
+        log("SKIP: the table was measured on the H100 SXM")
+        return
+    generator = torch.Generator(device="cuda").manual_seed(4)
+    weight = (torch.randn(VOCAB, RELEASE_WIDTH, device="cuda", generator=generator) * 0.02).to(torch.bfloat16)
+    for rows, tiles in ((1024, 1), (1280, 0)):
+        plane = (torch.randn(rows, VOCAB, device="cuda", generator=generator) * 1e-3).to(torch.bfloat16)
+        out = torch.empty(rows, RELEASE_WIDTH, device="cuda", dtype=torch.bfloat16)
+        with mock.patch.object(projection_gemm, "_quack_product", wraps=projection_gemm._quack_product) as quack:
+            projection_product(plane, weight, out, beta=0.0)
+        assert quack.call_count == tiles, (rows, quack.call_count)
+        assert torch.equal(out, torch.mm(plane, weight)), f"the gradient over {rows} rows differs from cuBLAS's mm"
+    for rows in (1024, 1280):
+        states = torch.randn(rows, RELEASE_WIDTH, device="cuda", generator=generator).to(torch.bfloat16)
+        logits = torch.empty(rows, VOCAB, device="cuda", dtype=torch.bfloat16)
+        with mock.patch.object(projection_gemm, "_quack_product", wraps=projection_gemm._quack_product) as quack:
+            projection_product(states, weight.t(), logits, beta=0.0)
+        assert quack.call_count == 1, (rows, quack.call_count)
+        assert torch.equal(logits, torch.mm(states, weight.t())), f"the logits over {rows} rows differ from cuBLAS's"
+    del plane, out, logits
+    hidden = torch.randn(1, 1024, RELEASE_WIDTH, device="cuda", generator=generator).to(torch.bfloat16)
+    targets = torch.randint(VOCAB, (1024,), device="cuda", generator=generator)
+    targets[1::7] = LABEL_IGNORE_INDEX
+    scale = 1 / 171
+
+    def run(head) -> tuple[torch.Tensor, torch.Tensor]:
+        leaf = hidden.detach().requires_grad_()
+        total = head(leaf, weight, targets)[0]
+        (total * scale).backward()
+        return total.detach(), leaf.grad
+
+    want_total, want = run(_eager_head)
+    with mock.patch.object(projection_gemm, "_quack_product", wraps=projection_gemm._quack_product) as quack:
+        got_total, got = run(lambda *args: _fused_head(*args, scale=scale))
+    assert quack.call_count == 2, quack.call_count
+    assert torch.equal(got_total, want_total), (got_total.item(), want_total.item())
+    differ = int((got != want).sum())
+    assert differ == 0, f"{differ} of {got.numel()} gradient elements differ from the eager head's"
+
+
 def test_softcapped_head_scales_its_gradient_in_the_backward() -> None:
     """The gradient the forward makes for its scale is the eager head's at that scale, bit for bit, and a backward at
     another scale gets it times their ratio, a second backward through the graph too."""
@@ -525,6 +575,7 @@ def run(ctx) -> dict:
     record_check(checks, "head_warm_up_takes_trainable_weight", test_head_warm_up_takes_a_weight_that_requires_grad)
     record_check(checks, "head_chunks_take_warmed_row_counts", test_head_chunks_take_the_warmed_row_counts)
     record_check(checks, "softcapped_head_chunks_are_eager", test_softcapped_head_chunks_are_the_eager_head)
+    record_check(checks, "head_products_take_the_table", test_head_products_take_the_table_at_the_release_shapes)
     record_check(
         checks, "softcapped_head_scales_its_gradient", test_softcapped_head_scales_its_gradient_in_the_backward
     )

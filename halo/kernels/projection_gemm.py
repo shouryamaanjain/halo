@@ -156,6 +156,22 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
         (1024, QuackTile(128, 192, pingpong=True)),
         (8192, None),
     ),
+    # The fused head's product of the hidden states' gradient (cross_entropy's chunks of 768 to 1,536 rows, by 256):
+    # a chunk's logits' gradient times the head as stored, 202,048 deep. Timed alone in CUDA graphs of 6 calls, 5
+    # rounds in rotating order: at 1,024 rows QuACK's 256 x 208 tile in clusters of 1 x 2 took 3.51 ms to cuBLAS's
+    # 4.65 ms; at 768, 1,280 and 1,536 rows none of 7 QuACK tiles beat cuBLAS's pick.
+    (6656, 202048, True): (
+        (1024, QuackTile(256, 208, cluster_m=1, cluster_n=2)),
+        (1280, None),
+    ),
+    # Its logits' product, the head transposed, 6,656 deep, timed the same way: QuACK's ping-pong tiles 128 rows tall
+    # took 6.3% less time than cuBLAS's pick at 1,024 rows and 9.0% less at 1,280; at 768 and 1,536 rows the best
+    # tile's rounds overlapped cuBLAS's.
+    (202048, 6656, False): (
+        (1024, QuackTile(128, 208, pingpong=True)),
+        (1280, QuackTile(128, 192, pingpong=True)),
+        (1536, None),
+    ),
 }
 
 # By the output's width n and the inner size k, the tile of the product whose epilogue writes the SiLU GLU of the gate

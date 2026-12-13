@@ -15,6 +15,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait
 
+from halo.kernels.projection_gemm import projection_product
 from halo.kernels.triton_launch import launch, waits_on_grid
 
 # Columns a program streams per iteration (forward) or writes (backward).
@@ -272,8 +273,9 @@ class _SoftcappedHeadCrossEntropySum(torch.autograd.Function):
         for start, stop in chunks:
             index = slice(start, stop) if rows is None else rows[start:stop]
             chunk_targets = targets[index]
-            # F.linear's own product on a contiguous input: the same mm, so the same logits.
-            raw = torch.mm(flat[index], weight.t(), out=plane[: stop - start])
+            # F.linear's own mm on a contiguous input, or the tile projection_gemm's table names for the chunk's rows,
+            # which gives its bits: the same logits.
+            raw = projection_product(flat[index], weight.t(), plane[: stop - start], beta=0.0)
             outputs = (row_max, logsum, chunk_losses, chunk_hits, raw.stride(0), vocab, logit_scale, 1.0 / softcap)
             launch(
                 _cross_entropy_fwd_kernel,
@@ -309,10 +311,11 @@ class _SoftcappedHeadCrossEntropySum(torch.autograd.Function):
             )
             losses[index] = chunk_losses[: stop - start]
             hits[index] = chunk_hits[: stop - start]
+            # On projection_gemm's table, which names the kernel by the chunk's rows: cuBLAS's mm or a QuACK tile.
             if rows is None:
-                torch.mm(raw, weight, out=grad[index])
+                projection_product(raw, weight, grad[index], beta=0.0)
             else:
-                grad.index_copy_(0, index, torch.mm(raw, weight))
+                grad.index_copy_(0, index, projection_product(raw, weight))
         # Summed over every row in order, as the projection of every row sums.
         total = losses.sum()
         complete = None
@@ -428,16 +431,16 @@ def warm_fused_cross_entropy_kernels(device: torch.device, dtype: torch.dtype, v
 @torch.no_grad()
 def warm_softcapped_head_kernels(weight: torch.Tensor) -> None:
     """Load the kernels of the fused head's two products over ``weight`` ``[vocab, hidden]`` at each row count a chunk
-    takes over a multiple of ``_HEAD_ROW_QUANTUM`` rows, since cuBLAS picks a kernel by the row count, and of
-    :func:`resolve_head_rows`'s sort over a short and a long batch. Without autograd: a weight still requires grad at
-    load, before training freezes it, and a product into ``out`` refuses one that does. Rank-local."""
+    takes over a multiple of ``_HEAD_ROW_QUANTUM`` rows, since cuBLAS and projection_gemm's table pick a kernel by the
+    row count, and of :func:`resolve_head_rows`'s sort over a short and a long batch. Without autograd: a weight still
+    requires grad at load, before training freezes it, and a product into ``out`` refuses one that does. Rank-local."""
     vocab, width = weight.shape
     counts = range(_HEAD_MIN_CHUNK_ROWS, _HEAD_CHUNK_ROWS + 1, _HEAD_ROW_QUANTUM)
     plane = torch.zeros(counts[-1], vocab, device=weight.device, dtype=weight.dtype)
     hidden = torch.zeros(counts[-1], width, device=weight.device, dtype=weight.dtype)
     for rows in counts:
-        torch.mm(hidden[:rows], weight.t(), out=plane[:rows])
-        torch.mm(plane[:rows], weight)
+        projection_product(hidden[:rows], weight.t(), plane[:rows], beta=0.0)
+        projection_product(plane[:rows], weight)
     # Every target ignored, so the index takes a sort: torch sorts a short row and a long one on different kernels.
     for rows in (1024, 1 << 16):
         resolve_head_rows(torch.full((rows,), -1, device=weight.device, dtype=torch.long), -1)
