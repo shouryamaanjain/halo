@@ -303,8 +303,9 @@ class _PreparedLaunch(NamedTuple):
 
 
 class _DeferredStep(NamedTuple):
-    """What a deferred :meth:`AdamWBF16.step` leaves for :meth:`AdamWBF16.flush`, with the gradients its launches read,
-    which Hugging Face's ``zero_grad`` drops from the parameters before the flush."""
+    """What a deferred :meth:`AdamWBF16.step` leaves for :meth:`AdamWBF16.flush`, with one gradient of each allocation
+    its launches read, which keeps that memory for them once Hugging Face's ``zero_grad`` drops the gradients from the
+    parameters before the flush."""
 
     launches: list[_PreparedLaunch]
     grad_scale: Tensor | None
@@ -533,7 +534,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         prepared: list[_PreparedLaunch] = []
         fused_params = []
-        held_grads = []
+        # One gradient per allocation keeps the memory the launches read. A layer graph's parameters' gradients are
+        # views of one flat copy, so the flush, where the device waits on the host, drops one tensor per layer rather
+        # than one per parameter.
+        held_grads: dict[int, Tensor] = {}
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -556,7 +560,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     launch = pending[update.group_key]
                     launch.append(update)
                     if self._defers:
-                        held_grads.append(update.tensors[1])
+                        grad = update.tensors[1]
+                        held_grads.setdefault(grad.untyped_storage().data_ptr(), grad)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
                         if self._defers:
                             prepared.append(_prepare_fused_launch(launch))
@@ -611,7 +616,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             elif launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)
         if self._defers and fused_params:
-            self._deferred = _DeferredStep(prepared, grad_scale, skip, fused_params, held_grads)
+            self._deferred = _DeferredStep(prepared, grad_scale, skip, fused_params, list(held_grads.values()))
         elif fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

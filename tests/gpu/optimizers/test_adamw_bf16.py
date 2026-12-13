@@ -10,6 +10,7 @@ from unittest import mock
 
 import torch
 import torch.nn as nn
+from torch._utils import _unflatten_dense_tensors
 from torch.distributed.checkpoint.state_dict import _init_optim_state
 from transformers import TrainerControl
 
@@ -634,6 +635,44 @@ def test_a_deferred_step_matches_one_launched_inside_it():
     print(f"  {len(base)} parameters over 4 steps: deferred and immediate bit-identical")
 
 
+def test_a_deferred_step_holds_one_gradient_per_allocation():
+    """A deferred step whose gradients are views of two flat copies, as a layer graph hands them out, beside one
+    gradient of its own, holds three tensors, which keep the memory its launches read: once the gradients are dropped,
+    tensors of the flat copies' sizes filled with NaN land in no memory the flush reads, and its weights are those of a
+    step at once, bit for bit."""
+    torch.manual_seed(0)
+    base = [torch.randn(shape, device="cuda").to(torch.bfloat16) for shape in [(4099,), (33, 65), (1024,), (17,)] * 10]
+    grads = [torch.randn_like(t) for t in base]
+    parts = (grads[1:20], grads[20:])
+    results = []
+    for defer in (False, True):
+        params = [nn.Parameter(t.clone()) for t in base]
+        optimizer = AdamWBF16([(f"p{i}", p) for i, p in enumerate(params)], lr=1e-2)
+        optimizer.defer_steps(defer)
+        flats = [torch.cat([g.reshape(-1) for g in part]) for part in parts]
+        pairs = zip(flats, parts, strict=True)
+        views = [view for flat, part in pairs for view in _unflatten_dense_tensors(flat, part)]
+        sizes = [flat.numel() for flat in flats]
+        params[0].grad = grads[0].clone()
+        for p, view in zip(params[1:], views, strict=True):
+            p.grad = view
+        del flats, views
+        optimizer.step()
+        if defer:
+            held = len(optimizer._deferred.grads)
+            assert held == 3, f"the deferred step holds {held} gradients of 3 allocations"
+        # Hugging Face's model.zero_grad().
+        for p in params:
+            p.grad = None
+        scratch = [torch.full((size,), float("nan"), device="cuda", dtype=torch.bfloat16) for size in sizes]
+        optimizer.flush()
+        del scratch
+        results.append([p.detach().clone() for p in params])
+    mismatched = sum(not torch.equal(a, b) for a, b in zip(*results, strict=True))
+    assert not mismatched, f"{mismatched} weights differ between the deferred and the immediate steps"
+    print(f"  {len(base)} parameters on 3 allocations: the deferred step holds 3 gradients, bit-identical weights")
+
+
 def _pending_step(grad: torch.Tensor) -> tuple[nn.Parameter, AdamWBF16, torch.Tensor]:
     """A parameter whose deferred step from ``grad`` has not run, its optimizer, and the weight a step at once gives."""
     torch.manual_seed(1)
@@ -744,6 +783,9 @@ def run(ctx) -> dict:
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
     record_check(checks, "deferred_step_matches_immediate", test_a_deferred_step_matches_one_launched_inside_it)
+    record_check(
+        checks, "deferred_step_holds_one_grad_per_allocation", test_a_deferred_step_holds_one_gradient_per_allocation
+    )
     record_check(checks, "reads_launch_a_deferred_step", test_reads_of_the_state_launch_a_deferred_step_first)
     record_check(
         checks,
