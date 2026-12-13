@@ -318,9 +318,13 @@ class _LowRanks:
             self.recorded.append(low_rank)
 
     def buffer(self, like: torch.Tensor) -> torch.Tensor:
-        """The recorded activations as one flat tensor, empty in ``like``'s dtype without any."""
+        """The recorded activations as one flat tensor, empty in ``like``'s dtype without any. Activations of one width
+        concatenate along their rows in one launch, the column windows of the fold buffers among them; flattening each
+        first would copy each window in a launch of its own and then the whole again."""
         if not self.recorded:
             return like.new_empty(0)
+        if len({low_rank.shape[-1] for low_rank in self.recorded}) == 1:
+            return torch.cat([low_rank.reshape(-1, low_rank.shape[-1]) for low_rank in self.recorded]).view(-1)
         return torch.cat([low_rank.reshape(-1) for low_rank in self.recorded])
 
     def verify_taken(self) -> None:
