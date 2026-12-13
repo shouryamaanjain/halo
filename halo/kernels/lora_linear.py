@@ -957,7 +957,7 @@ def _dropout_grad_gluon_kernel(
             g2_ptr, x_s, held_s, g_s, g1_s, g2_s, BLOCK_M, ACCUMULATE, ADAPTERS, TILE_L, G_L,
         )  # fmt: skip
     shifts = gl.expand_dims(gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, MMA)).to(WORD), 0)
-    rows_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, MMA))
+    rows_t = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, TILE_L))
     cols_m = gl.expand_dims(col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, MMA)), 0)
     zero = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, MMA)
     acc = warpgroup_mma_init(gl.zeros([RANK, BLOCK_N], gl.float32, MMA))
@@ -1040,7 +1040,6 @@ def _dropout_grad_gluon_kernel(
             product, product1 = warpgroup_mma_wait(2, deps=[product, product1])
         else:
             product, product1, product2 = warpgroup_mma_wait(3, deps=[product, product1, product2])
-        rows = row0 + rows_m
         # The eager form rounds each low-rank product before the dropout's backward scales it, and each sum.
         dropped = ((product * low_rank_scale).to(dtype).to(gl.float32) * factor).to(dtype)
         if ACCUMULATE:
@@ -1052,8 +1051,11 @@ def _dropout_grad_gluon_kernel(
         if ADAPTERS > 2:
             term = ((product2 * low_rank_scale).to(dtype).to(gl.float32) * factor2).to(dtype)
             dropped = (dropped.to(gl.float32) + term.to(gl.float32)).to(dtype)
-        dx_offsets = gl.expand_dims(rows.to(gl.int64), 1) * dx_row + cols_m
-        gl.store(dx_ptr + dx_offsets, dropped, mask=gl.expand_dims(rows < m, 1))
+        # Each thread of the MMA layout holds two adjacent columns, so its stores fill half a 32-byte sector each;
+        # the loads' blocked layout stores whole 16-byte vectors.
+        rows = row0 + rows_t
+        dx_offsets = gl.expand_dims(rows.to(gl.int64), 1) * dx_row + cols_t
+        gl.store(dx_ptr + dx_offsets, gl.convert_layout(dropped, TILE_L), mask=gl.expand_dims(rows < m, 1))
     if ADAPTERS == 1:
         acc = warpgroup_mma_wait(0, deps=[acc])
     elif ADAPTERS == 2:
@@ -1203,7 +1205,7 @@ def _glu_dropout_grad_gluon_kernel(
             dh_ptr, g_s, gate_s, up_s, held_s, BLOCK_M, TILE_L, G_L,
         )  # fmt: skip
     shifts = gl.expand_dims(gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, MMA)).to(WORD), 0)
-    rows_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, MMA))
+    rows_t = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, TILE_L))
     cols_m = gl.expand_dims(col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, MMA)), 0)
     zero = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, MMA)
     acc = warpgroup_mma_init(gl.zeros([RANK, BLOCK_N], gl.float32, MMA))
@@ -1242,11 +1244,12 @@ def _glu_dropout_grad_gluon_kernel(
         dout = (held + dropped.to(gl.float32)).to(dtype).to(gl.float32)
         dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
         dup = dout * activated
-        rows = row0 + rows_m
+        # Stored as _dropout_grad_gluon_kernel stores its input gradient.
+        rows = row0 + rows_t
         ok = gl.expand_dims(rows < m, 1)
         lines = gl.expand_dims(rows.to(gl.int64), 1)
-        gl.store(dgate_ptr + lines * dgate_row + cols_m, dgate.to(dtype), mask=ok)
-        gl.store(dup_ptr + lines * dup_row + cols_m, dup.to(dtype), mask=ok)
+        gl.store(dgate_ptr + lines * dgate_row + cols_t, gl.convert_layout(dgate.to(dtype), TILE_L), mask=ok)
+        gl.store(dup_ptr + lines * dup_row + cols_t, gl.convert_layout(dup.to(dtype), TILE_L), mask=ok)
     acc = warpgroup_mma_wait(0, deps=[acc])
     async_copy.wait_group(0)
     ranks_m = gl.arange(0, RANK, layout=gl.SliceLayout(1, MMA))
@@ -1574,31 +1577,35 @@ def _grad_launch(m: int, k: int, adapters: int, stored: bool) -> tuple[int, int,
 def _gluon_launch(m: int, k: int, adapters: int) -> tuple[int, int, int, int | None] | None:
     """Column tile, warps, ring depth and register cap of :func:`_dropout_grad_gluon_kernel` on a launch drawing the
     masks of ``adapters`` adapters of an input ``m`` rows ``k`` wide, which takes its row tiles and splits from
-    :func:`_grad_launch`; ``None`` where the Triton kernel runs it. Two or three adapters over 2,048 rows, the q, k and
-    v and the gate and up projections at the reference row's eager points: three on 64 x 64 tiles on eight warps with
-    three buffers, 7% to 9% faster a call than the Triton kernel, and two on 64 x 32 tiles on four warps with two
-    buffers, 13% to 14% faster, at 4,096 and 6,144 rows. One adapter ran 2% to 5% slower there, and the stored-bits
-    path 6% to 21% slower at 1,024 and 2,048 rows on every tile, warp count and ring depth tried (CUDA graph replay on
-    the H100, one run each). The tiles are those of ``_tile_rows`` rows where the warm-up sets it."""
+    :func:`_grad_launch`; ``None`` where the Triton kernel runs it. Over 2,048 rows, the reference row's eager points,
+    each launch takes 64 x 32 tiles on four warps: three adapters, q, k and v, with two buffers ran 25% and 26% faster
+    a call than the Triton kernel at 4,096 and 6,144 rows, two, gate and up, 22% and 23% faster, and one up to 4,096
+    wide, o, with three buffers 10% to 11% faster. On 64 x 64 tiles on eight warps with three buffers three adapters
+    ran 24% and 23% faster than the Triton kernel; three buffers ran them 4% to 6% slower than it and two adapters 1%
+    to 2% slower than two buffers, one adapter on two buffers ran 4% to 6% slower than the Triton kernel, and eight
+    warps on 32-column tiles ran every count slower than four (CUDA graph replay on the H100, nine interleaved rounds,
+    each config bit for bit the Triton kernel's). One adapter wider than 4,096 keeps the Triton kernel, as does a
+    launch reading stored bits. The tiles are those of ``_tile_rows`` rows where the warm-up sets it."""
     rows = m if _tile_rows is None else _tile_rows
-    if rows <= 2048 or adapters < 2:
+    if rows <= 2048 or (adapters == 1 and k > 4096):
         return None
-    return (64, 8, 3, None) if adapters == 3 else (32, 4, 2, None)
+    return (32, 4, 3, None) if adapters == 1 else (32, 4, 2, None)
 
 
 def _gluon_glu_launch(m: int, k: int) -> tuple[int, int, int, int | None] | None:
     """Column tile, warps, ring depth and register cap of :func:`_glu_dropout_grad_gluon_kernel` on a call of
     :func:`_glu_dropout_grads` over an input ``m`` rows ``k`` wide drawing its mask again, which takes its row tiles
     and splits from :func:`_grad_launch`; ``None`` where the Triton kernel runs it. Over 2,048 rows, the down
-    projection at the reference row's eager points, 64 x 32 tiles on four warps with two buffers ran 9.7% faster a call
-    than the Triton kernel at 4,096 rows and 3.3% faster at 6,144. That was the fastest of fourteen configs at 4,096
-    rows and within 0.3% of the fastest at 6,144, among 32- and 64-column tiles on four or eight warps with two to four
-    buffers, with and without a register cap, each bit for bit the Triton kernel's (CUDA graph replay on the H100, one
-    run each). The tiles are those of ``_tile_rows`` rows where the warm-up sets it."""
+    projection at the reference row's eager points, 64 x 32 tiles on four warps with three buffers ran 27.6% faster a
+    call than the Triton kernel at 4,096 rows and 27.0% faster at 6,144. Two buffers ran 22.9% and 22.8% faster,
+    four 28.3% and 25.0%, and eight warps with three buffers 28.6% and 26.6% (CUDA graph replay on the H100, nine
+    interleaved rounds, each config bit for bit the Triton kernel's); 64-column tiles on four or eight warps with two
+    buffers ran 0.2% to 3% slower than 32-column ones with two (plain launches, nine rounds). The tiles are those of
+    ``_tile_rows`` rows where the warm-up sets it."""
     rows = m if _tile_rows is None else _tile_rows
     if rows <= 2048:
         return None
-    return 32, 4, 2, None
+    return 32, 4, 3, None
 
 
 def _supports_gluon_grads(

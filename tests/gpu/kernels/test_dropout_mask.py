@@ -31,9 +31,9 @@ SHAPES = ((1, 8), (3, 264), (300, 1000), (2048, 6656), (1024, 19968))
 RATES = (0.05, 0.5, 0.9)
 # A Philox counter (offset / 4) a few draws short of 2**32, so the draws of a later pass carry into the high word.
 HIGH_WORD_OFFSET = 4 * (2**32 - 3)
-# (rows, width, adapters) of backward calls the Gluon kernel takes on Hopper: the reference row's q, k and v and its gate
-# and up at its eager points' row counts, and rows ending mid-tile.
-GLUON_SHAPES = ((4096, 6656, 3), (6144, 6656, 2), (3000, 6656, 3), (2049, 6656, 2))
+# (rows, width, adapters) of backward calls the Gluon kernel takes on Hopper: the reference row's q, k and v, its gate
+# and up and its o at its eager points' row counts, and rows ending mid-tile.
+GLUON_SHAPES = ((4096, 6656, 3), (6144, 6656, 2), (4096, 4096, 1), (3000, 6656, 3), (2049, 6656, 2), (3000, 4096, 1))
 # (rows, width, adapters) of forward calls the Gluon kernel takes on Hopper: the reference row's q, k and v, gate and up,
 # o and down, on rows ending mid-tile.
 # The last two: rows under one row tile at one column tile a split, and sixteen splits of which the last runs 12
