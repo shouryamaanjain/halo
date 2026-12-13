@@ -18,7 +18,8 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.kernels import lora_linear, weight_codec
+from halo.kernels import lora_linear, projection_gemm, weight_codec
+from halo.kernels.projection_gemm import QuackTile
 from halo.models import layer_graphs, recompute_stash
 from halo.models.attention.fa3_varlen import install_flash_attention_3_direct_varlen
 from halo.models.families import muse_glimmer as family
@@ -842,15 +843,23 @@ def test_another_dropout_draw_fails_the_comparison(model) -> None:
 
 @contextlib.contextmanager
 def _counting_stashed_projections():
-    """A list each projection given a known output appends to: a LoRA one, or the attention's plain gate."""
+    """A list each projection given a known output appends to: a LoRA one, or the attention's plain gate, alone or as
+    the gate and up pair whose up GEMM writes the GLU."""
     taken = []
-    linears = family.shared_input_linears
+    linears, silu_glu = family.shared_input_linears, family.shared_input_silu_glu
 
     def counted(x, weights, known=None, known_low_ranks=None):
         taken.extend(1 for given in known or () if given is not None)
         return linears(x, weights, known, known_low_ranks)
 
-    with mock.patch.object(family, "shared_input_linears", counted):
+    def counted_glu(x, weights, then, known=None, known_low_ranks=None):
+        taken.extend(1 for given in known or () if given is not None)
+        return silu_glu(x, weights, then, known, known_low_ranks)
+
+    with (
+        mock.patch.object(family, "shared_input_linears", counted),
+        mock.patch.object(family, "shared_input_silu_glu", counted_glu),
+    ):
         yield taken
 
 
@@ -1267,6 +1276,45 @@ def test_folded_layers_give_the_unfolded_gradients(model) -> None:
     )
 
 
+@contextlib.contextmanager
+def _glu_from_up():
+    """Tables that name a QuACK tile for the folded up's product at the tiny model's widths, with the GLU's epilogue,
+    and a mock that counts the epilogue's calls."""
+    config = TINY_MUSE_GLIMMER_TEXT_CONFIG
+    tile, key = QuackTile(256, 208), (config["intermediate_size"], config["hidden_size"] + RANK)
+    tables = {"_TABLE": {**projection_gemm._TABLE, (*key, False): ((1, tile),)}, "_GLU_TABLE": {key: ((1, tile),)}}
+    with (
+        mock.patch.multiple(projection_gemm, **tables),
+        mock.patch.object(projection_gemm, "_silu_glu_gemm", wraps=projection_gemm._silu_glu_gemm) as glu,
+    ):
+        yield glu
+
+
+def test_up_writing_the_glu_replays_and_recomputes_bit_for_bit(model) -> None:
+    """Where up's folded GEMM writes the SiLU GLU, each eager forward and recompute takes it from there, so do the
+    captures, kept and recomputing, and an eager recompute given gate's output from the stash runs up's GEMM on it; the
+    steps match the eager ones bit for bit."""
+    steps = _batches(CAPTURE_STEP + 2)
+    with _glu_from_up() as glu:
+        eager = _eager(model, steps, fold=True)
+        assert glu.call_count == 2 * LAYERS * len(steps), f"{glu.call_count} GLUs from up's GEMM eagerly"
+        for keep in ("1", "0"):
+            glu.reset_mock()
+            with mock.patch.dict(os.environ, {"HALO_LAYER_GRAPHS_KEEP": keep}):
+                graphed, counts = _captured_per_step(copy.deepcopy(model), steps, fold=True)
+            assert counts[CAPTURE_STEP:] == [LAYERS] * 2, (keep, counts)
+            assert glu.call_count > 2 * LAYERS * CAPTURE_STEP, f"keep {keep}: no capture wrote the GLU in up's GEMM"
+            _same_run(eager, graphed)
+        # The first layer stashes down's and gate's outputs and every other layer down's alone.
+        steps = _batches(STASH_STEP + 2)
+        eager = _eager(model, steps, fold=True)
+        limit = STASH_SIZES[0] + STASH_SIZES[1] + (LAYERS - 1) * FIRST_STASH_BYTES
+        with mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, headroom: limit):
+            stashed, counts = _stashed_per_step(copy.deepcopy(model), steps, fold=True)
+        assert counts == [0] * STASH_STEP + [LAYERS + 1] * 2, counts
+        _same_run(eager, stashed)
+
+
 def test_held_weights_come_back_ahead_or_at_their_recompute(model) -> None:
     """A layer's recompute starts copying back the held weights the backward reads next once the stash freed their
     room, so both held layers' copies start ahead of their recompute; copied back only at their recompute, the steps
@@ -1467,6 +1515,9 @@ def run(ctx) -> dict:
     record_check(checks, "another_step_restarts_the_count", lambda: test_another_step_restarts_the_count(model))
     record_check(checks, "mixed_masks_run_eagerly", test_a_layer_mixing_rebuilt_and_torch_masks_runs_eagerly)
     record_check(checks, "backward_hook_runs_eagerly", lambda: test_a_layer_with_a_backward_hook_runs_eagerly(model))
+    record_check(
+        checks, "up_writes_the_glu", lambda: test_up_writing_the_glu_replays_and_recomputes_bit_for_bit(model)
+    )
     record_check(
         checks, "rebuilds_as_captured", lambda: test_each_backward_rebuilds_its_activations_as_the_capture_chose(model)
     )

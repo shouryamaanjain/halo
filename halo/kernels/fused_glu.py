@@ -1,7 +1,8 @@
 """Fused GLU combines for MoE expert compute: one row-strided Triton kernel pair serves SiLU, tanh-GELU and the clamped
 SwiGLU family. :meth:`GluCombine.packed` reads a fused ``[gate | up]`` projection in place and returns its gradient as
 one buffer, so the expert path copies on neither side of the activation. A combine can write its output into rows of a
-wider buffer, and the backward reads the output's gradient in whatever row layout it comes."""
+wider buffer, and the backward reads the output's gradient in whatever row layout it comes. A combine a GEMM's epilogue
+wrote already runs only the backward."""
 
 from __future__ import annotations
 
@@ -283,7 +284,7 @@ def _glu_backward(
 class _FusedGLU(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, into: torch.Tensor | None
+        ctx, gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, into: torch.Tensor | None, written: bool
     ) -> torch.Tensor:
         shape = gate.shape
         gate2d, up2d = _as_rows(gate), _as_rows(up)
@@ -295,9 +296,11 @@ class _FusedGLU(torch.autograd.Function):
                     f"A GLU combine writes into a buffer of its gate's shape, dtype and device whose rows are "
                     f"row-major, not a {into.dtype} {tuple(into.shape)} one of strides {into.stride()}."
                 )
+        elif written:
+            raise ValueError("A GLU combine written by a GEMM's epilogue is read from the buffer given as into.")
         ctx.save_for_backward(gate2d, up2d)
         ctx.combine, ctx.shape = combine, shape
-        return _glu_forward(gate2d, up2d, combine, out).view(shape)
+        return (out if written else _glu_forward(gate2d, up2d, combine, out)).view(shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -307,7 +310,7 @@ class _FusedGLU(torch.autograd.Function):
             torch.empty_like(up, memory_format=torch.contiguous_format),
         )
         _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine)
-        return dgate.view(ctx.shape), dup.view(ctx.shape), None, None
+        return dgate.view(ctx.shape), dup.view(ctx.shape), None, None, None
 
 
 class _FusedPackedGLU(torch.autograd.Function):
@@ -373,11 +376,17 @@ class GluCombine:
             return "gptoss"
         return "silu_then_clamp" if self.clamp_activated else "clamped_silu"
 
-    def __call__(self, gate: torch.Tensor, up: torch.Tensor, into: torch.Tensor | None = None) -> torch.Tensor:
+    def __call__(
+        self, gate: torch.Tensor, up: torch.Tensor, into: torch.Tensor | None = None, *, written: bool = False
+    ) -> torch.Tensor:
         """The combine of ``gate`` and ``up``. On the kernel it is written into ``into`` where given, a view of
-        ``gate``'s shape whose rows may sit apart in a wider buffer; the eager combine returns a tensor of its own."""
+        ``gate``'s shape whose rows may sit apart in a wider buffer; the eager combine returns a tensor of its own.
+        ``written``: ``into`` holds the combine already, as the SiLU one a GEMM's epilogue writes (glu_epilogue), so
+        the forward runs nothing and the backward runs the kernel's."""
         if gate.is_cuda and fused_glu_enabled():
-            return _FusedGLU.apply(gate, up, self, into)
+            return _FusedGLU.apply(gate, up, self, into, written)
+        if written:
+            raise ValueError("A GLU combine written by a GEMM's epilogue takes the kernel's backward, which is off.")
         return self._eager(gate, up)
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:

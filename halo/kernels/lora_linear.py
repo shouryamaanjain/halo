@@ -40,7 +40,7 @@ from halo.kernels.dropout_mask import (
     stores_dropout_bits,
     supports_dropout_draw,
 )
-from halo.kernels.projection_gemm import folds_lora_at, projection_product
+from halo.kernels.projection_gemm import folds_lora_at, projection_glu_product, projection_product
 from halo.kernels.triton_launch import launch
 
 # The row counts past which a launch of the fused backward or the fused dropout and A product takes other tiles; the
@@ -1806,6 +1806,18 @@ def _fold_rows(x: torch.Tensor, layout: _FoldLayout) -> tuple[torch.Tensor, torc
     return rows, torch.as_strided(rows, (rows.shape[0], layout.total), (layout.total, 1), start)
 
 
+def _glu_product(
+    a: torch.Tensor, b: torch.Tensor, gate: torch.Tensor, then: Sequence[LinearWeights]
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
+    """The SiLU GLU of ``gate`` and ``a @ b``, written into an input :func:`folded_input` lays out for ``then`` or a
+    new one, and the product, where ``projection_glu_product`` runs them; ``(None, None)`` otherwise."""
+    hidden = folded_input(gate, then) if then else None
+    hidden = torch.empty(gate.shape, device=gate.device, dtype=gate.dtype) if hidden is None else hidden
+    width = gate.shape[-1]
+    up = projection_glu_product(a, b, gate.reshape(-1, width), hidden.view(-1, width))
+    return (None, None) if up is None else (hidden, up)
+
+
 class _Folded(torch.autograd.Function):
     """The linears of :func:`shared_input_linears` with each LoRA B product folded into its base GEMM along the inner
     dimension, on an input :func:`folded_input` laid out: a gate and up pair on ``[s * low_gate | x | s * low_up]``
@@ -1813,10 +1825,12 @@ class _Folded(torch.autograd.Function):
     over ``[W_i | 0 | B_i]``, frozen linears beside them reading ``x`` alone. Each LoRA output is one GEMM, with no
     product of the low-rank activation stored and read back. The backward writes every product's input gradient into
     one buffer of the input's layout, the first product over all of it and the rest added over their own columns, which
-    leaves each adapter's ``grad @ B`` in its low-rank columns and the input gradient beside them."""
+    leaves each adapter's ``grad @ B`` in its low-rank columns and the input gradient beside them. Given ``glu_then``,
+    the linears the pair's GLU feeds, up's GEMM also writes the SiLU GLU of gate's output and its own where
+    :func:`_glu_product` runs it, returned last, else ``None`` there."""
 
     @staticmethod
-    def forward(ctx, x, rank, layout, rate, *tensors):
+    def forward(ctx, x, rank, layout, rate, glu_then, *tensors):
         scaling, dropout_p = rate
         linears = [tensors[start : start + _PER_LINEAR] for start in range(0, len(tensors), _PER_LINEAR)]
         lora = [index for index, (_, a, *_) in enumerate(linears) if a is not None]
@@ -1857,12 +1871,18 @@ class _Folded(torch.autograd.Function):
             lows = tuple(given)
         folded = dict(zip(lora, zip(buffers, layout.windows, strict=True), strict=True))
         outs = []
+        hidden = None
         for index, (weight, _, _, known, _) in enumerate(linears):
             if known is not None:
                 outs.append(known)
             elif index in folded:
                 buffer, (start, stop) = folded[index]
-                outs.append(projection_product(padded[:, start:stop], buffer.t()).view(*shape[:-1], -1))
+                out = None
+                if glu_then is not None and index == 1:
+                    hidden, out = _glu_product(padded[:, start:stop], buffer.t(), outs[0], glu_then)
+                if out is None:
+                    out = projection_product(padded[:, start:stop], buffer.t())
+                outs.append(out.view(*shape[:-1], -1))
             else:
                 outs.append(projection_product(rows, weight.t()).view(*shape[:-1], -1))
         ctx.save_for_backward(rows, *lows, *(() if bits is None else (bits,)))
@@ -1871,9 +1891,9 @@ class _Folded(torch.autograd.Function):
         # found again from the base weights, which the recompute stash may point elsewhere in between.
         ctx.weights = tuple((weight, a, b) for weight, a, b, _, _ in linears)
         ctx.lora, ctx.layout, ctx.shape, ctx.rank, ctx.scaling, ctx.draws = lora, layout, shape, rank, scaling, draws
-        ctx.mark_non_differentiable(*lows)
+        ctx.mark_non_differentiable(*lows, *(() if hidden is None else (hidden,)))
         ctx.set_materialize_grads(False)
-        return (*outs, *lows)
+        return (*outs, *lows, *(() if glu_then is None else (hidden,)))
 
     @staticmethod
     @once_differentiable
@@ -1912,14 +1932,58 @@ class _Folded(torch.autograd.Function):
         needs = ctx.needs_input_grad
         out = []
         for index, (_, _, b) in enumerate(ctx.weights):
-            first = 4 + index * _PER_LINEAR
+            first = 5 + index * _PER_LINEAR
             if index not in lora:
                 out += [None] * _PER_LINEAR
                 continue
             position = lora.index(index)
             db = torch.addmm(b, flat[index].t(), lows[position], beta=0) if needs[first + 2] else None
             out += [None, das[position] if needs[first + 1] else None, db, None, None]
-        return dx.view(ctx.shape) if needs[0] else None, None, None, None, *out
+        return dx.view(ctx.shape) if needs[0] else None, None, None, None, None, *out
+
+
+def _shared_input(
+    x: torch.Tensor,
+    linears: Sequence[LinearWeights],
+    known: Sequence[torch.Tensor | None] | None,
+    known_low_ranks: Sequence[torch.Tensor | None] | None,
+    glu_then: tuple[LinearWeights, ...] | None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor | None], torch.Tensor | None]:
+    count = len(linears)
+    known = (None,) * count if known is None else known
+    known_low_ranks = (None,) * count if known_low_ranks is None else known_low_ranks
+    tensors = []
+    for linear, given, given_low_rank in zip(linears, known, known_low_ranks, strict=True):
+        if linear.lora_a is None and given_low_rank is not None:
+            raise ValueError("shared_input_linears was given a known low-rank activation for a frozen linear.")
+        tensors += (linear.weight, linear.lora_a, linear.lora_b, given, given_low_rank)
+    rates = tuple((linear.scaling, linear.dropout_p) for linear in linears)
+    on_layout = _on_fold_layout(x, linears)
+    found = _fold_layout(x, linears) if on_layout else None
+    lora = [index for index, linear in enumerate(linears) if linear.lora_a is not None]
+    written = None
+    if found is not None and len({known_low_ranks[index] is None for index in lora}) == 1:
+        rank, layout = found
+        first = linears[lora[0]]
+        # The pair's up GEMM runs after gate's, whose output its epilogue reads.
+        glu = glu_then if layout.key == ("pair", 2) and lora == [0, 1] else None
+        results = _Folded.apply(x, rank, layout, (first.scaling, first.dropout_p), glu, *tensors)
+        if glu is not None:
+            *results, written = results
+    else:
+        if on_layout:
+            if any(low_rank is not None for low_rank in known_low_ranks):
+                raise RuntimeError(
+                    "A recompute was given low-rank activations for LoRA projections whose input is laid out for a "
+                    "fold that does not take them: its forward may have folded them, scale and all. Something changed "
+                    "between the forward and its backward. HALO_LORA_FOLD=0 lays out nothing."
+                )
+            # Laid out for a fold that does not run: upstream's dropout takes the contiguous input the buffer stands
+            # for.
+            x = x.contiguous()
+        results = _SharedInputLinears.apply(x, rates, *tensors)
+    made = iter(results[count:])
+    return list(results[:count]), [None if linear.lora_a is None else next(made) for linear in linears], written
 
 
 def shared_input_linears(
@@ -1937,36 +2001,22 @@ def shared_input_linears(
     as a checkpoint's recompute makes: a linear given them returns them and computes only what its backward reads.
     Raises on a known result of another shape, dtype or device, a known low-rank activation for a frozen linear, or
     known low-rank activations on an input laid out for a fold that does not run, which may hold the scale."""
-    count = len(linears)
-    known = (None,) * count if known is None else known
-    known_low_ranks = (None,) * count if known_low_ranks is None else known_low_ranks
-    tensors = []
-    for linear, given, given_low_rank in zip(linears, known, known_low_ranks, strict=True):
-        if linear.lora_a is None and given_low_rank is not None:
-            raise ValueError("shared_input_linears was given a known low-rank activation for a frozen linear.")
-        tensors += (linear.weight, linear.lora_a, linear.lora_b, given, given_low_rank)
-    rates = tuple((linear.scaling, linear.dropout_p) for linear in linears)
-    on_layout = _on_fold_layout(x, linears)
-    found = _fold_layout(x, linears) if on_layout else None
-    lora = [index for index, linear in enumerate(linears) if linear.lora_a is not None]
-    if found is not None and len({known_low_ranks[index] is None for index in lora}) == 1:
-        rank, layout = found
-        first = linears[lora[0]]
-        results = _Folded.apply(x, rank, layout, (first.scaling, first.dropout_p), *tensors)
-    else:
-        if on_layout:
-            if any(low_rank is not None for low_rank in known_low_ranks):
-                raise RuntimeError(
-                    "A recompute was given low-rank activations for LoRA projections whose input is laid out for a "
-                    "fold that does not take them: its forward may have folded them, scale and all. Something changed "
-                    "between the forward and its backward. HALO_LORA_FOLD=0 lays out nothing."
-                )
-            # Laid out for a fold that does not run: upstream's dropout takes the contiguous input the buffer stands
-            # for.
-            x = x.contiguous()
-        results = _SharedInputLinears.apply(x, rates, *tensors)
-    made = iter(results[count:])
-    return list(results[:count]), [None if linear.lora_a is None else next(made) for linear in linears]
+    outs, low_ranks, _ = _shared_input(x, linears, known, known_low_ranks, None)
+    return outs, low_ranks
+
+
+def shared_input_silu_glu(
+    x: torch.Tensor,
+    linears: Sequence[LinearWeights],
+    then: Sequence[LinearWeights],
+    known: Sequence[torch.Tensor | None] | None = None,
+    known_low_ranks: Sequence[torch.Tensor | None] | None = None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor | None], torch.Tensor | None]:
+    """:func:`shared_input_linears` on a gate and an up linear, and the SiLU GLU of their outputs where up's GEMM wrote
+    it beside its output (``projection_glu_product``), into an input :func:`folded_input` lays out for the linears
+    ``then`` or a new one: where the pair fold runs both and computes up's output. ``None`` otherwise, for the caller's
+    own combine. The GLU is fused_glu's SiLU combine bit for bit, which takes it as written."""
+    return _shared_input(x, linears, known, known_low_ranks, tuple(then))
 
 
 def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype, in_features: int, rank: int) -> None:

@@ -15,13 +15,21 @@ from unittest import mock
 
 import quack.gemm
 import quack.gemm_interface
+import quack.gemm_runtime.host
 import torch
 
 from halo.hardware import is_hopper_gpu
-from halo.kernels import projection_gemm
+from halo.kernels import fused_glu, projection_gemm
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.glu_epilogue import silu_glu_up
 from halo.kernels.lora_linear import LinearWeights, shared_input_linears
 from halo.kernels.pinned_gemm import heuristic_configs
-from halo.kernels.projection_gemm import QuackTile, projection_product, warm_projection_gemm_kernels
+from halo.kernels.projection_gemm import (
+    QuackTile,
+    projection_glu_product,
+    projection_product,
+    warm_projection_gemm_kernels,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
@@ -30,6 +38,10 @@ DEVICE = torch.device("cuda")
 # Muse Glimmer's hidden size, a multiple of the 208 columns of the tile below, and an inner size.
 WIDTH, INNER = 6656, 1024
 TILE = QuackTile(256, 208)
+# Every tile the GLU product's table runs, each checked on its own.
+GLU_TILES = tuple(
+    dict.fromkeys(tile for entries in projection_gemm._GLU_TABLE.values() for _, tile in entries if tile is not None)
+)
 # The input's gradient against fp64 holds within this many times cuBLAS's error. Its second product adds to the first at
 # beta 1, where cuBLAS's in-place addmm_ rounds the product to bf16 before adding it: a rounding QuACK's epilogue,
 # which adds in fp32, does not make.
@@ -227,6 +239,20 @@ def test_the_fold_rows_go_by_width() -> None:
     assert all(o), o
 
 
+def test_each_table_takes_an_entry_from_its_first_row_count() -> None:
+    """The kernel table's lookup and the GLU table's take each entry at its first row count, and a row earlier the
+    entry before it, or nothing before the first."""
+    lookups = (
+        (projection_gemm._TABLE, lambda rows, key: projection_gemm._kernel(rows, *key)),
+        (projection_gemm._GLU_TABLE, lambda rows, key: projection_gemm._glu_tile(rows, *key)),
+    )
+    for table, lookup in lookups:
+        for key, entries in table.items():
+            for index, (first, value) in enumerate(entries):
+                before = entries[index - 1][1] if index else None
+                assert lookup(first, key) == value and lookup(first - 1, key) == before, (key, first)
+
+
 def test_the_measured_table() -> None:
     """On the H100 SXM, each entry of the table runs its kernel, within one rounding of cuBLAS at its first row count
     on the epilogue its projections run, and the warm-up builds each one of a model's widths and none of another's."""
@@ -328,6 +354,157 @@ def test_shared_input_linears_run_it() -> None:
         assert torch.equal(got, cublas), f"{name} differs where no base product reaches it"
 
 
+def _glu_table(entries: dict):
+    """The GLU product on ``entries`` as its table, on any Hopper GPU."""
+    return mock.patch.multiple(projection_gemm, _GLU_TABLE=entries, _on_table_gpu=mock.Mock(return_value=True))
+
+
+def _gate(rows: int, width: int, seed: int = 5) -> torch.Tensor:
+    """A bf16 gate wide enough in range to reach the sigmoid's tails."""
+    generator = torch.Generator(device=DEVICE).manual_seed(seed)
+    return (torch.randn(rows, width, device=DEVICE, generator=generator) * 4).to(torch.bfloat16)
+
+
+def _built_glu_kernels() -> int:
+    """The epilogue GEMMs QuACK holds in memory, each compiled or loaded from its disk cache on its first call."""
+    return quack.gemm_runtime.host._compile_gemm_epi.cache_info().currsize
+
+
+def test_the_glu_product_writes_the_kernels_combine_bit_for_bit(tile: QuackTile) -> None:
+    """Over every bf16 gate, NaNs, infinities and subnormals among them, against ups from zero and the smallest
+    subnormal to the largest finite bf16 of both signs, the GLU ``tile`` writes beside the product is fused_glu's SiLU
+    combine of the gate and the product as stored, bit for bit, and the product is the up it was built to be: a one-hot
+    ``a`` makes each row's product one weight. The 256 columns end in a partial column tile on each tile the table
+    runs, whose loads and stores the epilogue masks. No up is -0.0: a sum of -0.0 products comes out +0.0 from QuACK's
+    GEMMs and cuBLAS's alike."""
+    ups = [0.0, 2.0**-133, -(2.0**-126), 1.0, -1.0, 3.140625, -2.5e-3, 6.5e4, -1e20, 3.3895e38, -3.3895e38]
+    up_values = torch.tensor(ups, device=DEVICE).to(torch.bfloat16)
+    count, inner, width = len(ups), 64, 256
+    patterns = torch.arange(-(2**15), 2**15, device=DEVICE, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    gate = patterns.view(width, width).repeat(count, 1)
+    a = torch.zeros(count * width, inner, device=DEVICE, dtype=torch.bfloat16)
+    a[torch.arange(count * width, device=DEVICE), torch.arange(count, device=DEVICE).repeat_interleave(width)] = 1.0
+    weight = torch.zeros(width, inner, device=DEVICE, dtype=torch.bfloat16)
+    weight[:, :count] = up_values
+    hidden = torch.empty_like(gate)
+    with _glu_table({(width, inner): ((1, tile),)}):
+        up = projection_glu_product(a, weight.t(), gate, hidden)
+    assert up is not None, "the GLU product declined a table entry"
+    assert torch.equal(
+        up.view(torch.int16), up_values.repeat_interleave(width)[:, None].expand_as(up).view(torch.int16)
+    )
+    want = GluCombine.silu()(gate, up)
+    differs = hidden.view(torch.int16) != want.view(torch.int16)
+    assert not bool(differs.any()), (
+        f"{int(differs.sum())} GLU elements differ from the kernel's, first at gate "
+        f"{gate[differs][0].item()!r} and up {up[differs][0].item()!r}"
+    )
+
+
+def test_the_glu_product_is_its_tiles_product_with_the_combine_beside_it(tile: QuackTile) -> None:
+    """On a table entry of ``tile`` the product is the tile's plain product bit for bit, over a partial last row tile,
+    and the GLU the kernel's combine of the gate and it, written into rows of a wider buffer as into a buffer of its
+    own with the columns beside it kept, from a gate whose rows sit apart too."""
+    a, b, _ = _operands(1000, INNER, WIDTH, stored=False)
+    gate = _gate(1000, WIDTH)
+    want_up = projection_gemm._quack_product(tile, a, b, None, 1.0)
+    want_hidden = GluCombine.silu()(gate, want_up)
+    wide_gate = torch.zeros(1000, WIDTH + 64, device=DEVICE, dtype=torch.bfloat16)
+    wide_gate[:, 16 : 16 + WIDTH] = gate
+    with _glu_table({(WIDTH, INNER): ((512, tile),)}):
+        hidden = torch.empty_like(gate)
+        assert torch.equal(projection_glu_product(a, b, gate, hidden), want_up)
+        assert torch.equal(hidden, want_hidden)
+        wide = torch.full((1000, WIDTH + 64), float("nan"), device=DEVICE, dtype=torch.bfloat16)
+        assert torch.equal(projection_glu_product(a, b, wide_gate[:, 16 : 16 + WIDTH], wide[:, :WIDTH]), want_up)
+    assert torch.equal(wide[:, :WIDTH], want_hidden)
+    assert bool(wide[:, WIDTH:].isnan().all()), "the GLU product wrote past its rows' width"
+
+
+def test_the_glu_product_declines_what_its_kernels_do_not_take() -> None:
+    """Before an entry's first row count, at an entry of None, off the table, in fp16, on a weight as stored, on a gate
+    or a buffer of another shape, column-major or off 16 bytes, and with the knob off, it returns None and writes
+    nothing."""
+    a, b, _ = _operands(1024, INNER, WIDTH, stored=False)
+    gate = _gate(1024, WIDTH)
+    stored = b.contiguous()
+    wide = torch.zeros(1024, WIDTH + 64, device=DEVICE, dtype=torch.bfloat16)
+    tall = torch.zeros(WIDTH, 1024, device=DEVICE, dtype=torch.bfloat16)
+    entry = {(WIDTH, INNER): ((1, TILE),)}
+    cases = (
+        ({(WIDTH, INNER): ((2048, TILE),)}, a, b, gate, None, "1"),
+        ({(WIDTH, INNER): ((1, None),)}, a, b, gate, None, "1"),
+        ({(WIDTH, 2 * INNER): ((1, TILE),)}, a, b, gate, None, "1"),
+        (entry, a.half(), b.half(), gate.half(), torch.float16, "1"),
+        (entry, a, stored, gate, None, "1"),
+        (entry, a, b, gate[:, :-8], None, "1"),
+        (entry, a, b, tall.t(), None, "1"),
+        (entry, a, b, wide[:, 1 : 1 + WIDTH], None, "1"),
+        (entry, a, b, gate, None, "0"),
+    )
+    for table, a_case, b_case, gate_case, dtype, knob in cases:
+        hidden = torch.full_like(gate, float("nan"), dtype=dtype or torch.bfloat16)
+        with _glu_table(table), mock.patch.dict(os.environ, {"HALO_PROJECTION_GEMM": knob}):
+            got = projection_glu_product(a_case, b_case, gate_case, hidden)
+        assert got is None and bool(hidden.isnan().all()), f"the GLU product took case {table}, knob {knob}"
+    misaligned = torch.full_like(wide, float("nan"))[:, 1 : 1 + WIDTH]
+    with _glu_table(entry):
+        assert projection_glu_product(a, b, gate, misaligned) is None and bool(misaligned.isnan().all())
+
+
+def test_no_glu_kernel_built_after_the_warm_up() -> None:
+    """From caches as empty as at a run's load, the warm-up's GLU kernels serve every GLU product of the table's
+    widths, on each entry's tile, at new row counts and into rows of a wider buffer; a tile it never built adds a kernel
+    to the count this reads. With the fused GLU off the warm-up builds none."""
+    quack.gemm_runtime.host._compile_gemm_epi.cache_clear()
+    silu_glu_up._plan_cache.clear()
+    projection_gemm._silu_glu_gemm.cache_clear()
+    with _table({}), _glu_table({(WIDTH, INNER): ((512, TILE), (2048, QuackTile(128, 208, pingpong=True)))}):
+        with mock.patch.object(fused_glu, "_FUSED_GLU_ENABLED", False):
+            warm_projection_gemm_kernels(DEVICE, torch.bfloat16, {WIDTH, INNER})
+        assert _built_glu_kernels() == 0, "the warm-up built a GLU kernel with the fused GLU off"
+        warm_projection_gemm_kernels(DEVICE, torch.bfloat16, {WIDTH, INNER})
+        built = _built_glu_kernels()
+        assert built >= 2, f"the warm-up built {built} GLU kernels for the table's two tiles"
+        # The first entry's tile on the first two, the second's on the last.
+        for rows in (768, 1536, 3072):
+            a, b, _ = _operands(rows, INNER, WIDTH, stored=False)
+            gate = _gate(rows, WIDTH)
+            wide = torch.empty(rows, WIDTH + 64, device=DEVICE, dtype=torch.bfloat16)
+            assert projection_glu_product(a, b, gate, torch.empty_like(gate)) is not None
+            assert projection_glu_product(a, b, gate, wide[:, :WIDTH]) is not None
+        assert _built_glu_kernels() == built, f"{_built_glu_kernels() - built} GLU kernels built after the warm-up"
+        hidden = torch.empty_like(gate)
+        projection_gemm._silu_glu_gemm(QuackTile(128, 192, pingpong=True))(a, b, torch.empty_like(gate), gate, hidden)
+    assert _built_glu_kernels() == built + 1, "a GLU product on a tile the warm-up never built added no kernel"
+
+
+def test_the_glu_product_replays_in_a_cuda_graph() -> None:
+    """Captured into a CUDA graph and replayed on new inputs, the GLU product gives what an eager call gives on them."""
+    a, b, _ = _operands(1024, INNER, WIDTH, stored=False)
+    gate = _gate(1024, WIDTH)
+    with _glu_table({(WIDTH, INNER): ((1, TILE),)}):
+        static_a, static_gate = a.clone(), gate.clone()
+        static_hidden = torch.empty_like(gate)
+        projection_glu_product(static_a, b, static_gate, static_hidden)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+            static_up = projection_glu_product(static_a, b, static_gate, static_hidden)
+        torch.cuda.current_stream().wait_stream(stream)
+        fresh_a, _, _ = _operands(1024, INNER, WIDTH, stored=False, seed=1)
+        fresh_gate = _gate(1024, WIDTH, seed=6)
+        static_a.copy_(fresh_a)
+        static_gate.copy_(fresh_gate)
+        graph.replay()
+        hidden = torch.empty_like(gate)
+        want_up = projection_glu_product(fresh_a, b, fresh_gate, hidden)
+    assert torch.equal(static_up, want_up) and torch.equal(static_hidden, hidden), (
+        "the replay differs from an eager call"
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="projection_gemm", partial_state=False)
 def run(ctx) -> dict:
     if not is_hopper_gpu():
@@ -343,7 +520,23 @@ def run(ctx) -> dict:
     record_check(checks, "strided_operands", test_strided_operands_take_the_kernels)
     record_check(checks, "the_measured_table", test_the_measured_table)
     record_check(checks, "fold_rows_by_width", test_the_fold_rows_go_by_width)
+    record_check(checks, "tables_from_first_row", test_each_table_takes_an_entry_from_its_first_row_count)
     record_check(checks, "shared_input_linears_run_it", test_shared_input_linears_run_it)
+    for tile in GLU_TILES:
+        name = f"{tile.tile_m}x{tile.tile_n}{' pingpong' if tile.pingpong else ''}"
+        record_check(
+            checks,
+            f"glu_product_writes_the_kernels_combine[{name}]",
+            lambda tile=tile: test_the_glu_product_writes_the_kernels_combine_bit_for_bit(tile),
+        )
+        record_check(
+            checks,
+            f"glu_product_is_its_tiles_product[{name}]",
+            lambda tile=tile: test_the_glu_product_is_its_tiles_product_with_the_combine_beside_it(tile),
+        )
+    record_check(checks, "glu_product_declines", test_the_glu_product_declines_what_its_kernels_do_not_take)
+    record_check(checks, "no_glu_kernel_built_after_the_warm_up", test_no_glu_kernel_built_after_the_warm_up)
+    record_check(checks, "glu_product_replays_in_a_cuda_graph", test_the_glu_product_replays_in_a_cuda_graph)
     return {"checks": checks}
 
 

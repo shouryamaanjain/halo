@@ -142,6 +142,37 @@ def test_a_combine_refuses_a_buffer_of_another_layout():
         raise AssertionError(f"wrote into a {into.dtype} {tuple(into.shape)} buffer of strides {into.stride()}")
 
 
+def test_a_written_combine_runs_only_the_kernels_backward(combine):
+    """A combine a GEMM's epilogue wrote returns the buffer as it holds it, so a forward that ran the kernel would show
+    in a buffer of sentinels, and its backward gives the kernel combine's gradients bit for bit. Without a buffer, or
+    with the kernels off, it refuses."""
+    generator = torch.Generator(device="cuda").manual_seed(12)
+    shape, extra, sentinel = (3, 111, 704), 64, 7.0
+
+    def randn() -> torch.Tensor:
+        return torch.randn(*shape, generator=generator, device="cuda", dtype=torch.bfloat16) * 3
+
+    gate, up, grad = randn(), randn(), randn()
+    alone_gate, alone_up = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    alone = combine(alone_gate, alone_up)
+    alone.backward(grad)
+    width = shape[-1]
+    wider = torch.full((*shape[:-1], width + extra), sentinel, device="cuda", dtype=torch.bfloat16)
+    written_gate, written_up = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    out = combine(written_gate, written_up, wider[..., :width], written=True)
+    assert out.data_ptr() == wider.data_ptr() and out.stride() == wider[..., :width].stride()
+    assert bool((wider == sentinel).all()), "a written combine ran the forward's kernel"
+    out.backward(grad)
+    assert torch.equal(written_gate.grad, alone_gate.grad) and torch.equal(written_up.grad, alone_up.grad)
+    for enabled, into in ((True, None), (False, wider[..., :width])):
+        with patch.object(fused_glu, "_FUSED_GLU_ENABLED", enabled):
+            try:
+                combine(gate, up, into, written=True)
+            except ValueError:
+                continue
+        raise AssertionError(f"a written combine ran {'without a buffer' if into is None else 'with the kernels off'}")
+
+
 def test_packed_glu_keeps_leading_dims():
     gate_up = torch.randn(2, 5, 2 * 64, device="cuda", requires_grad=True)
     out = GluCombine.gelu_tanh().packed(gate_up)
@@ -366,6 +397,12 @@ def run(ctx) -> dict:
     record_check(
         checks, "combine_refuses_a_buffer_of_another_layout", test_a_combine_refuses_a_buffer_of_another_layout
     )
+    for combine, _ in STANDARD_PAIRS:
+        record_check(
+            checks,
+            f"written_combine_runs_only_the_kernels_backward[{combine.name}]",
+            lambda: test_a_written_combine_runs_only_the_kernels_backward(combine),
+        )
     record_check(checks, "packed_glu_keeps_leading_dims", test_packed_glu_keeps_leading_dims)
     record_check(checks, "gptoss_fp32_matches_eager", test_gptoss_fp32_matches_eager)
     record_check(checks, "gptoss_bf16_matches_eager", test_gptoss_bf16_matches_eager)

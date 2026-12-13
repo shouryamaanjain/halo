@@ -12,6 +12,7 @@ import functools
 import torch
 
 from halo.env import env_flag
+from halo.kernels.fused_glu import fused_glu_enabled
 from halo.kernels.pinned_gemm import LtConfig, pinned_product, takes_pinned
 
 # The streaming multiprocessors of the H100 SXM, whose GEMMs the table below was measured on.
@@ -157,6 +158,21 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
     ),
 }
 
+# By the output's width n and the inner size k, the tile of the product whose epilogue writes the SiLU GLU of the gate
+# and the product beside it (glu_epilogue), from each row count on, or None to run the combine's kernel after the
+# product: up with its LoRA B product folded in, at the row counts the pair fold runs at. Under CUDA graph replay on
+# the H100, the product writing the GLU took 361.5, 723.6 and 2,127.4 µs at 1,024, 2,048 and 6,144 rows, against 382.5,
+# 771.2 and 2,385.5 µs for the plain table's tile and the combine's kernel after it; each tile is the fastest of the 11
+# QuACK builds for it, median of 9 rounds.
+_GLU_TABLE: dict[tuple[int, int], tuple[tuple[int, QuackTile | None], ...]] = {
+    (19968, 6720): (
+        (1024, QuackTile(128, 208, pingpong=True)),
+        (3072, None),
+        (6144, QuackTile(128, 192, pingpong=True)),
+        (8192, None),
+    ),
+}
+
 
 # From each row count on, whether lora_linear folds the LoRA B products of the projections on one input into their
 # GEMMs, by the layout it folds them in. A gate and up pair: their folded forward and backward, timed as the table
@@ -180,6 +196,12 @@ def uses_projection_gemm() -> bool:
     return env_flag("HALO_PROJECTION_GEMM", True)
 
 
+def _at_rows(entries: tuple, rows: int):
+    """The value of the ``(first row count, value)`` entry that covers ``rows``, or ``None`` before the first."""
+    index = bisect.bisect_right([first for first, _ in entries], rows) - 1
+    return entries[index][1] if index >= 0 else None
+
+
 def folds_lora_at(rows: int, device: torch.device, layout: tuple[str, int], width: int) -> bool:
     """Whether the GEMMs of LoRA projections on one input ``width`` wide run faster with their B products folded in, in
     the fold's ``layout`` (its kind and how many it folds), at ``rows`` rows on ``device``: on the GPU the table was
@@ -190,8 +212,7 @@ def folds_lora_at(rows: int, device: torch.device, layout: tuple[str, int], widt
         return False
     if not _on_table_gpu(device.index if device.index is not None else torch.cuda.current_device()):
         return False
-    index = bisect.bisect_right([first for first, _ in entries], rows) - 1
-    return index >= 0 and entries[index][1]
+    return bool(_at_rows(entries, rows))
 
 
 @functools.cache
@@ -201,9 +222,7 @@ def _on_table_gpu(device_index: int) -> bool:
 
 
 def _kernel(rows: int, n: int, k: int, stored: bool) -> LtConfig | QuackTile | None:
-    entries = _TABLE.get((n, k, stored), ())
-    index = bisect.bisect_right([first for first, _ in entries], rows) - 1
-    return entries[index][1] if index >= 0 else None
+    return _at_rows(_TABLE.get((n, k, stored), ()), rows)
 
 
 @functools.cache
@@ -251,6 +270,33 @@ def _takes_quack(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None) -> 
     )
 
 
+@functools.cache
+def _silu_glu_gemm(tile: QuackTile):
+    """QuACK's GEMM on ``tile`` with glu_epilogue's epilogue, called as ``(a, b, out, gate, hidden)``."""
+    # quack reads QUACK_CACHE_DIR at import, which the run setup anchors before any kernel runs.
+    from halo.kernels.glu_epilogue import silu_glu_up  # noqa: PLC0415 — QuACK's stack, imported after the cache anchor
+
+    def run(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, gate: torch.Tensor, hidden: torch.Tensor) -> None:
+        # The epilogue's frontend takes b as [n, k].
+        silu_glu_up.gemm(
+            a,
+            b.t(),
+            out,
+            epi_args={"gate": gate, "hidden": hidden},
+            tile_M=tile.tile_m,
+            tile_N=tile.tile_n,
+            cluster_M=tile.cluster_m,
+            cluster_N=tile.cluster_n,
+            pingpong=tile.pingpong,
+        )
+
+    return run
+
+
+def _glu_tile(rows: int, n: int, k: int) -> QuackTile | None:
+    return _at_rows(_GLU_TABLE.get((n, k), ()), rows)
+
+
 def _quack_product(tile: QuackTile, a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None, beta: float):
     gemm = _quack_gemm(tile)
     if out is None or beta == 0.0:
@@ -284,11 +330,38 @@ def projection_product(
     return out.addmm_(a, b, beta=beta)
 
 
+def projection_glu_product(
+    a: torch.Tensor, b: torch.Tensor, gate: torch.Tensor, hidden: torch.Tensor
+) -> torch.Tensor | None:
+    """``up = a @ b`` for bf16 ``a`` ``[m, k]`` and a transposed weight ``b`` ``[k, n]``, from an fp32 sum rounded
+    once, with the SiLU GLU of ``gate`` and ``up`` written over ``hidden``, both ``[m, n]`` and row-major, their rows
+    possibly apart by more than their width: fused_glu's SiLU combine of the two, bit for bit. ``None``, with nothing
+    written, where no tile of ``_GLU_TABLE`` runs it at ``m`` rows or an operand is laid out other than the warm-up
+    built for, so the caller runs the product and the combine apart."""
+    tile = None
+    if a.is_cuda and a.dtype == torch.bfloat16 and b.dim() == 2 and uses_projection_gemm():
+        tile = _glu_tile(a.shape[0], b.shape[1], b.shape[0]) if _on_table_gpu(a.device.index) else None
+    shape = (a.shape[0], b.shape[1])
+    if (
+        tile is None
+        or b.stride(0) != 1
+        or not _takes_quack(a, b, None)
+        or any(
+            t.shape != shape or t.dtype != a.dtype or t.device != a.device or t.stride(1) != 1 or not _tma_aligned(t)
+            for t in (gate, hidden)
+        )
+    ):
+        return None
+    up = torch.empty(shape, device=a.device, dtype=a.dtype)
+    _silu_glu_gemm(tile)(a, b, up, gate, hidden)
+    return up
+
+
 def warm_projection_gemm_kernels(device: torch.device, dtype: torch.dtype, widths: set[int]) -> None:
     """Build and load the kernel of each table entry whose output width and inner size are both among ``widths``, a
     model's projection widths: a pinned algorithm checked and run once at its first row count, a QuACK tile compiled
-    for each epilogue (none, the output added, the output scaled and added) over the layout it runs. Rank-local, and
-    draws nothing."""
+    for each epilogue (none, the output added, the output scaled and added) over the layout it runs, and in bf16 each
+    tile of ``_GLU_TABLE`` with the GLU's epilogue where the fused GLU is on. Rank-local, and draws nothing."""
     index = device.index if device.index is not None else torch.cuda.current_device()
     if not (uses_projection_gemm() and _on_table_gpu(index)):
         return
@@ -305,3 +378,15 @@ def warm_projection_gemm_kernels(device: torch.device, dtype: torch.dtype, width
                 out = _quack_product(kernel, a, b, None, 1.0)
                 _quack_product(kernel, a, b, out, 1.0)
                 _quack_product(kernel, a, b, out, 2.0)
+    # HALO_FUSED_GLU=0 runs no GLU kernel, so none is built either.
+    if dtype != torch.bfloat16 or not fused_glu_enabled():
+        return
+    for (n, k), entries in _GLU_TABLE.items():
+        if n not in widths or k not in widths:
+            continue
+        b = torch.zeros(n, k, device=device, dtype=dtype).t()
+        for rows, tile in entries:
+            if tile is not None:
+                gate = torch.zeros(rows, n, device=device, dtype=dtype)
+                a = torch.zeros(rows, k, device=device, dtype=dtype)
+                _silu_glu_gemm(tile)(a, b, torch.empty_like(gate), gate, torch.empty_like(gate))

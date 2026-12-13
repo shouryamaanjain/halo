@@ -45,6 +45,7 @@ from halo.kernels.lora_linear import (
     relay_weights,
     relayable,
     shared_input_linears,
+    shared_input_silu_glu,
     supports_fused_dropout,
     uses_fused_dropout,
     uses_lora_fold,
@@ -348,18 +349,21 @@ def _project(
     x: torch.Tensor,
     known: tuple[torch.Tensor | None, ...],
     low_ranks: _LowRanks | None = None,
-) -> list[torch.Tensor]:
+    glu_into: nn.Module | None = None,
+) -> list[torch.Tensor | None]:
     """``module(x)`` for each of ``modules``: in one ``shared_input_linears`` call where it runs all of them, so their
     input gradients sum in one buffer, otherwise each on its own. Given its entry of ``known``, the output of an earlier
     call on ``x`` at the same generator state, a linear that call runs returns it, computing only what its backward
     reads; any other module raises, as its forward stashed an output the recompute cannot use. A LoRA linear passes its
-    low-rank activation through ``low_ranks``."""
+    low-rank activation through ``low_ranks``. Given ``glu_into``, the projection a gate and an up module's SiLU GLU
+    feeds, the GLU follows their outputs where up's GEMM wrote it (``shared_input_silu_glu``), else ``None``."""
     linears = [_linear_weights(module, x) for module in modules]
     if any(linear is None for linear in linears):
         if len(modules) > 1:
-            return [
+            outs = [
                 _project((module,), x, (given,), low_ranks)[0] for module, given in zip(modules, known, strict=True)
             ]
+            return outs if glu_into is None else [*outs, None]
         if known[0] is not None:
             raise RuntimeError(
                 f"A recompute was given the output its forward stashed for a {type(modules[0]).__name__} that now runs "
@@ -376,7 +380,13 @@ def _project(
         low_ranks.take(rows, linear.lora_a.shape[0]) if passes else None
         for linear, passes in zip(linears, passing, strict=True)
     ]
-    outs, made = shared_input_linears(x, linears, known, given)
+    if glu_into is None:
+        outs, made = shared_input_linears(x, linears, known, given)
+    else:
+        # The GLU's output is the input of glu_into, of x's type, device and dtype.
+        then = _linear_weights(glu_into, x)
+        outs, made, written = shared_input_silu_glu(x, linears, () if then is None else (then,), known, given)
+        outs = [*outs, written]
     for passes, low_rank in zip(passing, made, strict=True):
         if passes:
             low_ranks.record(low_rank)
@@ -400,12 +410,15 @@ class _Projections:
         self.kept: list[torch.Tensor | None] = [None] * keep
         self.low_ranks = low_ranks
 
-    def __call__(self, x: torch.Tensor, *members: tuple[nn.Module, int]) -> list[torch.Tensor]:
-        """The outputs of the ``(module, place)`` ``members`` on ``x``, through one ``_project`` call."""
+    def __call__(
+        self, x: torch.Tensor, *members: tuple[nn.Module, int], glu_into: nn.Module | None = None
+    ) -> list[torch.Tensor | None]:
+        """The outputs of the ``(module, place)`` ``members`` on ``x``, through one ``_project`` call, and given
+        ``glu_into`` the SiLU GLU it returns after them."""
         modules = tuple(module for module, _ in members)
         known = tuple(self.known[index] if index < len(self.known) else None for _, index in members)
-        outs = _project(modules, x, known, self.low_ranks)
-        for (_, index), out in zip(members, outs, strict=True):
+        outs = _project(modules, x, known, self.low_ranks, glu_into)
+        for (_, index), out in zip(members, outs[: len(members)], strict=True):
             if index < len(self.kept):
                 self.kept[index] = out
         return outs
@@ -507,15 +520,19 @@ def _lone_folded_input(module: nn.Module, like: torch.Tensor) -> torch.Tensor | 
 
 def _mlp_parts(mlp: nn.Module, x: torch.Tensor, project: _Projections) -> torch.Tensor:
     """``mlp``'s output on ``x``, its down, gate and up projections at places 0, 1 and 2 of ``project``, the gate and
-    up projections in one call. The GLU kernel writes its output into the input the down projection's fold lays out,
-    where the fold takes it."""
-    gate, up = project(x, (mlp.gate_proj, 1), (mlp.up_proj, 2))
+    up projections in one call. The GLU's output goes into the input the down projection's fold lays out, where the
+    fold takes it: written by up's GEMM where its fold runs it and the combine is the fused SiLU one, else by the
+    combine's kernel."""
     combine = _glu_combine(mlp)
-    if combine is None:
-        hidden = mlp.act_fn(gate) * up
-    else:
+    silu = combine == GluCombine.silu() and fused_glu_enabled()
+    gate, up, *written = project(x, (mlp.gate_proj, 1), (mlp.up_proj, 2), glu_into=mlp.down_proj if silu else None)
+    if written and written[0] is not None:
+        hidden = combine(gate, up, written[0], written=True)
+    elif combine is not None:
         # The eager combine, under HALO_FUSED_GLU=0, returns a tensor of its own and writes no buffer.
         hidden = combine(gate, up, _lone_folded_input(mlp.down_proj, gate) if fused_glu_enabled() else None)
+    else:
+        hidden = mlp.act_fn(gate) * up
     # An output the plan does not stash goes back to the allocator before the down projection allocates.
     del gate, up
     (out,) = project(hidden, (mlp.down_proj, 0))

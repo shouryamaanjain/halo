@@ -1,12 +1,12 @@
 #!/usr/bin/env python
-"""Muse Glimmer's decoder-layer kernels against what they replace: each LoRA projection against PEFT's eager linear
-and an fp64 one on the mask PEFT's dropout drew, linears on one input in one call against each alone, a gate and up
-pair, q, k and v beside a frozen gate and a lone projection with their LoRA B products folded into their GEMMs against
-them unfolded, the norm, the next norm and the attention's sigmoid gate written into a wider buffer against each
-written alone, the tiny text model with the kernels on and off under LoRA dropout, both checkpointing modes and an adapted gate beside a dropping
-attention, a hooked module left to upstream's forward, nothing compiling after the warm-up, and the composite handing
-its text model under a flash backend the masks upstream would build, without building them. The rotary tables match
-upstream's bit for bit."""
+"""Muse Glimmer's decoder-layer kernels against what they replace: each LoRA projection against PEFT's eager linear and
+an fp64 one on the mask PEFT's dropout drew, linears on one input in one call against each alone, a gate and up pair,
+q, k and v beside a frozen gate and a lone projection with their LoRA B products folded into their GEMMs against them
+unfolded, the norm, the next norm and the attention's sigmoid gate written into a wider buffer against each written
+alone, the tiny text model with the kernels on and off under LoRA dropout, folded with the GLU from up's GEMM against
+the combine's kernel, both checkpointing modes and an adapted gate beside a dropping attention, a hooked module left to
+upstream's forward, nothing compiling after the warm-up, and the composite handing its text model under a flash backend
+the masks upstream would build, without building them. The rotary tables match upstream's bit for bit."""
 
 import contextlib
 import copy
@@ -23,10 +23,12 @@ from transformers.masking_utils import create_causal_mask, create_sliding_window
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.kernels import fused_glu, gated_attention, sandwich_norm, triton_launch
+from halo.kernels import fused_glu, gated_attention, projection_gemm, sandwich_norm, triton_launch
 from halo.kernels import lora_linear as lora_kernels
 from halo.kernels.dropout_mask import storing_dropout_bits
-from halo.kernels.lora_linear import LinearWeights, shared_input_linears
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.lora_linear import LinearWeights, shared_input_linears, shared_input_silu_glu
+from halo.kernels.projection_gemm import QuackTile
 from halo.models.families import muse_glimmer as family
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
@@ -351,10 +353,20 @@ def test_linears_on_one_input_match_each_alone(fused: bool):
 
 
 def _tiny_model(
-    dtype: torch.dtype, dropout: float = DROPOUT, targets: str = TARGETS, attention_dropout: float = 0.0
+    dtype: torch.dtype,
+    dropout: float = DROPOUT,
+    targets: str = TARGETS,
+    attention_dropout: float = 0.0,
+    hidden_activation: str = "silu",
 ) -> nn.Module:
     torch.manual_seed(0)
-    config = MuseGlimmerTextConfig(**{**TINY_MUSE_GLIMMER_TEXT_CONFIG, "attention_dropout": attention_dropout})
+    config = MuseGlimmerTextConfig(
+        **{
+            **TINY_MUSE_GLIMMER_TEXT_CONFIG,
+            "attention_dropout": attention_dropout,
+            "hidden_activation": hidden_activation,
+        }
+    )
     config._attn_implementation = "sdpa"
     model = glimmer.MuseGlimmerTextModel(config)
     with torch.no_grad():
@@ -438,6 +450,45 @@ def test_model_in_bf16_is_no_worse_than_upstream():
     fused, upstream = _model_run(model, "1", tokens), _model_run(model, "0", tokens)
     bound = MODEL_BF16_ERROR_RATIO * _worst(upstream, reference)
     assert (worst := _worst(fused, reference)) <= bound, f"{worst:.2e} > {bound:.2e}"
+
+
+def _same_step(candidate, reference) -> bool:
+    loss, out, grads = candidate
+    ref_loss, ref_out, ref_grads = reference
+    assert grads.keys() == ref_grads.keys() and grads
+    return (
+        torch.equal(loss, ref_loss)
+        and torch.equal(out, ref_out)
+        and all(torch.equal(grads[n], ref_grads[n]) for n in grads)
+    )
+
+
+def test_the_folded_mlp_takes_its_glu_from_ups_gemm():
+    """A bf16 step of the folded tiny model under checkpointing, on tables that name a QuACK tile for up's product,
+    takes each layer's SiLU GLU from up's GEMM in its forward and its recompute, where the combine's kernel runs for
+    none, and gives the step whose GLU the combine's kernel makes from the same tile's product bit for bit. A model
+    whose GLU is tanh-GELU takes none from up's GEMM."""
+    config = TINY_MUSE_GLIMMER_TEXT_CONFIG
+    layers = config["num_hidden_layers"]
+    # Up's folded GEMM reads the input and its own low-rank columns, rank 8.
+    tile, key = QuackTile(256, 208), (config["intermediate_size"], config["hidden_size"] + 8)
+    tables = {"_TABLE": {**projection_gemm._TABLE, (*key, False): ((1, tile),)}, "_GLU_TABLE": {key: ((1, tile),)}}
+    tokens = _tokens(70)
+    for activation, written in (("silu", 2 * layers), ("gelu_pytorch_tanh", 0)):
+        model = _tiny_model(torch.bfloat16, hidden_activation=activation)
+        model.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        assert family._fold_layers(model) == 7 * layers, "the fold laid out fewer than each layer's seven projections"
+        with (
+            mock.patch.multiple(projection_gemm, **tables),
+            mock.patch.object(projection_gemm, "_silu_glu_gemm", wraps=projection_gemm._silu_glu_gemm) as glu,
+            mock.patch.object(fused_glu, "_glu_forward", wraps=fused_glu._glu_forward) as kernel,
+        ):
+            fused = _model_run(model, "1", tokens)
+            assert glu.call_count == written, f"{activation}: {glu.call_count} GLUs from up's GEMM, not {written}"
+            assert kernel.call_count == 2 * layers - written, f"{activation}: {kernel.call_count} GLU kernel launches"
+            with mock.patch.object(projection_gemm, "_GLU_TABLE", {}):
+                plain = _model_run(model, "1", tokens)
+        assert _same_step(fused, plain), f"{activation}: the step differs with the GLU from up's GEMM"
 
 
 def test_a_hooked_module_runs_upstream(model):
@@ -702,6 +753,74 @@ def _fold_run(linears, x, cotangents, fold: bool, known=None, known_low_ranks=No
     grads = [w.grad.clone() for linear in linears if linear.lora_a is not None for w in (linear.lora_a, linear.lora_b)]
     low_ranks = [None if r is None else r.detach().clone() for r in low_ranks]
     return [o.detach().clone() for o in outs], low_ranks, x.grad, grads, state
+
+
+def _glu_run(linears, x, cotangent, then, glu: bool):
+    """The SiLU GLU of a folded gate and up pair on what the norm before writes, from up's GEMM with ``glu`` or else
+    from the combine's kernel, into an input laid out for ``then`` where it lays one out; its backward on
+    ``cotangent``. Returns the GLU, the outputs, the low-rank activations, the input's gradient, the adapters'
+    gradients, the generator state after, and the GLU's buffer as up's GEMM wrote it."""
+    for linear in linears:
+        linear.lora_a.grad = linear.lora_b.grad = None
+    x = x.detach().clone().requires_grad_()
+    into = lora_kernels.folded_input(x, linears)
+    torch.cuda.manual_seed(5)
+    weight = torch.zeros(x.shape[-1], device="cuda", dtype=x.dtype)
+    _, normed = sandwich_norm.sandwich_residual(x, torch.zeros_like(x), weight, 1e-6, weight, 1e-6, into)
+    written = None
+    if glu:
+        outs, low_ranks, written = shared_input_silu_glu(normed, linears, then)
+    else:
+        outs, low_ranks = shared_input_linears(normed, linears)
+    state = torch.cuda.get_rng_state()
+    combine = GluCombine.silu()
+    if written is not None:
+        hidden = combine(*outs, written, written=True)
+    else:
+        hidden = combine(*outs, lora_kernels.folded_input(outs[0], then) if then else None)
+    hidden.backward(cotangent)
+    grads = [w.grad.clone() for linear in linears for w in (linear.lora_a, linear.lora_b)]
+    low_ranks = [r.detach().clone() for r in low_ranks]
+    return hidden.detach().clone(), [o.detach().clone() for o in outs], low_ranks, x.grad, grads, state, written
+
+
+def test_the_pair_fold_writes_the_silu_glu_in_ups_gemm(rows: int, in_features: int, outs: tuple, rank: int):
+    """A folded gate and up pair with their SiLU GLU written by up's GEMM returns the GLU, outputs, low-rank
+    activations, generator state and gradients of the pair and the combine's kernel bit for bit, on one QuACK tile for
+    up's product either way, the GLU written into the input down's fold lays out where it lays one out. Without a tile
+    for it, the call returns no GLU."""
+    unfolded, folded, x, _ = _fold_linears("gate_up", rows, in_features, outs, rank)
+    generator = torch.Generator(device="cuda").manual_seed(13)
+    cotangent = torch.randn(rows, outs[0], generator=generator, device="cuda").to(torch.bfloat16)
+    down_weight = nn.Parameter(
+        (torch.randn(in_features, outs[0], generator=generator, device="cuda") * 0.02).to(torch.bfloat16),
+        requires_grad=False,
+    )
+    assert lora_kernels.fold_trailing_weights([down_weight], rank), "the fold refused down's weight"
+    down = LinearWeights(
+        down_weight,
+        nn.Parameter(torch.zeros(rank, outs[0], device="cuda", dtype=torch.bfloat16)),
+        nn.Parameter(torch.zeros(in_features, rank, device="cuda", dtype=torch.bfloat16)),
+        2.0,
+        DROPOUT,
+    )
+    tile, key = QuackTile(256, 208), (outs[1], in_features + rank)
+    tables = {"_TABLE": {**projection_gemm._TABLE, (*key, False): ((1, tile),)}, "_GLU_TABLE": {key: ((1, tile),)}}
+    with mock.patch.multiple(projection_gemm, **tables):
+        for then in ((), (down,)):
+            plain = _glu_run(folded, x, cotangent, then, glu=False)
+            fused = _glu_run(folded, x, cotangent, then, glu=True)
+            assert fused[6] is not None, "up's GEMM wrote no GLU on a table entry"
+            if then:
+                assert fused[6].stride(-2) == outs[0] + rank, "the GLU sits outside down's folded input"
+            assert torch.equal(fused[0], plain[0]), "the GLU from up's GEMM differs from the kernel's"
+            for name, index in (("output", 1), ("low-rank activation", 2), ("adapter gradient", 4)):
+                for got, want in zip(fused[index], plain[index], strict=True):
+                    assert torch.equal(got, want), f"an {name} differs with the GLU in up's GEMM"
+            assert torch.equal(fused[3], plain[3]), "the input's gradient differs with the GLU in up's GEMM"
+            assert torch.equal(fused[5], plain[5]), "the GLU in up's GEMM left the generator elsewhere"
+    with mock.patch.object(projection_gemm, "_GLU_TABLE", {}):
+        assert _glu_run(folded, x, cotangent, (), glu=True)[6] is None, "up's GEMM wrote a GLU without a tile for it"
 
 
 def _close(fold, plain, name: str) -> None:
@@ -1046,6 +1165,10 @@ def run(ctx) -> dict:
     record_check(
         checks, "down_fold_stops_where_its_gemms_ran_slower", test_the_down_fold_stops_where_its_gemms_ran_slower
     )
+    for shape in FOLD_SHAPES["gate_up"]:
+        record_check(
+            checks, f"pair_fold_silu_glu{shape}", lambda: test_the_pair_fold_writes_the_silu_glu_in_ups_gemm(*shape)
+        )
     for kind, shapes in FOLD_SHAPES.items():
         for shape in shapes:
             record_check(
@@ -1085,6 +1208,7 @@ def run(ctx) -> dict:
             lambda: test_checkpointing_matches_the_plain_backward(copy.deepcopy(model), reentrant),
         )
     record_check(checks, "model_bf16", test_model_in_bf16_is_no_worse_than_upstream)
+    record_check(checks, "folded_mlp_glu_from_up", test_the_folded_mlp_takes_its_glu_from_ups_gemm)
     record_check(checks, "hooked_module", lambda: test_a_hooked_module_runs_upstream(copy.deepcopy(model)))
     record_check(checks, "adapted_gate_draw_order", test_an_adapted_gate_draws_after_the_attention)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up)
