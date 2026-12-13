@@ -39,6 +39,10 @@ class QuackTile:
 # row count against all 32. From 8,192 rows, where QuACK went untimed, cuBLAS runs every product. A second sweep timed
 # each product of the default config sustained, the fastest few back to back in CUDA graphs of about 8 ms, 15 rounds in
 # rotating order; where a kernel's upper quartile sat more than 1% under the pick's lower quartile, it took the entry.
+# At 4,096 rows, the eager 4,096 x 1 point's, the input gradients of down and of o's fold take QuACK tiles that timed
+# level with cuBLAS's pick: eagerly, its pick queues a 4-byte memset before each call and starts only once the kernel
+# before it ends, where QuACK's kernels launch as programmatic dependents. While held weights copied in, the memset and
+# the two starts took 40 to 58 us a call (nsys, v129 at 4,096 x 1).
 _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None], ...]] = {
     # The forward of k and v.
     (256, 6656, False): (
@@ -98,8 +102,8 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
     (19968, 6656, True): (
         (1024, QuackTile(256, 208)),
         (2048, QuackTile(128, 192, pingpong=True)),
-        (4096, None),
-        (6144, QuackTile(256, 192, cluster_m=1, cluster_n=2)),
+        # 1.5% and 1.0% faster than cuBLAS's pick in the first sweep and in a sustained one at the power cap.
+        (4096, QuackTile(256, 192, cluster_m=1, cluster_n=2)),
         (8192, None),
     ),
     # The forward of gate and up with their LoRA B products folded in along the inner dimension, 6,720 wide (see
@@ -125,6 +129,8 @@ _TABLE: dict[tuple[int, int, bool], tuple[tuple[int, LtConfig | QuackTile | None
         (8192, None),
     ),
     (4160, 6656, True): (
+        # 0.4% faster than cuBLAS's pick sustained at the power cap, on 1.1% less energy.
+        (4096, QuackTile(256, 128)),
         (6144, QuackTile(256, 192)),
         (8192, None),
     ),
