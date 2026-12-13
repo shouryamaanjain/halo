@@ -43,12 +43,15 @@ MEASURED_STEPS = 3
 # row's eager points, 1.8 to 2.0 GiB against about 1.0 GiB. At 1.5% the allocator then reserved to within 0.15 GiB of
 # the device, and two of eight runs at 4,096 x 1 ran out of memory at their first stashing step.
 HEADROOM_FRACTION = 0.025
-# Share of a measured backward's time on the device that copying back the weights a forward held on the host may take,
-# at the link's measured rate: the first copies wait for the stash to free room, and the backward of a forward that
-# stashes more recomputes less than the measured one did.
-WEIGHT_COPY_SHARE = 0.64
-# Bytes the link's rate is timed over, and the alignment of each weight in pinned host memory.
+# Multiple of a measured forward's time on the device that copying back the weights a forward held on the host may
+# take, at the link's measured rate. A backward whose stash spares most of the recompute runs about 1.3 forwards, as
+# the frozen weights take no gradient of their own, and the copies run from its first recompute to the last held
+# call's.
+FORWARD_COPY_SHARE = 1.25
+# Bytes the link's rate is timed over, the copies it takes the fastest of, and the alignment of each weight in pinned
+# host memory.
 _PROBE_BYTES = 64 << 20
+_PROBE_COPIES = 5
 _HOST_ALIGN = 4096
 
 
@@ -106,10 +109,9 @@ def checkpoints_on_device(layer: torch.nn.Module) -> bool:
 class _Budget:
     """Process-wide: how many optimizer steps made a call that could stash, their largest reserved peak, the largest
     call's input with the bytes of the outputs it offered, of the weights it named and of their copy back, the most
-    calls one forward made, the calls of the forward and the recomputes of the backward under way, the bytes the stashes
-    may hold once those steps ran, the bytes they hold, and why stashing stopped, once it has; the marks timing those
-    steps' forward and backward on the device, and the plan and host weights of a budget that holds some calls' weights
-    on the host."""
+    calls one forward made, the calls of the forward under way, the bytes the stashes may hold once those steps ran,
+    the bytes they hold, and why stashing stopped, once it has; the marks timing those steps' forward on the device,
+    and the plan and host weights of a budget that holds some calls' weights on the host."""
 
     def __init__(self):
         self.steps = 0
@@ -121,12 +123,11 @@ class _Budget:
         self.link_bytes = 0
         self.calls_per_forward = 0
         self.forward_calls = 0
-        self.recomputes = 0
         self.limit: int | None = None
         self.held = 0
         self.stopped: str | None = None
         self.owners: weakref.WeakSet = weakref.WeakSet()
-        self.marks: list[torch.cuda.Event | None] = [None] * 4
+        self.marks: list[torch.cuda.Event | None] = [None] * 2
         self.plan: tuple[tuple[int, bool], ...] | None = None
         self.host: _HostWeights | None = None
         self._hook = None
@@ -152,8 +153,6 @@ class _Budget:
                 self.largest, self.sizes = key.numel(), tuple(sizes)
                 self.weight_bytes, self.link_bytes = weight_bytes, link_bytes
             self.calls_per_forward = max(self.calls_per_forward, self.forward_calls)
-            if self.forward_calls == 1:
-                self.recomputes = 0
             self._mark(0 if self.forward_calls == 1 else 1)
             return 0, False
         if self.limit is None:
@@ -175,7 +174,7 @@ class _Budget:
                         f"The first {host.calls} of a forward's {self.calls_per_forward} checkpointed calls hold their "
                         f"{self.weight_bytes / 2**30:.2f} GiB of frozen weights each in pinned host memory from their "
                         f"forward to their recompute, and the stash may hold that much more: the link copied "
-                        f"{host.rate / 1e9:.1f} GB/s in, beside a {host.backward * 1e3:.0f} ms backward{moved}."
+                        f"{host.rate / 1e9:.1f} GB/s in, beside a {host.forward * 1e3:.0f} ms forward{moved}."
                     )
         # A larger call than any measured would raise the peak past the one the limit was taken from.
         if key.numel() > self.largest:
@@ -190,23 +189,16 @@ class _Budget:
         reserve = max(self.calls_per_forward - self.forward_calls, 0) * sizes[0]
         return resolve_stash_count(sizes, reserve, lambda nbytes: self.held + nbytes <= room), holds
 
-    def mark_recompute(self) -> None:
-        """Mark a measured backward's recompute of a checkpointed call on the device's stream."""
-        if self.seen and self.steps < MEASURED_STEPS:
-            self.recomputes += 1
-            self._mark(2 if self.recomputes == 1 else 3)
-
     def _mark(self, index: int) -> None:
-        """Record mark ``index``: the forward's first call and its latest at 0 and 1, the backward's first recompute and
-        its latest at 2 and 3."""
+        """Record mark ``index``: a measured forward's first call at 0 and its latest at 1."""
         if self.marks[index] is None:
             self.marks[index] = torch.cuda.Event(enable_timing=True)
         self.marks[index].record()
 
-    def _seconds(self, first: int, last: int) -> float | None:
-        """The time on the device between marks ``first`` and ``last`` of the last measured pass, its first call and
-        its latest, scaled to all the calls of a forward; ``None`` where a measured pass left either unmarked."""
-        start, end = self.marks[first], self.marks[last]
+    def _forward_seconds(self) -> float | None:
+        """The time on the device of the last measured forward from its first call to its latest, scaled to all its
+        calls; ``None`` where a measured forward left either unmarked."""
+        start, end = self.marks
         if start is None or end is None:
             return None
         end.synchronize()
@@ -217,10 +209,10 @@ class _Budget:
         host. Every call stashes its first output and the latest calls all but their last, since the backward takes
         those back first, one call before them what is left of those, and the latest calls their last with what
         remains: the family orders a call's outputs by the recompute each saves per byte, so the last saves the least.
-        The earliest calls hold their weights: as many as the link copies back in ``WEIGHT_COPY_SHARE`` of the last
-        measured backward, as 12-bit planes where the codec is on and some of the weights are bf16, and no more than
-        leave every call but one its whole stash. ``None`` where all but one call keep their whole stash without, the
-        measured steps timed no backward, or no call would hold its weights; the budget then stashes what fits. A
+        The earliest calls hold their weights: as many as the link copies back in ``FORWARD_COPY_SHARE`` times the
+        last measured forward, as 12-bit planes where the codec is on and some of the weights are bf16, and no more
+        than leave every call but one its whole stash. ``None`` where all but one call keep their whole stash without,
+        the measured steps timed no forward, or no call would hold its weights; the budget then stashes what fits. A
         weight whose planes would keep too many elements apart copies its raw bytes, more than the plan counted, and
         its recompute may wait for it."""
         calls, sizes, weights, limit = self.calls_per_forward, self.sizes, self.weight_bytes, self.limit
@@ -228,18 +220,18 @@ class _Budget:
             return None
         rest = sum(sizes[1:])
         whole = (limit - calls * sizes[0]) // rest
-        backward = self._seconds(2, 3)
-        if whole >= calls - 1 or backward is None:
+        forward = self._forward_seconds()
+        if whole >= calls - 1 or forward is None:
             return None
         rate = _copy_in_rate(device)
         codec = uses_host_weight_codec() and 0 < self.link_bytes < weights
         link = self.link_bytes if codec else weights
         held = min(
-            int(WEIGHT_COPY_SHARE * rate * backward // link), -(-(calls - 1 - whole) * rest // weights), calls - 1
+            int(FORWARD_COPY_SHARE * rate * forward // link), -(-(calls - 1 - whole) * rest // weights), calls - 1
         )
         if held < 1:
             return None
-        self.host = _HostWeights(device, held, rate, backward, codec)
+        self.host = _HostWeights(device, held, rate, forward, codec)
         room = limit + held * weights - calls * sizes[0]
         inner = rest - sizes[-1]
         whole = min(room // inner, calls) if inner else calls
@@ -267,17 +259,20 @@ class _Budget:
 
 
 def _copy_in_rate(device: torch.device) -> float:
-    """Bytes a second pinned host memory copies to ``device``, timed over one copy of ``_PROBE_BYTES`` after
-    another."""
+    """Bytes a second pinned host memory copies to ``device``, timed over the fastest of ``_PROBE_COPIES`` copies of
+    ``_PROBE_BYTES`` after an untimed one: on a link that copies 14.5 GB/s, a single timed copy read 5.5 to 7.6 GB/s in
+    6 of 375 runs of the release."""
     source = torch.empty(_PROBE_BYTES, dtype=torch.uint8, pin_memory=True)
     target = torch.empty(_PROBE_BYTES, dtype=torch.uint8, device=device)
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    marks = [torch.cuda.Event(enable_timing=True) for _ in range(_PROBE_COPIES + 1)]
     target.copy_(source, non_blocking=True)
-    start.record()
-    target.copy_(source, non_blocking=True)
-    end.record()
-    end.synchronize()
-    return _PROBE_BYTES / (start.elapsed_time(end) / 1e3)
+    marks[0].record()
+    for mark in marks[1:]:
+        target.copy_(source, non_blocking=True)
+        mark.record()
+    marks[-1].synchronize()
+    fastest = min(start.elapsed_time(end) for start, end in zip(marks[:-1], marks[1:], strict=True))
+    return _PROBE_BYTES / (fastest / 1e3)
 
 
 class _HostArray:
@@ -356,11 +351,11 @@ class _LayerWeights:
 class _HostWeights:
     """The frozen weights a forward's earliest ``calls`` calls hold in pinned host memory from their forward to their
     recompute: the side stream that copies them back, the layers whose weights are away in the order they left, and
-    the device bytes those weights left free. ``rate`` and ``backward`` are what the plan measured: the link's bytes a
-    second in and the backward's seconds. With ``codec``, each bf16 storage the codec takes moves as 12-bit planes."""
+    the device bytes those weights left free. ``rate`` and ``forward`` are what the plan measured: the link's bytes a
+    second in and the forward's seconds. With ``codec``, each bf16 storage the codec takes moves as 12-bit planes."""
 
-    def __init__(self, device: torch.device, calls: int, rate: float, backward: float, codec: bool = False):
-        self.calls, self.rate, self.backward, self.codec = calls, rate, backward, codec
+    def __init__(self, device: torch.device, calls: int, rate: float, forward: float, codec: bool = False):
+        self.calls, self.rate, self.forward, self.codec = calls, rate, forward, codec
         self.stream = torch.cuda.Stream(device)
         self.pending: list[_LayerWeights] = []
         self.away = 0
@@ -593,7 +588,6 @@ def take_stashed_output(layer: torch.nn.Module, key: torch.Tensor) -> tuple[torc
         return None
     # A recompute: the forward that stashed has ended.
     _budget.forward_calls = 0
-    _budget.mark_recompute()
     stashes = layer.__dict__.get(_STASH_ATTR)
     if stashes is None:
         return None

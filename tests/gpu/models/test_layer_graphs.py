@@ -1261,24 +1261,24 @@ def _staged_late(stages: list, decodes: list):
 @contextlib.contextmanager
 def _host_link(limit: int, held_layers: float, measured: list):
     """A stash budget of ``limit`` bytes, and a link that copies ``held_layers`` layers' frozen weights back in its
-    share of a backward of one second, as the 12-bit planes the codec moves where it is on; the measured backward's own
+    share of a forward of one second, as the 12-bit planes the codec moves where it is on; the measured forward's own
     time is appended to ``measured``."""
-    seconds = recompute_stash._Budget._seconds
+    seconds = recompute_stash._Budget._forward_seconds
     link_bytes = []
 
-    def one_second(budget, first, last):
-        measured.append(seconds(budget, first, last))
+    def one_second(budget):
+        measured.append(seconds(budget))
         codec = recompute_stash.uses_host_weight_codec() and 0 < budget.link_bytes < budget.weight_bytes
         link_bytes.append(budget.link_bytes if codec else budget.weight_bytes)
         return 1.0
 
     def rate(device):
-        return held_layers * link_bytes[-1] / recompute_stash.WEIGHT_COPY_SHARE
+        return held_layers * link_bytes[-1] / recompute_stash.FORWARD_COPY_SHARE
 
     with (
         mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, headroom: limit),
         mock.patch.object(recompute_stash, "_copy_in_rate", rate),
-        mock.patch.object(recompute_stash._Budget, "_seconds", one_second),
+        mock.patch.object(recompute_stash._Budget, "_forward_seconds", one_second),
     ):
         yield
 
@@ -1299,7 +1299,7 @@ def _host_plan_known(weight_bytes: int, held_layers: int) -> int:
 
 def test_held_weights_let_the_latest_layers_keep_their_outputs(model, fold: bool = False) -> None:
     """A budget of every layer's first output and one layer's other seven, and a link that copies two layers' weights
-    back in its share of the backward: the first two layers hold their frozen weights on the host from their forward to
+    back in its share of the forward: the first two layers hold their frozen weights on the host from their forward to
     their recompute, reading the pinned copies in place meanwhile, and the room they leave keeps the latest layers'
     outputs but their last, where the budget alone keeps one layer's outputs whole. The device holds the stash and
     gives up the weights' bytes, every weight is back on the device after each step, and the steps match the eager ones
@@ -1655,6 +1655,17 @@ def test_a_copy_back_waits_for_room_for_the_whole_weights(model) -> None:
             assert p.is_cuda and p.data_ptr() != host.data_ptr() and torch.equal(p, original)
 
 
+def test_the_link_rate_is_its_fastest_copy() -> None:
+    """The link's rate is timed over the fastest of its copies in, as a single copy can read half the link's rate; the
+    device's own copies of 64 MiB in run at 1 to 1,000 GB/s."""
+    rate = recompute_stash._copy_in_rate(torch.device("cuda"))
+    assert 1e9 < rate < 1e12, rate
+    times = iter([9.0, 4.5] + [6.0] * (recompute_stash._PROBE_COPIES - 2))
+    with mock.patch.object(torch.cuda.Event, "elapsed_time", lambda start, end: next(times)):
+        rate = recompute_stash._copy_in_rate(torch.device("cuda"))
+    assert rate == recompute_stash._PROBE_BYTES / 4.5e-3 and next(times, None) is None, rate
+
+
 def test_a_restarted_measurement_brings_held_weights_back(model) -> None:
     """Weights the stash holds come back when its measurement restarts, as when parked weights return; the backward
     then takes what the forward stashed, the next steps measure again, and all match the eager steps bit for bit."""
@@ -1827,6 +1838,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "copy_back_room_for_whole", lambda: test_a_copy_back_waits_for_room_for_the_whole_weights(model)
     )
+    record_check(checks, "link_rate_fastest_copy", test_the_link_rate_is_its_fastest_copy)
     record_check(
         checks, "restart_brings_weights_back", lambda: test_a_restarted_measurement_brings_held_weights_back(model)
     )
