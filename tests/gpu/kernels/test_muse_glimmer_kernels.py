@@ -790,18 +790,33 @@ def _fold_run(
     known_low_ranks=None,
     knob_off: bool = False,
     checkpointed: bool = False,
+    stashed: bool = False,
 ):
     """Outputs, low-rank activations, the gradient of the input of the call before, the adapters' gradients and the
     generator state after, of ``linears`` on what that call writes, into a buffer laid out for the fold or alone: the
     next norm of a sandwich residual on ``x`` before a gate and up pair, as before the MLP, a sandwich norm before q,
     k and v, as before the attention, and ``x`` times a sigmoid gate before a lone projection, as before o.
     ``knob_off`` turns the fold off between the two calls; ``checkpointed`` runs both under a non-reentrant
-    checkpoint, whose recompute runs them again in the backward."""
+    checkpoint, whose recompute runs them again in the backward; ``stashed`` too, the forward keeping its outputs,
+    low-rank activations and masks' bits and the recompute given all three, as the recompute stash runs a layer."""
     for linear in linears:
         if linear.lora_a is not None:
             linear.lora_a.grad = linear.lora_b.grad = None
     x = x.detach().clone().requires_grad_()
     torch.cuda.manual_seed(5)
+    kept = {}
+
+    def project(written):
+        if not stashed:
+            return shared_input_linears(written, linears, known, known_low_ranks)
+        if not kept:
+            with lora_kernels.keeping_mask_bits() as bits:
+                outs, low_ranks = shared_input_linears(written, linears)
+            kept.update(outs=[o.detach() for o in outs], lows=[r if r is None else r.detach() for r in low_ranks])
+            kept["bits"] = bits
+            return outs, low_ranks
+        with lora_kernels.given_mask_bits(kept["bits"]):
+            return shared_input_linears(written, linears, kept["outs"], kept["lows"])
 
     def forward(x):
         into = lora_kernels.folded_input(x, linears)
@@ -816,9 +831,9 @@ def _fold_run(
             written = gated_attention.sigmoid_gate(x, gate, into)
         assert into is None or written.data_ptr() == into.data_ptr(), "the call before wrote elsewhere than the buffer"
         with mock.patch.dict(os.environ, {"HALO_LORA_FOLD": "0"} if knob_off else {}):
-            return shared_input_linears(written, linears, known, known_low_ranks)
+            return project(written)
 
-    if checkpointed:
+    if checkpointed or stashed:
         outs, low_ranks = checkpoint(forward, x, use_reentrant=False)
     else:
         outs, low_ranks = forward(x)
@@ -1508,6 +1523,109 @@ def test_a_folded_recompute_keeps_its_masks_for_the_backward(kind: str, shape: t
         assert _equal(kept[index], stored[index]), f"{name}: the {label} differ from the stored masks' run"
 
 
+def test_a_recompute_given_the_masks_bits_its_forward_kept_draws_no_mask(kind: str, shape: tuple):
+    """Under a non-reentrant checkpoint whose forward keeps its outputs, low-rank activations and masks' bits and whose
+    recompute is given all three, as the recompute stash runs a layer, folded projections' backward reads the masks
+    from those bits and draws none: outputs, low-rank activations, gradients and the generator state after equal those
+    of the calls that draw them, bit for bit, and no bits stay kept."""
+    _, folded, x, cotangents = _fold_linears(kind, *shape)
+    name = f"{kind}{shape[:2]}"
+    drawn, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True), store=False)
+    assert reads and not any(reads), f"{name}: a backward that stored no bits read some"
+    stashed, reads = _bits_reads(lambda: _fold_run(folded, x, cotangents, fold=True, stashed=True), store=False)
+    assert reads and all(reads), f"{name}: a backward after a recompute given the bits drew its masks again"
+    assert not dropout_mask._kept, f"{name}: bits stayed kept after the backward"
+    what = ("outputs", "low-rank activations", "input gradient", "adapter gradients", "generator state")
+    for index, label in enumerate(what):
+        assert _equal(stashed[index], drawn[index]), f"{name}: the {label} differ from the drawn masks' run"
+
+
+# The down projection on the SiLU GLU whose forward keeps its mask's bits: folded at the tiny model's widths, and
+# unfolded at 4,096 rows, an eager point's, on the Gluon kernels.
+STASHED_GLU_SHAPES = ((96, 256, 128, 8), (4096, 19968, 6656, 64))
+
+
+def test_a_glu_recompute_given_the_masks_bits_its_forward_kept_draws_no_mask(rows, width, out_features, rank):
+    """``silu_glu_linear`` under a non-reentrant checkpoint whose forward keeps its output, low-rank activation and
+    mask's bits and whose recompute is given all three: its backward reads the mask from those bits and draws none,
+    and the output, low-rank activation, gate's and up's gradients, the adapter's gradients and the generator state
+    after equal those of the call that draws it, bit for bit; no bits stay kept."""
+    gate, up, linear, cotangent = _glu_down(rows, width, out_features, rank)
+    name = f"silu_glu_linear{(rows, width)}"
+    drawn, reads = _dropout_backward_reads(lambda: _glu_down_run(linear, gate, up, cotangent, fused=True))
+    assert reads and not any(reads), f"{name}: a backward that stored no bits read some"
+    kept = {}
+
+    def forward(gate, up):
+        if not kept:
+            with lora_kernels.keeping_mask_bits() as bits:
+                out, low = lora_kernels.silu_glu_linear(gate, up, None, linear)
+            kept.update(out=out.detach(), low=low.detach(), bits=bits)
+            return out, low
+        with lora_kernels.given_mask_bits(kept["bits"]):
+            return lora_kernels.silu_glu_linear(gate, up, None, linear, kept["out"], kept["low"])
+
+    def stashed_run():
+        linear.lora_a.grad = linear.lora_b.grad = None
+        g, u = gate.detach().clone().requires_grad_(), up.detach().clone().requires_grad_()
+        torch.cuda.manual_seed(5)
+        out, low = checkpoint(forward, g, u, use_reentrant=False)
+        state = torch.cuda.get_rng_state()
+        out.backward(cotangent)
+        grads = (linear.lora_a.grad.clone(), linear.lora_b.grad.clone())
+        return out.detach().clone(), low.detach().clone(), g.grad, u.grad, grads, state
+
+    stashed, reads = _dropout_backward_reads(stashed_run)
+    assert len(kept["bits"]) == 1, f"{name}: the forward kept {len(kept['bits'])} bits tensors, not one"
+    assert reads and all(reads), f"{name}: a backward after a recompute given the bits drew its mask again"
+    assert not dropout_mask._kept, f"{name}: bits stayed kept after the backward"
+    what = (
+        "output",
+        "low-rank activation",
+        "gate's gradient",
+        "up's gradient",
+        "adapter gradients",
+        "generator state",
+    )
+    for index, label in enumerate(what):
+        assert _equal(stashed[index], drawn[index]), f"{name}: the {label} differ from the drawn mask's run"
+
+
+def test_the_mask_bits_scopes_refuse_nesting_leftovers_and_strangers():
+    """keeping_mask_bits and given_mask_bits refuse to run inside either; a recompute given more bits than it takes,
+    fewer, or bits of another shape raises."""
+    unfolded, _, x, _ = _fold_linears("o", *FOLD_SHAPES["o"][0])
+    torch.cuda.manual_seed(5)
+    with torch.no_grad(), lora_kernels.keeping_mask_bits() as bits:
+        outs, lows = shared_input_linears(x, unfolded)
+    assert len(bits) == 1, f"the forward kept {len(bits)} bits tensors, not one"
+    refusals = (
+        (RuntimeError, [bits[0], bits[0]]),
+        (RuntimeError, []),
+        (ValueError, [bits[0][:, 1:]]),
+    )
+    try:
+        for error, given in refusals:
+            torch.cuda.manual_seed(5)
+            try:
+                with torch.no_grad(), lora_kernels.given_mask_bits(given):
+                    shared_input_linears(x, unfolded, outs, lows)
+            except error:
+                continue
+            raise AssertionError(f"given_mask_bits raised no {error.__name__} on {len(given)} bits")
+    finally:
+        dropout_mask._kept.clear()
+    for nested in (lora_kernels.keeping_mask_bits, lambda: lora_kernels.given_mask_bits([])):
+        for inner in (lora_kernels.keeping_mask_bits, lambda: lora_kernels.given_mask_bits([])):
+            with nested():
+                try:
+                    with inner():
+                        pass
+                except RuntimeError:
+                    continue
+            raise AssertionError("a scope of the masks' bits ran inside another")
+
+
 def _dropout_backward_reads(run):
     """``run()``, and whether each call of the fused dropout's backward, plain or on a SiLU GLU, read its masks as
     bits."""
@@ -1923,6 +2041,18 @@ def run(ctx) -> dict:
             f"kept_bits[{kind}]{shape[:2]}",
             lambda k=kind, s=shape: test_a_folded_recompute_keeps_its_masks_for_the_backward(k, s),
         )
+        record_check(
+            checks,
+            f"stashed_bits[{kind}]{shape[:2]}",
+            lambda k=kind, s=shape: test_a_recompute_given_the_masks_bits_its_forward_kept_draws_no_mask(k, s),
+        )
+    for shape in STASHED_GLU_SHAPES:
+        record_check(
+            checks,
+            f"stashed_bits[glu]{shape[:2]}",
+            lambda s=shape: test_a_glu_recompute_given_the_masks_bits_its_forward_kept_draws_no_mask(*s),
+        )
+    record_check(checks, "mask_bits_scopes_refuse", test_the_mask_bits_scopes_refuse_nesting_leftovers_and_strangers)
     record_check(checks, "fold_relays_in_address_order", test_the_fold_relays_every_frozen_weight_in_address_order)
     record_check(checks, "relay_refusals", test_the_relay_refuses_a_weight_twice_or_a_trainable_one)
     record_check(checks, "fold_b_copies", test_the_fold_copies_each_b_beside_its_weight)

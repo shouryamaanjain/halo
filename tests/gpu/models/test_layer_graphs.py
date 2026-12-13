@@ -43,11 +43,24 @@ HEAD_DIM = 64
 RANK = 8
 # A layer's stashed outputs at LENGTH tokens in the stash's order: the MLP's down, gate and up projections, then the
 # attention's q, k, v, gate and o, the first stashed with the low-rank activations of the seven LoRA projections and
-# the last norm's reciprocal standard deviations, the last with the attention's output and log-sum-exp.
+# the last norm's reciprocal standard deviations, the last with the attention's output and log-sum-exp and the seven
+# projections' dropout masks as bits, a bit an input element: q, k, v, gate's and up's on the hidden width, o's on
+# the heads' and down's on the MLP's.
 _LOW_RANK_BYTES = 7 * LENGTH * RANK * torch.bfloat16.itemsize + family._rstd_bytes(LENGTH)
 _ATTENTION_BYTES = (
     LENGTH * TINY_MUSE_GLIMMER_TEXT_CONFIG["num_attention_heads"] * (HEAD_DIM * torch.bfloat16.itemsize + 4)
 )
+_BITS_BYTES = (
+    LENGTH
+    * (
+        5 * TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"]
+        + TINY_MUSE_GLIMMER_TEXT_CONFIG["num_attention_heads"] * HEAD_DIM
+        + TINY_MUSE_GLIMMER_TEXT_CONFIG["intermediate_size"]
+    )
+    // 8
+)
+# The tensors those bits come in, one a launch of the fused dropout: q, k and v's, o's, gate and up's, and down's.
+_BITS_TENSORS = 4
 _WIDTHS = (
     TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
     TINY_MUSE_GLIMMER_TEXT_CONFIG["intermediate_size"],
@@ -59,7 +72,9 @@ _WIDTHS = (
     TINY_MUSE_GLIMMER_TEXT_CONFIG["hidden_size"],
 )
 STASH_SIZES = tuple(
-    LENGTH * width * torch.bfloat16.itemsize + _LOW_RANK_BYTES * (i == 0) + _ATTENTION_BYTES * (i == len(_WIDTHS) - 1)
+    LENGTH * width * torch.bfloat16.itemsize
+    + _LOW_RANK_BYTES * (i == 0)
+    + (_ATTENTION_BYTES + _BITS_BYTES) * (i == len(_WIDTHS) - 1)
     for i, width in enumerate(_WIDTHS)
 )
 FIRST_STASH_BYTES, FULL_STASH_BYTES = STASH_SIZES[0], sum(STASH_SIZES)
@@ -452,8 +467,8 @@ def test_each_capture_recomputes_around_the_outputs_it_stashed(model) -> None:
     counts = [graphs.stashed_count for graphs in _graphs_of(graphed[2])]
     assert counts == [1 + index % len(STASH_SIZES) for index in range(LAYERS)], counts
     # The low-rank activations and the last norm's reciprocal standard deviations close each stash, in the first
-    # output's bytes, and the attention's output and log-sum-exp follow o's, in its bytes.
-    closing = [count + 2 + 2 * (count == len(STASH_SIZES)) for count in counts]
+    # output's bytes, and the attention's output and log-sum-exp and the masks' bits follow o's, in its bytes.
+    closing = [count + 2 + (2 + _BITS_TENSORS) * (count == len(STASH_SIZES)) for count in counts]
     assert [len(graphs.stashed) for graphs in _graphs_of(graphed[2])] == closing
     want = sum(sum(STASH_SIZES[:count]) for count in counts)
     assert live[CAPTURE_STEP] == want, f"the captures hold {live[CAPTURE_STEP]} bytes in their pool, not {want}"
@@ -977,6 +992,41 @@ def test_a_recompute_given_o_runs_no_attention_forward(model) -> None:
     counts = [after - before for before, after in zip(totals, totals[1:], strict=False)]
     assert counts == [2 * LAYERS] * STASH_STEP + [LAYERS] * 2, counts
     _same_run(eager, run)
+
+
+def _bits_reads(run) -> tuple:
+    """``run()``, called with a hook to call after each step, and per step whether each call of the fused dropout's
+    backward, plain or on a SiLU GLU, read its masks as bits."""
+    reads, marks = [], [0]
+
+    def reading(fn, at):
+        def wrapped(*args, **kwargs):
+            reads.append((args[at] if len(args) > at else kwargs.get("bits")) is not None)
+            return fn(*args, **kwargs)
+
+        return wrapped
+
+    with (
+        mock.patch.object(lora_linear, "_dropout_grads", reading(lora_linear._dropout_grads, 6)),
+        mock.patch.object(lora_linear, "_glu_dropout_grads", reading(lora_linear._glu_dropout_grads, 7)),
+    ):
+        result = run(lambda *_: marks.append(len(reads)))
+    return result, [reads[start:end] for start, end in zip(marks, marks[1:], strict=False)]
+
+
+def test_a_recompute_given_the_masks_bits_draws_no_mask(model) -> None:
+    """From the fourth step each layer's backward reads its dropout masks from the bits its forward stashed beside o's
+    output and draws none, where every backward of the steps before drew them; under HALO_DROPOUT_BITS=0 the stash
+    keeps no bits and each backward draws them. Bit for bit each time."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps)
+    for knob, stashed in (("1", True), ("0", False)):
+        with mock.patch.dict(os.environ, {"HALO_DROPOUT_BITS": knob}):
+            run, reads = _bits_reads(lambda watch: _train(copy.deepcopy(model), steps, graphs=False, watch=watch))
+        assert len(reads) == len(steps) and all(reads), (knob, reads)
+        assert not any(any(step) for step in reads[:STASH_STEP]), (knob, reads)
+        assert all(all(step) if stashed else not any(step) for step in reads[STASH_STEP:]), (knob, reads)
+        _same_run(eager, run)
 
 
 def test_the_eager_budget_leaves_each_later_layer_its_first_output(model) -> None:
@@ -1699,6 +1749,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "recompute_skips_attention", lambda: test_a_recompute_given_o_runs_no_attention_forward(model)
     )
+    record_check(checks, "recompute_draws_no_mask", lambda: test_a_recompute_given_the_masks_bits_draws_no_mask(model))
     record_check(
         checks,
         "eager_budget_reserves_firsts",

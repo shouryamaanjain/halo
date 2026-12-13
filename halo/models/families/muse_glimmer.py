@@ -31,6 +31,7 @@ from halo.kernels.cross_entropy import (
     warm_fused_cross_entropy_kernels,
     warm_softcapped_head_kernels,
 )
+from halo.kernels.dropout_mask import uses_dropout_bits
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.gated_attention import (
     qk_norm_rope,
@@ -43,6 +44,8 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import (
     LinearWeights,
     folded_input,
+    given_mask_bits,
+    keeping_mask_bits,
     plan_base_fold,
     plan_trailing_fold,
     relay_weights,
@@ -50,6 +53,7 @@ from halo.kernels.lora_linear import (
     shared_input_linears,
     shared_input_silu_glu,
     silu_glu_linear,
+    stores_mask_bits_at,
     supports_fused_dropout,
     supports_silu_glu_linear,
     uses_fused_dropout,
@@ -517,17 +521,18 @@ def _stash_modules(layer: nn.Module, x: torch.Tensor, position_embeddings, kwarg
     return modules
 
 
-def _stash_sizes(modules: list[nn.Module], x: torch.Tensor, attention: int = 0) -> tuple[int, ...]:
+def _stash_sizes(modules: list[nn.Module], x: torch.Tensor, beside_o: int = 0) -> tuple[int, ...]:
     """Bytes of the outputs of ``modules`` on ``x``, the first with the low-rank activations of the LoRA ones and the
     last norm's reciprocal standard deviations, which a stashing call keeps whatever else it stashes: they spare its
-    recompute the dropout and the A product of each, and the last norm. The last with the ``attention`` bytes of the
-    attention's output and log-sum-exp, which o's stash keeps beside it to spare the recompute FA3's forward."""
+    recompute the dropout and the A product of each, and the last norm. The last with the ``beside_o`` bytes o's stash
+    keeps beside it: the attention's output and log-sum-exp, which spare the recompute FA3's forward, and the dropout
+    masks' bits, which spare the backward drawing the masks again."""
     rows = x.numel() // x.shape[-1]
     sizes = [rows * module.out_features * x.element_size() for module in modules]
     if sizes:
         ranks = (module.r[module.active_adapters[0]] for module in modules if type(module) is lora_layer.Linear)
         sizes[0] += sum(rows * rank * x.element_size() for rank in ranks) + _rstd_bytes(rows)
-        sizes[-1] += attention
+        sizes[-1] += beside_o
     return tuple(sizes)
 
 
@@ -550,6 +555,34 @@ def _attention_stash_bytes(
         return 0
     rows, heads = x.numel() // x.shape[-1], attn.config.num_attention_heads
     return rows * heads * (attn.head_dim * x.element_size() + torch.float32.itemsize)
+
+
+def _mask_bits_bytes(modules: list[nn.Module], x: torch.Tensor) -> int:
+    """Bytes of the dropout masks of the LoRA projections among ``modules`` as bits, a bit an input element of ``x``'s
+    rows, which a call stashing o's output keeps beside it: where each with a dropout draws it in the fused kernels on
+    an input whose width takes bits, and ``HALO_DROPOUT_BITS`` is on; else 0."""
+    if not (uses_dropout_bits() and uses_fused_dropout()):
+        return 0
+    rows, total = x.numel() // x.shape[-1], 0
+    for module in modules:
+        linear = _linear_weights(module, x)
+        if linear is None:
+            return 0
+        if linear.lora_a is None or linear.dropout_p == 0.0:
+            continue
+        rank, width = linear.lora_a.shape
+        if not stores_mask_bits_at(width) or not supports_fused_dropout(rows, width, rank, x.dtype, x.device):
+            return 0
+        total += rows * width // 8
+    return total
+
+
+def _mask_bits_scope(keep: bool, given: tuple[torch.Tensor, ...]) -> contextlib.AbstractContextManager:
+    """:func:`keeping_mask_bits` where a call stashing o's output keeps its dropout masks' bits, yielding their list,
+    :func:`given_mask_bits` where its recompute was given them, else nothing; the last two yield ``None``."""
+    if keep:
+        return keeping_mask_bits()
+    return given_mask_bits(given) if given else contextlib.nullcontext()
 
 
 def _rstd_bytes(rows: int) -> int:
@@ -670,56 +703,65 @@ def _decoder_layer_forward(
     # gradients.
     normed, hidden_states = sandwich_norm(hidden_states, norm.weight, norm.eps, folded, passes_input=True)
     modules = _stash_modules(self, normed, position_embeddings, attention_kwargs)
-    count, attention = 0, 0
+    count, attention, bits = 0, 0, 0
     if not known and cache is None:
         attention = _attention_stash_bytes(self.self_attn, normed, attention_mask, attention_kwargs, modules)
-        count = plan_stash(self, layer_input, _stash_sizes(modules, normed, attention), _frozen_weights(self))
+        bits = _mask_bits_bytes(modules, normed) if attention else 0
+        count = plan_stash(self, layer_input, _stash_sizes(modules, normed, attention + bits), _frozen_weights(self))
     # The stash holds the outputs, the MLP's three projections before the attention's five, with o's the attention's
-    # output and log-sum-exp, then the low-rank activations of every LoRA projection among the modules and the last
-    # norm's reciprocal standard deviations.
+    # output and log-sum-exp and the dropout masks' bits, then the low-rank activations of every LoRA projection
+    # among the modules and the last norm's reciprocal standard deviations.
     outputs, stashed_low_ranks, stashed_rstd = (known[:-2], known[-2], known[-1]) if known else ((), None, None)
-    outputs, given_attention = outputs[:8], tuple(outputs[8:])
+    outputs, given_attention, given_bits = outputs[:8], tuple(outputs[8:10]), tuple(outputs[10:])
     kept_attention = [] if count == 8 and attention else None
     low_ranks = _LowRanks(modules, stashed_low_ranks, record=count > 0)
     mlp_projections = _Projections(outputs[:3], min(count, 3), low_ranks)
     attention_projections = _Projections(outputs[3:], max(count - 3, 0), low_ranks)
-    if len(modules) > 3 and (known or count):
-        attn_output, _ = _attention_parts(
-            self.self_attn,
-            normed,
-            position_embeddings,
-            attention_mask,
-            cache,
-            attention_projections,
-            attention_kwargs,
-            kept_attention,
-            given_attention,
+    with _mask_bits_scope(count == 8 and bits > 0, given_bits) as kept_bits:
+        if len(modules) > 3 and (known or count):
+            attn_output, _ = _attention_parts(
+                self.self_attn,
+                normed,
+                position_embeddings,
+                attention_mask,
+                cache,
+                attention_projections,
+                attention_kwargs,
+                kept_attention,
+                given_attention,
+            )
+        else:
+            attn_output, _ = self.self_attn(
+                hidden_states=normed,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                cache=cache,
+                **attention_kwargs,
+            )
+        hidden_states, normed = sandwich_residual(
+            attn_output,
+            hidden_states,
+            post_attention.weight,
+            post_attention.eps,
+            pre_feedforward.weight,
+            pre_feedforward.eps,
+            _mlp_folded_input(self.mlp, hidden_states),
         )
-    else:
-        attn_output, _ = self.self_attn(
-            hidden_states=normed,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            cache=cache,
-            **attention_kwargs,
-        )
-    hidden_states, normed = sandwich_residual(
-        attn_output,
-        hidden_states,
-        post_attention.weight,
-        post_attention.eps,
-        pre_feedforward.weight,
-        pre_feedforward.eps,
-        _mlp_folded_input(self.mlp, hidden_states),
-    )
-    mlp_output = _mlp_parts(self.mlp, normed, mlp_projections) if known or count else self.mlp(normed)
+        mlp_output = _mlp_parts(self.mlp, normed, mlp_projections) if known or count else self.mlp(normed)
     rows = normed.numel() // normed.shape[-1]
     rstd = None
     if count:
         kept = (*mlp_projections.kept, *attention_projections.kept)
+        if kept_bits is not None and sum(t.nbytes for t in kept_bits) != bits:
+            raise RuntimeError(
+                f"A layer call's fused dropouts kept {sum(t.nbytes for t in kept_bits)} bytes of their masks' bits "
+                f"where its plan counted {bits}: _mask_bits_bytes must count every one that stores them. "
+                "HALO_DROPOUT_BITS=0 stashes none."
+            )
         # Its first rows written by the last norm below, after the stash took the buffer.
         buffer = torch.empty(_rstd_bytes(rows) // torch.float32.itemsize, device=normed.device, dtype=torch.float32)
-        stash_output(self, layer_input, (*kept, *(kept_attention or ()), low_ranks.buffer(normed), buffer))
+        beside_o = (*(kept_attention or ()), *(kept_bits or ()))
+        stash_output(self, layer_input, (*kept, *beside_o, low_ranks.buffer(normed), buffer))
         rstd = buffer[:rows]
     low_ranks.verify_taken()
     if stashed_rstd is not None:

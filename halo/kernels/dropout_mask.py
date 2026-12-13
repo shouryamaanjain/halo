@@ -202,10 +202,16 @@ def storing_dropout_bits():
         _scope.storing -= 1
 
 
+def uses_dropout_bits() -> bool:
+    """Read per call: ``HALO_DROPOUT_BITS=0`` stores no dropout mask as bits, and every backward draws its masks
+    again."""
+    return env_flag("HALO_DROPOUT_BITS", True)
+
+
 def stores_dropout_bits() -> bool:
     """Whether a fused dropout's forward stores its masks as bits: inside :func:`storing_dropout_bits`, the knob
     ``HALO_DROPOUT_BITS`` on (default), read per call."""
-    return _scope.storing > 0 and env_flag("HALO_DROPOUT_BITS", True)
+    return _scope.storing > 0 and uses_dropout_bits()
 
 
 def _graph_task() -> int:

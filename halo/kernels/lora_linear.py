@@ -1314,25 +1314,101 @@ _COPY_ROWS = 64
 # Widths whose dropout masks a forward stores as bits: a row's bytes then fill whole 16-byte words, so each adapter's
 # bits start as aligned as the kernels specialize on.
 _BITS_ALIGN = 128
+# Inside keeping_mask_bits: the bits each fused dropout stored, in call order.
+_kept_bits: list[torch.Tensor] | None = None
+# Inside given_mask_bits: the bits the next fused dropouts given their low-rank activations take, in call order.
+_given_bits: list[torch.Tensor] | None = None
+
+
+@contextlib.contextmanager
+def keeping_mask_bits() -> Iterator[list[torch.Tensor]]:
+    """Inside, each fused dropout that makes its low-rank activations on an input :func:`stores_mask_bits_at` takes
+    also stores its masks as bits and appends them to the list it yields, in call order, for a checkpoint's recompute
+    of the same calls to hand back through :func:`given_mask_bits`. Raises ``RuntimeError`` inside either."""
+    global _kept_bits
+    if _kept_bits is not None or _given_bits is not None:
+        raise RuntimeError("keeping_mask_bits runs inside neither keeping_mask_bits nor given_mask_bits.")
+    _kept_bits = []
+    try:
+        yield _kept_bits
+    finally:
+        _kept_bits = None
+
+
+@contextlib.contextmanager
+def given_mask_bits(bits: Sequence[torch.Tensor]) -> Iterator[None]:
+    """Inside, each fused dropout given its low-rank activations on an input :func:`stores_mask_bits_at` takes the next
+    of ``bits``, which the same call kept under :func:`keeping_mask_bits` at the same generator state, and its backward
+    reads its masks there in place of drawing them again. Raises ``RuntimeError`` inside either, where the calls take
+    more bits than given, and at exit where they left some."""
+    global _given_bits
+    if _kept_bits is not None or _given_bits is not None:
+        raise RuntimeError("given_mask_bits runs inside neither keeping_mask_bits nor given_mask_bits.")
+    _given_bits = list(bits)
+    try:
+        yield
+        if _given_bits:
+            raise RuntimeError(
+                f"A recompute left {len(_given_bits)} of the dropout masks' bits its forward kept untaken: something "
+                "changed the layer between the forward and its backward. HALO_RECOMPUTE_STASH=0 stashes nothing."
+            )
+    finally:
+        _given_bits = None
+
+
+def stores_mask_bits_at(width: int) -> bool:
+    """Whether a fused dropout on an input ``width`` wide can store its masks as bits: a row's bits then fill whole
+    16-byte words."""
+    return width % _BITS_ALIGN == 0
 
 
 def _mask_bits(rows: torch.Tensor, count: int) -> torch.Tensor | None:
     """Bytes for ``count`` adapters' dropout masks on ``rows [m, k]``, ``[count, m, k // 8]``, where the forward stores
-    them (:func:`stores_dropout_bits`) or keeps them (:func:`keeps_dropout_bits`) and ``k`` is a multiple of 128;
-    ``None`` otherwise."""
+    them (:func:`stores_dropout_bits`), keeps them (:func:`keeps_dropout_bits`) or hands them to its recompute
+    (:func:`keeping_mask_bits`) and ``k`` is a multiple of 128; ``None`` otherwise."""
     m, k = rows.shape
-    if k % _BITS_ALIGN or not (stores_dropout_bits() or keeps_dropout_bits()):
+    if not stores_mask_bits_at(k) or not (stores_dropout_bits() or keeps_dropout_bits() or _kept_bits is not None):
         return None
     return torch.empty(count, m, k // 8, device=rows.device, dtype=torch.uint8)
 
 
-def _saved_bits(rows: torch.Tensor, draws: Sequence[DropoutDraw], bits: torch.Tensor | None) -> torch.Tensor | None:
-    """``bits`` of :func:`_mask_bits` where the forward saves them for its backward; where it keeps them, kept past
-    the saved tensors for its backward to take (:func:`take_kept_bits`), and ``None``."""
-    if bits is None or stores_dropout_bits():
+def _saved_bits(shape: Sequence[int], draws: Sequence[DropoutDraw], bits: torch.Tensor | None) -> torch.Tensor | None:
+    """``bits`` of :func:`_mask_bits`, the masks of ``draws`` on rows of ``shape``, where the forward saves them for its
+    backward; where it keeps them, kept past the saved tensors for its backward to take (:func:`take_kept_bits`), and
+    ``None``. Inside :func:`keeping_mask_bits` they also go to its list, and a forward that saves none keeps none: no
+    recompute runs it, and its recompute takes them back."""
+    if bits is None:
+        return None
+    if _kept_bits is not None:
+        _kept_bits.append(bits)
+    if stores_dropout_bits():
         return bits
-    keep_bits(rows.shape, draws, bits)
+    if _kept_bits is None:
+        keep_bits(shape, draws, bits)
     return None
+
+
+def _given_saved_bits(shape: Sequence[int], draws: Sequence[DropoutDraw], device: torch.device) -> torch.Tensor | None:
+    """For a fused dropout given its low-rank activations, of ``draws`` on rows of ``shape``: the next bits of
+    :func:`given_mask_bits`, handed on as :func:`_saved_bits` hands the bits a forward stores, where some are given
+    and the width takes bits; ``None`` otherwise. Raises ``RuntimeError`` where none is left and ``ValueError`` on bits
+    of another shape, dtype, layout or device than the masks'."""
+    m, k = shape
+    if _given_bits is None or not stores_mask_bits_at(k):
+        return None
+    if not _given_bits:
+        raise RuntimeError(
+            "A recompute's fused dropouts take more of the dropout masks' bits than their forward kept: something "
+            "changed the layer between the forward and its backward. HALO_RECOMPUTE_STASH=0 stashes nothing."
+        )
+    bits = _given_bits.pop(0)
+    want = (len(draws), m, k // 8)
+    if tuple(bits.shape) != want or bits.dtype != torch.uint8 or not bits.is_contiguous() or bits.device != device:
+        raise ValueError(
+            f"A recompute was given dropout masks' bits {tuple(bits.shape)} {bits.dtype} on {bits.device} for masks "
+            f"taking {want} torch.uint8, contiguous, on {device}: its forward kept them for other calls."
+        )
+    return _saved_bits(shape, draws, bits)
 
 
 @waits_on_grid
@@ -1937,7 +2013,9 @@ class _SharedInputLinears(torch.autograd.Function):
         count = len(rates)
         sources, masks, downs, draws = [None] * count, [None] * count, [None] * count, [None] * count
         # Adapters whose low-rank activation the fused dropout makes, by rank and rate: one launch takes each group.
+        # Those given it, with a draw, group alike, and take the bits their forward's launch stored.
         pending: dict[tuple, list[int]] = {}
+        given: dict[tuple, list[int]] = {}
         for index, (_, dropout_p) in enumerate(rates):
             weight, lora_a, _, known, known_low_rank = tensors[index * _PER_LINEAR : (index + 1) * _PER_LINEAR]
             _check_known("output", known, (*shape[:-1], weight.shape[0]), x)
@@ -1961,6 +2039,8 @@ class _SharedInputLinears(torch.autograd.Function):
                 sources[index], masks[index] = source, mask
             if known_low_rank is not None:
                 downs[index] = known_low_rank
+                if draws[index] is not None:
+                    given.setdefault((lora_a.shape[0], dropout_p), []).append(index)
             elif draws[index] is not None:
                 pending.setdefault((lora_a.shape[0], dropout_p), []).append(index)
             else:
@@ -1974,7 +2054,11 @@ class _SharedInputLinears(torch.autograd.Function):
             )
             for index, down in zip(indices, made, strict=True):
                 downs[index] = down
-            bits = _saved_bits(rows, [draws[i] for i in indices], bits)
+            bits = _saved_bits(rows.shape, [draws[i] for i in indices], bits)
+            if bits is not None:
+                stored.append((tuple(indices), bits))
+        for indices in given.values():
+            bits = _given_saved_bits(rows.shape, [draws[i] for i in indices], rows.device)
             if bits is not None:
                 stored.append((tuple(indices), bits))
         outs = []
@@ -2097,13 +2181,13 @@ class _SiluGluLinear(torch.autograd.Function):
                 "supports_silu_glu_linear refuses the call."
             )
         rows = None if hidden is None else hidden.reshape(-1, width)
-        bits = None
         if known_low_rank is None:
             bits = _mask_bits(rows, 1)
             low = _dropout_down(rows, [lora_a], [draw], bits=bits)[0]
-            bits = _saved_bits(rows, [draw], bits)
+            bits = _saved_bits(rows.shape, [draw], bits)
         else:
             low = known_low_rank
+            bits = _given_saved_bits((gate.numel() // width, width), [draw], gate.device)
         if known is None:
             low_product = torch.nn.functional.linear(low, lora_b)
             known = projection_product(rows, weight.t(), low_product, scaling).view(*shape[:-1], weight.shape[0])
@@ -2496,13 +2580,13 @@ class _Folded(torch.autograd.Function):
                 for buffer, (start, _), column in zip(buffers, layout.windows, layout.slots, strict=True)
             ],
         )
-        bits = None
         if given[0] is None:
             bits = _mask_bits(rows, len(lora))
             _dropout_down(rows, [linears[index][1] for index in lora], draws, scaling, slots, bits)
-            bits = _saved_bits(rows, draws, bits)
+            bits = _saved_bits(rows.shape, draws, bits)
             lows = tuple(slots)
         else:
+            bits = _given_saved_bits(rows.shape, draws, rows.device)
             if any(linears[index][3] is None for index in lora):
                 for slot, low in zip(slots, given, strict=True):
                     slot.copy_(low)
