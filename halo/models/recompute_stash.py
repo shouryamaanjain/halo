@@ -111,7 +111,8 @@ class _Budget:
     call's input with the bytes of the outputs it offered, of the weights it named and of their copy back, the most
     calls one forward made, the calls of the forward under way, the bytes the stashes may hold once those steps ran,
     the bytes they hold, and why stashing stopped, once it has; the marks timing those steps' forward on the device,
-    and the plan and host weights of a budget that holds some calls' weights on the host."""
+    the device and the fastest rate the link copied in at the end of each of those steps, and the plan and host weights
+    of a budget that holds some calls' weights on the host."""
 
     def __init__(self):
         self.steps = 0
@@ -128,6 +129,8 @@ class _Budget:
         self.stopped: str | None = None
         self.owners: weakref.WeakSet = weakref.WeakSet()
         self.marks: list[torch.cuda.Event | None] = [None] * 2
+        self.device: torch.device | None = None
+        self.rate = 0.0
         self.plan: tuple[tuple[int, bool], ...] | None = None
         self.host: _HostWeights | None = None
         self._hook = None
@@ -149,6 +152,7 @@ class _Budget:
         self.forward_calls += 1
         if self.steps < MEASURED_STEPS:
             self.seen = True
+            self.device = key.device
             if key.numel() >= self.largest:
                 self.largest, self.sizes = key.numel(), tuple(sizes)
                 self.weight_bytes, self.link_bytes = weight_bytes, link_bytes
@@ -209,12 +213,12 @@ class _Budget:
         host. Every call stashes its first output and the latest calls all but their last, since the backward takes
         those back first, one call before them what is left of those, and the latest calls their last with what
         remains: the family orders a call's outputs by the recompute each saves per byte, so the last saves the least.
-        The earliest calls hold their weights: as many as the link copies back in ``FORWARD_COPY_SHARE`` times the
-        last measured forward, as 12-bit planes where the codec is on and some of the weights are bf16, and no more
-        than leave every call but one its whole stash. ``None`` where all but one call keep their whole stash without,
-        the measured steps timed no forward, or no call would hold its weights; the budget then stashes what fits. A
-        weight whose planes would keep too many elements apart copies its raw bytes, more than the plan counted, and
-        its recompute may wait for it."""
+        The earliest calls hold their weights: as many as the link copies back, at the fastest rate its probes read,
+        in ``FORWARD_COPY_SHARE`` times the last measured forward, as 12-bit planes where the codec is on and some of
+        the weights are bf16, and no more than leave every call but one its whole stash. ``None`` where all but one
+        call keep their whole stash without, the measured steps timed no forward, or no call would hold its weights;
+        the budget then stashes what fits. A weight whose planes would keep too many elements apart copies its raw
+        bytes, more than the plan counted, and its recompute may wait for it."""
         calls, sizes, weights, limit = self.calls_per_forward, self.sizes, self.weight_bytes, self.limit
         if calls < 2 or len(sizes) < 2 or not weights or limit < calls * sizes[0]:
             return None
@@ -223,7 +227,7 @@ class _Budget:
         forward = self._forward_seconds()
         if whole >= calls - 1 or forward is None:
             return None
-        rate = _copy_in_rate(device)
+        rate = max(self.rate, _copy_in_rate(device))
         codec = uses_host_weight_codec() and 0 < self.link_bytes < weights
         link = self.link_bytes if codec else weights
         held = min(
@@ -247,6 +251,11 @@ class _Budget:
 
     def _on_optimizer_step(self, optimizer, args, kwargs) -> None:
         if self.seen and self.steps < MEASURED_STEPS:
+            # The link can copy at under a third of its rate for longer than one probe's five copies; a probe at the
+            # end of each measured step and one at the plan span seconds, and the plan takes the fastest. The peak is
+            # read after the probe, so memory its copies reserved counts as well.
+            if self.device is not None and self.stopped is None and uses_host_weights():
+                self.rate = max(self.rate, _copy_in_rate(self.device))
             self.peak = max(self.peak, torch.cuda.max_memory_reserved())
             self.steps += 1
         self.seen = False

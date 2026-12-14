@@ -1,7 +1,7 @@
 """The stash plan of a forward whose earliest calls hold their frozen weights on the host (``_Budget._weight_plan`` in
 ``halo/models/recompute_stash.py``): every call keeps its first output, the latest calls every output but their last,
 one call before them what is left of those, and the latest calls their last with the room that remains. As many of the
-earliest calls hold their weights as the link copies back in a share of the measured forward's time."""
+earliest calls hold their weights as the link's fastest probe copies back in a share of the measured forward's time."""
 
 from unittest import mock
 
@@ -24,13 +24,21 @@ def _plan(calls: int, sizes: tuple[int, ...], limit: int, weight: int, held: int
 
 
 def _measured_plan(
-    calls: int, sizes: tuple[int, ...], limit: int, weight: tuple[int, int], rate: float, forward: float
+    calls: int,
+    sizes: tuple[int, ...],
+    limit: int,
+    weight: tuple[int, int],
+    rate: float,
+    forward: float,
+    measured: float = 0.0,
 ) -> tuple[tuple[int, bool], ...]:
     """The plan for ``calls`` calls offering outputs of ``sizes`` bytes under a stash budget of ``limit`` bytes, each
-    call's frozen weights and their planes ``weight`` bytes, a link that copies ``rate`` bytes a second in and a
-    measured forward of ``forward`` seconds."""
+    call's frozen weights and their planes ``weight`` bytes, a link whose probe at the plan reads ``rate`` bytes a
+    second in and a measured forward of ``forward`` seconds; ``measured`` is the fastest rate the measured steps'
+    probes read."""
     budget = recompute_stash._Budget()
     budget.calls_per_forward, budget.sizes, budget.limit = calls, sizes, limit
+    budget.rate = measured
     budget.weight_bytes, budget.link_bytes = weight
     with (
         mock.patch.object(recompute_stash, "_copy_in_rate", lambda device: rate),
@@ -85,6 +93,68 @@ def test_the_release_holds_the_counts_its_runs_found_fastest(sizes, limit, forwa
     # than the 13 that 64% of the measured backward gave, and at 4,096 x 1, 8 ran faster than 9 and as fast as 7.
     plan = _measured_plan(52, sizes, limit, (1864, 1395), 14.47e9 / 2**19, forward)
     assert sum(holds for _, holds in plan) == held and all(holds for _, holds in plan[:held]), plan
+
+
+def _measure(
+    budget: recompute_stash._Budget, steps: int, readings: list[float], host_weights: bool = True, reserves: int = 0
+) -> list:
+    """``steps`` optimizer steps of ``budget``, each of which made a call that could stash on a device, beside a link
+    whose probes read ``readings`` in turn, each probe reserving ``reserves`` more bytes; the devices probed."""
+    probed, rates, reserved = [], iter(readings), [0]
+
+    def probe(device):
+        probed.append(device)
+        reserved[0] += reserves
+        return next(rates)
+
+    with (
+        mock.patch.object(recompute_stash, "_copy_in_rate", probe),
+        mock.patch.object(recompute_stash, "uses_host_weights", lambda: host_weights),
+        mock.patch.object(torch.cuda, "max_memory_reserved", lambda: reserved[0]),
+    ):
+        for _ in range(steps):
+            budget.seen, budget.device = True, torch.device("cpu")
+            budget._on_optimizer_step(None, (), {})
+    return probed
+
+
+def test_the_plan_takes_the_fastest_probe_of_the_measured_steps():
+    # On the H100's link, which copies 14.5 GB/s, all five copies of the plan's probe read 4.1 or 4.2 GB/s in some runs
+    # of the row, which then held 2 or 3 calls' weights where 8 or 12 fit. A probe at the end of each measured step
+    # spreads the readings over seconds, and the plan counts from the fastest of them and its own.
+    budget = recompute_stash._Budget()
+    probed = _measure(budget, recompute_stash.MEASURED_STEPS, [4.2e9, 14.47e9, 4.2e9])
+    assert len(probed) == recompute_stash.MEASURED_STEPS and budget.rate == 14.47e9, (probed, budget.rate)
+    # The release at 6,144 rows: a plan that reads 4.2 GB/s itself holds 12 calls as at 14.47, and 3 on its own.
+    sizes, limit, weight = tuple(2 * size for size in RELEASE_SIZES), 36720, (1864, 1395)
+    slow, fast = 4.2e9 / 2**19, 14.47e9 / 2**19
+    plan = _measured_plan(52, sizes, limit, weight, slow, 0.508, measured=fast)
+    assert sum(holds for _, holds in plan) == 12, plan
+    plan = _measured_plan(52, sizes, limit, weight, slow, 0.508)
+    assert sum(holds for _, holds in plan) == 3, plan
+    # The plan's own probe counts where it is the fastest.
+    plan = _measured_plan(52, sizes, limit, weight, fast, 0.508, measured=slow)
+    assert sum(holds for _, holds in plan) == 12, plan
+
+
+def test_the_link_is_probed_only_in_measured_steps_of_a_budget_that_may_hold_weights():
+    # A probe waits on the device, which past the measured steps would land inside a timed step.
+    budget = recompute_stash._Budget()
+    steps = recompute_stash.MEASURED_STEPS
+    probed = _measure(budget, steps + 2, [14.47e9] * steps, reserves=64)
+    assert len(probed) == steps and budget.steps == steps, probed
+    # Each step's peak is read after its probe, so memory the probes reserved counts against the stash.
+    assert budget.peak == 64 * steps, budget.peak
+    # None without host weights, once stashing stopped, or in a step that made no call that could stash.
+    assert _measure(recompute_stash._Budget(), recompute_stash.MEASURED_STEPS, [], host_weights=False) == []
+    stopped = recompute_stash._Budget()
+    stopped.stopped = "a test stops the stash"
+    assert _measure(stopped, recompute_stash.MEASURED_STEPS, []) == []
+    idle = recompute_stash._Budget()
+    idle.device = torch.device("cpu")
+    with mock.patch.object(recompute_stash, "_copy_in_rate", mock.Mock(side_effect=AssertionError("probed"))):
+        idle._on_optimizer_step(None, (), {})
+    assert idle.steps == 0 and idle.rate == 0.0, (idle.steps, idle.rate)
 
 
 if __name__ == "__main__":

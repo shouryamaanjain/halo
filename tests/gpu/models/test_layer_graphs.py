@@ -1273,7 +1273,8 @@ def _host_link(limit: int, held_layers: float, measured: list):
         return 1.0
 
     def rate(device):
-        return held_layers * link_bytes[-1] / recompute_stash.FORWARD_COPY_SHARE
+        # A measured step's probe comes before the plan times the forward, and reads nothing.
+        return held_layers * link_bytes[-1] / recompute_stash.FORWARD_COPY_SHARE if link_bytes else 0.0
 
     with (
         mock.patch.object(recompute_stash, "spare_bytes", lambda reserved, headroom: limit),
@@ -1666,6 +1667,38 @@ def test_the_link_rate_is_its_fastest_copy() -> None:
     assert rate == recompute_stash._PROBE_BYTES / 4.5e-3 and next(times, None) is None, rate
 
 
+def test_the_plan_takes_the_fastest_probe_of_the_measured_steps(model) -> None:
+    """The link is probed at the end of each measured step and again at the plan, which counts its held layers from
+    the fastest probe: a link that read a third of its rate at the plan and at all measured steps but the second still
+    holds the two layers its full rate copies back in its share of the forward, where a third holds none. Nothing is
+    probed once stashing starts, and the steps match the eager ones bit for bit."""
+    steps = _batches(STASH_STEP + 2)
+    first = _layers(copy.deepcopy(model))[0]
+    storages = [p.untyped_storage().nbytes() for p in recompute_stash._holdable(first, family._frozen_weights(first))]
+    del first
+    link = sum(weight_codec.planes_bytes(nbytes // 2) if nbytes % 4 == 0 else nbytes for nbytes in storages)
+    full = 2.5 * link / recompute_stash.FORWARD_COPY_SHARE
+    readings = iter([full / 3, full] + [full / 3] * (STASH_STEP - 1))
+    probes = []
+
+    def probe(device):
+        probes.append(device)
+        return next(readings)
+
+    def before_backward(step):
+        if step >= STASH_STEP:
+            store = recompute_stash._budget.host
+            assert store is not None and store.calls == 2 and store.rate == full, store
+            assert len(probes) == STASH_STEP + 1 and all(device.type == "cuda" for device in probes), probes
+
+    trained = copy.deepcopy(model)
+    limit = LAYERS * FIRST_STASH_BYTES + REST_STASH_BYTES
+    with _host_link(limit, 2.5, []), mock.patch.object(recompute_stash, "_copy_in_rate", probe):
+        run = _train(trained, steps, graphs=False, before_backward=before_backward, host_weights=True)
+    assert len(probes) == STASH_STEP + 1 and next(readings, None) is None, probes
+    _same_run(_eager(model, steps), run)
+
+
 def test_a_restarted_measurement_brings_held_weights_back(model) -> None:
     """Weights the stash holds come back when its measurement restarts, as when parked weights return; the backward
     then takes what the forward stashed, the next steps measure again, and all match the eager steps bit for bit."""
@@ -1839,6 +1872,9 @@ def run(ctx) -> dict:
         checks, "copy_back_room_for_whole", lambda: test_a_copy_back_waits_for_room_for_the_whole_weights(model)
     )
     record_check(checks, "link_rate_fastest_copy", test_the_link_rate_is_its_fastest_copy)
+    record_check(
+        checks, "plan_takes_fastest_probe", lambda: test_the_plan_takes_the_fastest_probe_of_the_measured_steps(model)
+    )
     record_check(
         checks, "restart_brings_weights_back", lambda: test_a_restarted_measurement_brings_held_weights_back(model)
     )
