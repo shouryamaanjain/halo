@@ -142,9 +142,9 @@ def _layers(model) -> torch.nn.ModuleList:
 
 
 @contextlib.contextmanager
-def _session(graphs: bool, host_weights: bool = False, codec: bool = True):
+def _session(graphs: bool, host_weights: bool = False, codec: bool = True, resident: bool = False):
     """A fresh process-wide graph session and stash budget, the last ones' optimizer hooks removed, the knobs and FA3's
-    deterministic backward."""
+    deterministic backward. ``resident`` lets the calls after the held ones keep their planes on the device."""
     for hook in (layer_graphs._session._hook, recompute_stash._budget._hook):
         if hook is not None:
             hook.remove()
@@ -154,6 +154,7 @@ def _session(graphs: bool, host_weights: bool = False, codec: bool = True):
         "HALO_LAYER_GRAPHS": "1" if graphs else "0",
         "HALO_HOST_WEIGHTS": "1" if host_weights else "0",
         "HALO_HOST_WEIGHT_CODEC": "1" if codec else "0",
+        "HALO_RESIDENT_PLANES": "1" if resident else "0",
         "FLASH_ATTENTION_DETERMINISTIC": "1",
     }
     with mock.patch.dict(os.environ, env):
@@ -171,18 +172,19 @@ def _train(
     host_weights: bool = False,
     fold: bool = False,
     codec: bool = True,
+    resident: bool = False,
 ):
     """One optimizer step per entry of ``steps``: its batches' losses summed before one backward, or with
     ``accumulate`` a backward each. Returns the losses, the adapter weights after and the session; ``watch(step,
     session)`` runs after each step, and ``before_backward(step)`` between a summed loss's forwards and its backward.
     ``host_weights`` lets the eager stash hold frozen weights on the host, copied back as 12-bit planes with ``codec``,
-    and ``fold`` lays out ``model``'s q, k, v, o, gate, up and down base weights for their fold first: a deepcopy
-    lays them out contiguous again."""
+    the calls after those keeping their planes on the device with ``resident``, and ``fold`` lays out ``model``'s q, k,
+    v, o, gate, up and down base weights for their fold first: a deepcopy lays them out contiguous again."""
     if fold:
         assert family._fold_layers(model) == 7 * LAYERS, "the fold laid out fewer than each layer's seven projections"
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
     losses = []
-    with _session(graphs, host_weights, codec) as session:
+    with _session(graphs, host_weights, codec, resident) as session:
         torch.cuda.manual_seed(seed)
         for index, batches in enumerate(steps):
             optimizer.zero_grad(set_to_none=True)
@@ -1656,6 +1658,133 @@ def test_a_copy_back_waits_for_room_for_the_whole_weights(model) -> None:
             assert p.is_cuda and p.data_ptr() != host.data_ptr() and torch.equal(p, original)
 
 
+def test_a_resident_layer_keeps_its_planes_and_decodes_them_bit_for_bit(model) -> None:
+    """A resident layer gives the device back only the storages the codec takes, staging their planes once, at its
+    first hold, on the side stream into one buffer it keeps; each bring back decodes them on the compute stream, the
+    first waiting for the staging, bit for bit. A storage the codec leaves raw stays on the device, and the whole layer
+    does where its planes would take the resident layers past their budget. Once stashing stops, the layer frees its
+    planes when its weights are back, at once where they already are."""
+    layer = _layers(copy.deepcopy(model))[0]
+    weights = recompute_stash._holdable(layer, family._frozen_weights(layer))
+    originals = [p.detach().clone() for p in weights]
+    stages, decodes = [], []
+    with _session(graphs=False, host_weights=True, resident=True):
+        store = recompute_stash._HostWeights(weights[0].device, 0, 1.0, 1.0, codec=True, resident=1)
+        with _staged_late(stages, decodes):
+            store.hold(layer, weights, resident=True)
+            held = _held(layer)
+            assert not held.away and held.planes is None and store.away == 0 and not stages, "a budget of 0 admitted"
+            store.planes_budget = sum(held.staged)
+            store.hold(layer, weights, resident=True)
+            taken = [planes is not None for planes in held.encoded]
+            assert any(taken) and held.resident and held.away and not store.pending, (taken, store.pending)
+            leaving = sum(host.nbytes for host, took in zip(held.host, taken, strict=True) if took)
+            assert store.away == held.leaving == leaving and store.resident_bytes == sum(held.staged) > 0, store.away
+            for p, host, took in zip(weights, held.host, taken, strict=True):
+                assert (p.untyped_storage().data_ptr() == host.data_ptr()) == took, "only taken storages leave"
+            buffers = [buffer.data_ptr() for buffer in held.planes if buffer is not None]
+            # The planes share one buffer of the layer's staged bytes.
+            kept = {b.untyped_storage().data_ptr(): b.untyped_storage().nbytes() for b in held.planes if b is not None}
+            assert len(buffers) > 1 and list(kept.values()) == [sum(held.staged)], (len(buffers), kept)
+            store.bring_back(held)
+        assert len(stages) == sum(taken) and all(stream == store.stream for stream in stages), stages
+        assert len(decodes) == sum(taken) and all(stream != store.stream for stream in decodes), decodes
+        assert not held.away and store.away == 0 and store.residents == [held], (store.away, store.residents)
+        assert all(torch.equal(p, original) for p, original in zip(weights, originals, strict=True))
+        # A later hold stages nothing: its decode reads the planes kept since the first.
+        with mock.patch.object(recompute_stash, "stage_planes", mock.Mock(side_effect=AssertionError("staged"))):
+            store.hold(layer, weights, resident=True)
+            assert held.away and [buffer.data_ptr() for buffer in held.planes if buffer is not None] == buffers
+            recompute_stash.weights_on_device(layer)
+        assert not held.away and all(torch.equal(p, original) for p, original in zip(weights, originals, strict=True))
+        store.hold(layer, weights, resident=True)
+        store.release_planes()
+        assert held.planes is not None and store.resident_bytes == sum(held.staged), store.resident_bytes
+        recompute_stash.weights_on_device(layer)
+        assert held.planes is None and store.resident_bytes == 0 and not store.residents, store.resident_bytes
+        assert all(torch.equal(p, original) for p, original in zip(weights, originals, strict=True))
+        # Stopping the stash frees the planes of a layer whose weights are on the device.
+        fresh = recompute_stash._HostWeights(
+            weights[0].device, 0, 1.0, 1.0, codec=True, resident=1, planes_budget=sum(held.staged)
+        )
+        fresh.hold(layer, weights, resident=True)
+        recompute_stash.weights_on_device(layer)
+        held = _held(layer)
+        assert held.store is fresh and fresh.resident_bytes == sum(held.staged) > 0, fresh.resident_bytes
+        budget, recompute_stash._budget = recompute_stash._budget, recompute_stash._Budget()
+        try:
+            recompute_stash._budget.host = fresh
+            recompute_stash.stop_stashing("a test stops the stash")
+            assert fresh.releasing and fresh.resident_bytes == 0 and held.planes is None, fresh.resident_bytes
+        finally:
+            recompute_stash._budget = budget
+        assert all(torch.equal(p, original) for p, original in zip(weights, originals, strict=True))
+
+
+def test_resident_planes_let_more_layers_keep_their_outputs(model, fold: bool = False) -> None:
+    """A budget of every layer's first output, one layer's other seven and two layers' planes, and a link that copies
+    one layer's weights back in its share of the forward: the first layer holds its weights on the host and the next
+    keep only their planes on the device from their forward to their recompute, staged once. The room they leave keeps
+    more of the outputs a recompute reads than the held layer's alone, every weight is back on the device after each
+    step, bit for bit, and the steps match the eager ones bit for bit. With ``fold`` the planes are of the fold
+    buffers, whose tiny k and v buffers' zero columns stay on the device raw."""
+    steps = _batches(STASH_STEP + 2)
+    eager = _eager(model, steps, fold=fold)
+    probe = copy.deepcopy(model)
+    if fold:
+        family._fold_layers(probe)
+    first = _layers(probe)[0]
+    storages = [p.untyped_storage().nbytes() for p in recompute_stash._holdable(first, family._frozen_weights(first))]
+    del probe, first
+    link = sum(weight_codec.planes_bytes(nbytes // 2) if nbytes % 4 == 0 else nbytes for nbytes in storages)
+    limit = LAYERS * FIRST_STASH_BYTES + REST_STASH_BYTES + 2 * link
+    kept = {}
+
+    def run_with(resident: bool):
+        gc.collect()
+        trained = copy.deepcopy(model)
+        layers = _layers(trained)
+        buffers = []
+
+        def before_backward(step):
+            if step < STASH_STEP:
+                return
+            store = recompute_stash._budget.host
+            assert store is not None and store.calls == 1 and (store.resident > 0) == resident, store
+            assert _held(layers[0]).away and not _held(layers[0]).resident
+            residents = [_held(layer) for layer in layers[1 : 1 + store.resident]]
+            assert all(held.resident and held.away and held.planes is not None for held in residents), residents
+            assert store.residents == residents and store.resident_bytes == sum(sum(h.staged) for h in residents)
+            assert store.away == _held(layers[0]).nbytes + sum(held.leaving for held in residents), store.away
+            ptrs = [buffer.data_ptr() for held in residents for buffer in held.planes if buffer is not None]
+            buffers.append(ptrs)
+            assert ptrs == buffers[0], "a resident layer staged its planes again"
+
+        def watch(step, session):
+            assert all(_held(layer) is None or not _held(layer).away for layer in layers), step
+
+        with _host_link(limit, 1.5, []), _counting_stashed_projections() as taken:
+            run = _train(
+                trained,
+                steps,
+                graphs=False,
+                watch=watch,
+                before_backward=before_backward,
+                host_weights=True,
+                fold=fold,
+                resident=resident,
+            )
+        kept[resident] = len(taken)
+        for layer, original in zip(layers, _layers(model), strict=True):
+            for p, q in zip(family._frozen_weights(layer), family._frozen_weights(original), strict=True):
+                assert torch.equal(p, q), "a frozen weight came back changed"
+        return run
+
+    _same_run(eager, run_with(True))
+    run_with(False)
+    assert kept[True] > kept[False], kept
+
+
 def test_the_link_rate_is_its_fastest_copy() -> None:
     """The link's rate is timed over the fastest of its copies in, as a single copy can read half the link's rate; the
     device's own copies of 64 MiB in run at 1 to 1,000 GB/s."""
@@ -1870,6 +1999,19 @@ def run(ctx) -> dict:
     record_check(checks, "holds_whole_frozen_weights", lambda: test_only_whole_frozen_weights_are_held(model))
     record_check(
         checks, "copy_back_room_for_whole", lambda: test_a_copy_back_waits_for_room_for_the_whole_weights(model)
+    )
+    record_check(
+        checks,
+        "resident_planes_decode",
+        lambda: test_a_resident_layer_keeps_its_planes_and_decodes_them_bit_for_bit(model),
+    )
+    record_check(
+        checks, "resident_planes_keep_more", lambda: test_resident_planes_let_more_layers_keep_their_outputs(model)
+    )
+    record_check(
+        checks,
+        "folded_resident_planes_keep_more",
+        lambda: test_resident_planes_let_more_layers_keep_their_outputs(model, fold=True),
     )
     record_check(checks, "link_rate_fastest_copy", test_the_link_rate_is_its_fastest_copy)
     record_check(

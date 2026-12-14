@@ -1,8 +1,10 @@
 """The stash plan of a forward whose earliest calls hold their frozen weights on the host (``_Budget._weight_plan`` in
 ``halo/models/recompute_stash.py``): every call keeps its first output, the latest calls every output but their last,
 one call before them what is left of those, and the latest calls their last with the room that remains. As many of the
-earliest calls hold their weights as the link's fastest probe copies back in a share of the measured forward's time."""
+earliest calls hold their weights as the link's fastest probe copies back in a share of the measured forward's time,
+and the calls after them keep only their planes on the device until every call keeps every output but its last."""
 
+import types
 from unittest import mock
 
 import pytest
@@ -30,23 +32,39 @@ def _measured_plan(
     weight: tuple[int, int],
     rate: float,
     forward: float,
-    measured: float = 0.0,
+    resident: bool = False,
 ) -> tuple[tuple[int, bool], ...]:
     """The plan for ``calls`` calls offering outputs of ``sizes`` bytes under a stash budget of ``limit`` bytes, each
-    call's frozen weights and their planes ``weight`` bytes, a link whose probe at the plan reads ``rate`` bytes a
-    second in and a measured forward of ``forward`` seconds; ``measured`` is the fastest rate the measured steps'
-    probes read."""
+    call's frozen weights and their planes ``weight`` bytes, a link that copies ``rate`` bytes a second in and a
+    measured forward of ``forward`` seconds; ``resident`` lets the calls after the held ones keep their planes."""
+    return _plan_and_store(calls, sizes, limit, weight, rate, forward, resident)[0]
+
+
+def _plan_and_store(
+    calls: int,
+    sizes: tuple[int, ...],
+    limit: int,
+    weight: tuple[int, int],
+    rate: float,
+    forward: float,
+    resident: bool,
+    measured: float = 0.0,
+) -> tuple[tuple[tuple[int, bool], ...], mock.Mock]:
+    """:func:`_measured_plan`'s plan and the mock its host weights were made with; ``measured`` is the fastest rate
+    the measured steps' probes read."""
     budget = recompute_stash._Budget()
     budget.calls_per_forward, budget.sizes, budget.limit = calls, sizes, limit
     budget.rate = measured
     budget.weight_bytes, budget.link_bytes = weight
+    store = mock.Mock()
     with (
         mock.patch.object(recompute_stash, "_copy_in_rate", lambda device: rate),
-        mock.patch.object(recompute_stash, "_HostWeights", mock.Mock()),
+        mock.patch.object(recompute_stash, "_HostWeights", store),
         mock.patch.object(recompute_stash, "uses_host_weight_codec", lambda: True),
+        mock.patch.object(recompute_stash, "uses_resident_planes", lambda: resident),
         mock.patch.object(recompute_stash._Budget, "_forward_seconds", lambda budget: forward),
     ):
-        return budget._weight_plan(torch.device("cpu"))
+        return budget._weight_plan(torch.device("cpu")), store
 
 
 @pytest.mark.parametrize(
@@ -128,13 +146,13 @@ def test_the_plan_takes_the_fastest_probe_of_the_measured_steps():
     # The release at 6,144 rows: a plan that reads 4.2 GB/s itself holds 12 calls as at 14.47, and 3 on its own.
     sizes, limit, weight = tuple(2 * size for size in RELEASE_SIZES), 36720, (1864, 1395)
     slow, fast = 4.2e9 / 2**19, 14.47e9 / 2**19
-    plan = _measured_plan(52, sizes, limit, weight, slow, 0.508, measured=fast)
-    assert sum(holds for _, holds in plan) == 12, plan
-    plan = _measured_plan(52, sizes, limit, weight, slow, 0.508)
-    assert sum(holds for _, holds in plan) == 3, plan
+    plan, store = _plan_and_store(52, sizes, limit, weight, slow, 0.508, resident=False, measured=fast)
+    assert sum(holds for _, holds in plan) == 12 and store.call_args.args[2] == fast, store.call_args
+    plan, store = _plan_and_store(52, sizes, limit, weight, slow, 0.508, resident=False)
+    assert sum(holds for _, holds in plan) == 3 and store.call_args.args[2] == slow, store.call_args
     # The plan's own probe counts where it is the fastest.
-    plan = _measured_plan(52, sizes, limit, weight, fast, 0.508, measured=slow)
-    assert sum(holds for _, holds in plan) == 12, plan
+    plan, store = _plan_and_store(52, sizes, limit, weight, fast, 0.508, resident=False, measured=slow)
+    assert sum(holds for _, holds in plan) == 12 and store.call_args.args[2] == fast, store.call_args
 
 
 def test_the_link_is_probed_only_in_measured_steps_of_a_budget_that_may_hold_weights():
@@ -155,6 +173,77 @@ def test_the_link_is_probed_only_in_measured_steps_of_a_budget_that_may_hold_wei
     with mock.patch.object(recompute_stash, "_copy_in_rate", mock.Mock(side_effect=AssertionError("probed"))):
         idle._on_optimizer_step(None, (), {})
     assert idle.steps == 0 and idle.rate == 0.0, (idle.steps, idle.rate)
+
+
+def test_resident_calls_let_the_held_calls_keep_more_than_their_first_output():
+    # The release at 6,144 rows: 12 calls hold their weights, which leaves 8 calls their first output alone. Each call
+    # after them that keeps only its planes leaves 469 of its 1,864 half MiB. 15 such calls leave all calls but two
+    # every output but their last and the second call its gate's too; 16 would not fit their planes beside the stashes
+    # of the 13 earliest calls at the backward's last decode.
+    sizes, limit, weight = tuple(2 * size for size in RELEASE_SIZES), 36720, (1864, 1395)
+    rate = 14.47e9 / 2**19
+    held = _measured_plan(52, sizes, limit, weight, rate, 0.508)
+    assert [count for count, _ in held].count(1) == 8 and sum(holds for _, holds in held) == 12, held
+    plan, store = _plan_and_store(52, sizes, limit, weight, rate, 0.508, resident=True)
+    assert [count for count, _ in plan] == [1, 2] + [len(sizes) - 1] * 50, plan
+    assert [holds for _, holds in plan] == [index < 12 + 15 for index in range(52)], plan
+    # The planes' budget: what the last decode leaves of the stash's 36,720 half MiB beside 15,166 of stashes.
+    assert store.call_args.args[1] == 12 and store.call_args.args[5:] == (15, 36720 - 15166), store.call_args
+    # At 4,096 x 1 the 8 held calls already leave every call all but its last.
+    sizes, limit = (111, 312, 312, 64, 4, 4, 64, 225), 41185
+    plan, store = _plan_and_store(52, sizes, limit, weight, rate, 0.332, resident=True)
+    assert plan == _measured_plan(52, sizes, limit, weight, rate, 0.332), plan
+    assert store.call_args.args[5] == 0, store.call_args
+
+
+@pytest.mark.parametrize("limit", [36720, 24000, 18000, 14116])
+def test_the_last_decode_of_planes_fits_the_budget(limit):
+    # The backward's last decode of planes, the earliest resident call's, leaves every weight back on the device beside
+    # all the planes and the stashes of the calls up to that one: they fit the budget, and one more resident call's
+    # would not.
+    sizes, (weight, link), rate = tuple(2 * size for size in RELEASE_SIZES), (1864, 1395), 14.47e9 / 2**19
+    plan, store = _plan_and_store(52, sizes, limit, (weight, link), rate, 0.508, resident=True)
+    held, resident = store.call_args.args[1], store.call_args.args[5]
+    assert 0 < resident < 52 - 1 - held, (held, resident)
+
+    def last_decode(counts, resident):
+        return sum(sum(sizes[:count]) for count in counts[: held + 1]) + resident * link
+
+    assert last_decode([count for count, _ in plan], resident) <= limit, plan
+    assert store.call_args.args[6] == limit - last_decode([count for count, _ in plan], 0), store.call_args
+    room = limit + held * weight + (resident + 1) * (weight - link) - 52 * sizes[0]
+    assert last_decode(recompute_stash._stash_counts(52, sizes, room), resident + 1) > limit, resident
+
+
+def test_planes_stay_on_the_device_only_where_they_are_smaller_than_the_weights():
+    # Without the codec's gain, as where no held weight is bf16, a call keeping its planes would leave no room.
+    sizes, rate = tuple(2 * size for size in RELEASE_SIZES), 14.47e9 / 2**19
+    plan, store = _plan_and_store(52, sizes, 36720, (1864, 1864), rate, 0.508, resident=True)
+    assert store.call_args.args[5] == 0 and sum(holds for _, holds in plan) == store.call_args.args[1], plan
+
+
+@pytest.mark.parametrize(("planes", "expected"), [(4, 3), (5, 1)], ids=["fits", "one byte short"])
+def test_the_planes_kept_on_the_device_take_from_a_calls_room(planes, expected):
+    # 10 bytes of budget, 10 of weights away and 6 already stashed: a call's 10 bytes of outputs fit beside 4 bytes of
+    # planes kept on the device, and beside 5 only its first output does, the next call's first reserved.
+    budget = recompute_stash._Budget()
+    budget.steps, budget.limit, budget.largest, budget.held = recompute_stash.MEASURED_STEPS, 10, 4, 6
+    budget.calls_per_forward, budget.plan = 2, ((3, True), (3, True))
+    budget.host = types.SimpleNamespace(away=10, resident_bytes=planes, calls=1)
+    key = torch.empty(4)
+    assert budget.stash_count(key, (4, 4, 2), 8, 6) == (expected, True, False)
+    assert budget.stash_count(key, (4, 4, 2), 8, 6)[1:] == (True, True)
+
+
+@pytest.mark.parametrize(("planes", "copies"), [(4, 1), (5, 0)], ids=["fits", "one byte short"])
+def test_a_copy_back_ahead_leaves_room_for_the_planes_kept_on_the_device(planes, copies):
+    # 8 bytes of held weights copy back while the 6 bytes stashed, the planes and they fit the budget of 10 beside the
+    # 8 bytes away.
+    copied = []
+    held = types.SimpleNamespace(arrived=None, nbytes=8)
+    store = types.SimpleNamespace(pending=[held], away=8, resident_bytes=planes, copy_back=copied.append)
+    recompute_stash._HostWeights.copy_back_ahead(store, types.SimpleNamespace(held=6, limit=10))
+    assert copied == [held] * copies, copied
 
 
 if __name__ == "__main__":
