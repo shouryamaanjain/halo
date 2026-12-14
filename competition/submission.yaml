@@ -180,7 +180,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -192,7 +192,7 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/shouryamaanjain/halo-muse-glimmer-sft-step-time"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
